@@ -26,8 +26,10 @@ package funcs
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -270,7 +272,7 @@ func fnLabels(args []expr.Value) (expr.Value, error) {
 	if nv.Deleted {
 		// openCypher 9 §3.5.8: accessing the label set of a node deleted
 		// in the same statement is EntityNotFound: DeletedEntityAccess.
-		return nil, &expr.EvalError{Msg: "EntityNotFound: DeletedEntityAccess: cannot read labels of deleted node"}
+		return nil, deletedAccessError("labels", "node")
 	}
 	result := make(expr.ListValue, len(nv.Labels))
 	for i, l := range nv.Labels {
@@ -328,25 +330,10 @@ func fnNodes(args []expr.Value) (expr.Value, error) {
 	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
-	switch v := args[0].(type) {
-	case expr.PathValue:
-		result := make(expr.ListValue, len(v.Nodes))
-		for i, n := range v.Nodes {
-			result[i] = n
-		}
-		return result, nil
-	case expr.ListValue:
-		// VarLengthExpand encodes named paths as a flat alternating
-		// list [node, rel, node, rel, ..., node]. Extract every even
-		// index. A purely-edge or purely-node list still works:
-		// elements that are not NodeValue are silently skipped.
-		result := make(expr.ListValue, 0, (len(v)+1)/2)
-		for i, e := range v {
-			if i%2 == 0 {
-				if _, ok := e.(expr.NodeValue); ok {
-					result = append(result, e)
-				}
-			}
+	if p, ok := args[0].(expr.PathValue); ok {
+		result := make(expr.ListValue, len(p.Nodes))
+		for i, x := range p.Nodes {
+			result[i] = x
 		}
 		return result, nil
 	}
@@ -360,24 +347,10 @@ func fnRelationships(args []expr.Value) (expr.Value, error) {
 	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
-	switch v := args[0].(type) {
-	case expr.PathValue:
-		result := make(expr.ListValue, len(v.Relationships))
-		for i, r := range v.Relationships {
-			result[i] = r
-		}
-		return result, nil
-	case expr.ListValue:
-		// VarLengthExpand encodes named paths as a flat alternating
-		// list [node, rel, node, rel, ..., node]. Extract every odd
-		// index that is a relationship.
-		result := make(expr.ListValue, 0, len(v)/2)
-		for i, e := range v {
-			if i%2 == 1 {
-				if _, ok := e.(expr.RelationshipValue); ok {
-					result = append(result, e)
-				}
-			}
+	if p, ok := args[0].(expr.PathValue); ok {
+		result := make(expr.ListValue, len(p.Relationships))
+		for i, x := range p.Relationships {
+			result[i] = x
 		}
 		return result, nil
 	}
@@ -388,6 +361,16 @@ func fnRelationships(args []expr.Value) (expr.Value, error) {
 // Map / collection accessors
 // ─────────────────────────────────────────────────────────────────────────────
 
+// deletedAccessError is the error of reading what of an entity its statement has
+// deleted: EntityNotFound: DeletedEntityAccess, as for a property read (TCK
+// Return2 [15] to [17]).
+func deletedAccessError(what, entity string) error {
+	return &expr.EvalError{Msg: "EntityNotFound: DeletedEntityAccess: cannot read " + what + " of deleted " + entity}
+}
+
+// fnKeys returns the property keys of a map, node or relationship in ascending
+// byte order, so every evaluation over one value gives the same list (openCypher
+// 9 leaves the order open).
 func fnKeys(args []expr.Value) (expr.Value, error) {
 	if err := requireArity("keys", args, 1); err != nil {
 		return nil, err
@@ -395,34 +378,33 @@ func fnKeys(args []expr.Value) (expr.Value, error) {
 	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
+	var m expr.MapValue
 	switch v := args[0].(type) {
 	case expr.MapValue:
-		result := make(expr.ListValue, 0, len(v))
-		for k := range v {
-			result = append(result, expr.StringValue(k))
-		}
-		return result, nil
+		m = v
 	case expr.NodeValue:
-		if v.Properties == nil {
-			return expr.ListValue{}, nil
+		if v.Deleted {
+			return nil, deletedAccessError("keys", "node")
 		}
-		result := make(expr.ListValue, 0, len(v.Properties))
-		for k := range v.Properties {
-			result = append(result, expr.StringValue(k))
-		}
-		return result, nil
+		m = v.Properties
 	case expr.RelationshipValue:
-		if v.Properties == nil {
-			return expr.ListValue{}, nil
+		if v.Deleted {
+			return nil, deletedAccessError("keys", "relationship")
 		}
-		result := make(expr.ListValue, 0, len(v.Properties))
-		for k := range v.Properties {
-			result = append(result, expr.StringValue(k))
-		}
-		return result, nil
+		m = v.Properties
 	default:
 		return nil, &TypeError{Function: "keys", ArgIndex: 0, Got: args[0].Kind(), Want: "Map, Node, or Relationship"}
 	}
+	names := make([]string, 0, len(m))
+	for k := range m {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	result := make(expr.ListValue, len(names))
+	for i, k := range names {
+		result[i] = expr.StringValue(k)
+	}
+	return result, nil
 }
 
 func fnProperties(args []expr.Value) (expr.Value, error) {
@@ -436,11 +418,17 @@ func fnProperties(args []expr.Value) (expr.Value, error) {
 	case expr.MapValue:
 		return v, nil
 	case expr.NodeValue:
+		if v.Deleted {
+			return nil, deletedAccessError("properties", "node")
+		}
 		if v.Properties == nil {
 			return expr.MapValue{}, nil
 		}
 		return v.Properties, nil
 	case expr.RelationshipValue:
+		if v.Deleted {
+			return nil, deletedAccessError("properties", "relationship")
+		}
 		if v.Properties == nil {
 			return expr.MapValue{}, nil
 		}
@@ -616,7 +604,7 @@ func fnRange(args []expr.Value) (expr.Value, error) {
 		step = int64(args[2].(expr.IntegerValue)) //nolint:forcetypeassert // type-checked above
 	}
 	if step == 0 {
-		return nil, &ArityError{Function: "range", Got: 0, Want: "non-zero step"}
+		return nil, &expr.EvalError{Msg: "ArgumentError: NumberOutOfRange: range() needs a step other than zero"}
 	}
 
 	// Compute the element count overflow-safely and reject ranges that would
@@ -844,57 +832,6 @@ func fnAbs(args []expr.Value) (expr.Value, error) {
 	}
 }
 
-func fnCeil(args []expr.Value) (expr.Value, error) {
-	if err := requireArity("ceil", args, 1); err != nil {
-		return nil, err
-	}
-	if expr.IsNull(args[0]) {
-		return expr.Null, nil
-	}
-	switch v := args[0].(type) {
-	case expr.FloatValue:
-		return expr.FloatValue(math.Ceil(float64(v))), nil
-	case expr.IntegerValue:
-		return v, nil
-	default:
-		return nil, &TypeError{Function: "ceil", ArgIndex: 0, Got: args[0].Kind(), Want: "Float or Integer"}
-	}
-}
-
-func fnFloor(args []expr.Value) (expr.Value, error) {
-	if err := requireArity("floor", args, 1); err != nil {
-		return nil, err
-	}
-	if expr.IsNull(args[0]) {
-		return expr.Null, nil
-	}
-	switch v := args[0].(type) {
-	case expr.FloatValue:
-		return expr.FloatValue(math.Floor(float64(v))), nil
-	case expr.IntegerValue:
-		return v, nil
-	default:
-		return nil, &TypeError{Function: "floor", ArgIndex: 0, Got: args[0].Kind(), Want: "Float or Integer"}
-	}
-}
-
-func fnRound(args []expr.Value) (expr.Value, error) {
-	if err := requireArity("round", args, 1); err != nil {
-		return nil, err
-	}
-	if expr.IsNull(args[0]) {
-		return expr.Null, nil
-	}
-	switch v := args[0].(type) {
-	case expr.FloatValue:
-		return expr.FloatValue(math.Round(float64(v))), nil
-	case expr.IntegerValue:
-		return v, nil
-	default:
-		return nil, &TypeError{Function: "round", ArgIndex: 0, Got: args[0].Kind(), Want: "Float or Integer"}
-	}
-}
-
 func fnSqrt(args []expr.Value) (expr.Value, error) {
 	if err := requireArity("sqrt", args, 1); err != nil {
 		return nil, err
@@ -932,7 +869,15 @@ func fnSign(args []expr.Value) (expr.Value, error) {
 		}
 		return expr.IntegerValue(0), nil
 	case expr.FloatValue:
-		return expr.FloatValue(math.Copysign(1, float64(v))), nil
+		// An Integer for a Float too (openCypher 9, sign()). NaN has no sign
+		// and gives 0.
+		switch {
+		case v < 0:
+			return expr.IntegerValue(-1), nil
+		case v > 0:
+			return expr.IntegerValue(1), nil
+		}
+		return expr.IntegerValue(0), nil
 	default:
 		return nil, &TypeError{Function: "sign", ArgIndex: 0, Got: args[0].Kind(), Want: "Integer or Float"}
 	}
@@ -953,7 +898,7 @@ func fnTrim(args []expr.Value) (expr.Value, error) {
 	if !ok {
 		return nil, &TypeError{Function: "trim", ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	return expr.StringValue(strings.TrimSpace(string(sv))), nil
+	return partOf(sv, strings.TrimSpace(string(sv))), nil
 }
 
 func fnLTrim(args []expr.Value) (expr.Value, error) {
@@ -967,7 +912,7 @@ func fnLTrim(args []expr.Value) (expr.Value, error) {
 	if !ok {
 		return nil, &TypeError{Function: "ltrim", ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	return expr.StringValue(strings.TrimLeft(string(sv), " \t\n\r")), nil
+	return partOf(sv, strings.TrimLeftFunc(string(sv), unicode.IsSpace)), nil
 }
 
 func fnRTrim(args []expr.Value) (expr.Value, error) {
@@ -981,7 +926,7 @@ func fnRTrim(args []expr.Value) (expr.Value, error) {
 	if !ok {
 		return nil, &TypeError{Function: "rtrim", ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	return expr.StringValue(strings.TrimRight(string(sv), " \t\n\r")), nil
+	return partOf(sv, strings.TrimRightFunc(string(sv), unicode.IsSpace)), nil
 }
 
 func fnToUpper(args []expr.Value) (expr.Value, error) {
@@ -1012,12 +957,14 @@ func fnToLower(args []expr.Value) (expr.Value, error) {
 	return expr.StringValue(strings.ToLower(string(sv))), nil
 }
 
-// fnSubstring extracts a substring: substring(string, start) or substring(string, start, length).
+// fnSubstring extracts a substring: substring(string, start) or
+// substring(string, start, length). A null string gives null; a null or negative
+// start or length is an error, wherever start falls (openCypher 9, substring()).
 func fnSubstring(args []expr.Value) (expr.Value, error) {
 	if err := requireArityRange("substring", args, 2, 3); err != nil {
 		return nil, err
 	}
-	if expr.IsNull(args[0]) || expr.IsNull(args[1]) {
+	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
 	sv, ok := args[0].(expr.StringValue)
@@ -1036,13 +983,7 @@ func fnSubstring(args []expr.Value) (expr.Value, error) {
 		// query, below) — only a negative start is an error.
 		return nil, &expr.EvalError{Msg: fmt.Sprintf("ArgumentError: substring: negative start index %d", start)}
 	}
-	if start > len(runes) {
-		return expr.StringValue(""), nil
-	}
 	if len(args) == 3 {
-		if expr.IsNull(args[2]) {
-			return expr.Null, nil
-		}
 		lenV, ok := args[2].(expr.IntegerValue)
 		if !ok {
 			return nil, &TypeError{Function: "substring", ArgIndex: 2, Got: args[2].Kind(), Want: "Integer"}
@@ -1050,6 +991,9 @@ func fnSubstring(args []expr.Value) (expr.Value, error) {
 		length := int(int64(lenV))
 		if length < 0 {
 			return nil, &expr.EvalError{Msg: fmt.Sprintf("ArgumentError: substring: negative length %d", length)}
+		}
+		if start > len(runes) {
+			return expr.StringValue(""), nil
 		}
 		// Compute the end bound overflow-safely. start ∈ [0, len(runes)] and
 		// length ≥ 0 at this point, so len(runes)-start ≥ 0 cannot underflow.
@@ -1066,6 +1010,9 @@ func fnSubstring(args []expr.Value) (expr.Value, error) {
 			end = start + length
 		}
 		return expr.StringValue(string(runes[start:end])), nil
+	}
+	if start > len(runes) {
+		return expr.StringValue(""), nil
 	}
 	return expr.StringValue(string(runes[start:])), nil
 }
@@ -1089,6 +1036,17 @@ func fnReplace(args []expr.Value) (expr.Value, error) {
 		return nil, err
 	}
 	return expr.StringValue(strings.ReplaceAll(original, search, replace)), nil
+}
+
+// partOf returns part, a substring of whole, as a value. It copies a part that is much
+// shorter: a substring keeps the memory of the whole string, and the accounts of memory
+// count a value with its own length (rmp #4123).
+func partOf(whole expr.StringValue, part string) expr.StringValue {
+	const slack = 32 // bytes that a part may keep without being counted
+	if len(whole)-len(part) > slack {
+		part = strings.Clone(part)
+	}
+	return expr.StringValue(part)
 }
 
 // checkReplaceBudget bounds the worst-case output of strings.ReplaceAll BEFORE
@@ -1151,16 +1109,18 @@ func fnSplit(args []expr.Value) (expr.Value, error) {
 	parts := strings.Split(original, delim)
 	result := make(expr.ListValue, len(parts))
 	for i, p := range parts {
-		result[i] = expr.StringValue(p)
+		result[i] = partOf(expr.StringValue(original), p)
 	}
 	return result, nil
 }
 
+// fnLeft returns the leftmost characters of a string. A null string gives null; a
+// null or negative length is an error (openCypher 9, left()).
 func fnLeft(args []expr.Value) (expr.Value, error) {
 	if err := requireArity("left", args, 2); err != nil {
 		return nil, err
 	}
-	if expr.IsNull(args[0]) || expr.IsNull(args[1]) {
+	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
 	sv, ok := args[0].(expr.StringValue)
@@ -1182,11 +1142,13 @@ func fnLeft(args []expr.Value) (expr.Value, error) {
 	return expr.StringValue(string(runes[:n])), nil
 }
 
+// fnRight returns the rightmost characters of a string, under the rules of
+// [fnLeft].
 func fnRight(args []expr.Value) (expr.Value, error) {
 	if err := requireArity("right", args, 2); err != nil {
 		return nil, err
 	}
-	if expr.IsNull(args[0]) || expr.IsNull(args[1]) {
+	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
 	sv, ok := args[0].(expr.StringValue)

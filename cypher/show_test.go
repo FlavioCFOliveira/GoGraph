@@ -15,8 +15,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // showRow is a decoded SHOW result row: scalar columns as strings, the
@@ -83,7 +82,7 @@ func mustShow(t *testing.T, eng *cypher.Engine, q string) (cols []string, rows [
 // the exact Neo4j-aligned column set.
 func TestShowConstraints_EmptySchema(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	cols, rows := mustShow(t, eng, `SHOW CONSTRAINTS`)
 	want := []string{"name", "type", "entityType", "labelsOrTypes", "properties", "propertyType"}
@@ -99,7 +98,7 @@ func TestShowConstraints_EmptySchema(t *testing.T) {
 // exact Neo4j-aligned column set.
 func TestShowIndexes_EmptySchema(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	cols, rows := mustShow(t, eng, `SHOW INDEXES`)
 	want := []string{"name", "state", "type", "entityType", "labelsOrTypes", "properties"}
@@ -116,7 +115,7 @@ func TestShowIndexes_EmptySchema(t *testing.T) {
 // singular form.
 func TestShowConstraints_ListsCreated(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 
 	if _, err := eng.Run(ctx, `CREATE CONSTRAINT person_email_unique FOR (n:Person) REQUIRE n.email IS UNIQUE`, nil); err != nil {
@@ -157,7 +156,7 @@ func TestShowConstraints_ListsCreated(t *testing.T) {
 // listed with their declared name and the correct column values.
 func TestShowIndexes_ListsCreated(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 
 	if _, err := eng.Run(ctx, `CREATE INDEX person_email FOR (n:Person) ON (n.email)`, nil); err != nil {
@@ -204,7 +203,7 @@ func TestShowIndexes_ListsCreated(t *testing.T) {
 // supported — see TestShow_Yield*.)
 func TestShow_MalformedRejected(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 
 	for _, q := range []string{
@@ -228,7 +227,7 @@ func TestShow_MalformedRejected(t *testing.T) {
 // (the scope barrier), for both an explicit list and YIELD *.
 func TestShow_YieldProjection(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 	if _, err := eng.Run(ctx, `CREATE CONSTRAINT c1 FOR (n:Person) REQUIRE n.email IS UNIQUE`, nil); err != nil {
 		t.Fatalf("CREATE CONSTRAINT: %v", err)
@@ -260,7 +259,7 @@ func TestShow_YieldProjection(t *testing.T) {
 // the underlying SHOW column.
 func TestShow_YieldAlias(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 	if _, err := eng.Run(ctx, `CREATE INDEX i1 FOR (n:Person) ON (n.email)`, nil); err != nil {
 		t.Fatalf("CREATE INDEX: %v", err)
@@ -282,7 +281,7 @@ func TestShow_YieldAlias(t *testing.T) {
 // (scope = all default columns).
 func TestShow_YieldWhere(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 	for _, s := range []string{
 		`CREATE CONSTRAINT uq FOR (n:Person) REQUIRE n.email IS UNIQUE`,
@@ -320,7 +319,7 @@ func TestShow_YieldWhere(t *testing.T) {
 // parameter.
 func TestShow_YieldWhereParam(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 	for _, s := range []string{
 		`CREATE INDEX ih FOR (n:Person) ON (n.email)`,
@@ -346,7 +345,7 @@ func TestShow_YieldWhereParam(t *testing.T) {
 // including aliasing and RETURN *.
 func TestShow_YieldReturn(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 	if _, err := eng.Run(ctx, `CREATE CONSTRAINT c1 FOR (n:Person) REQUIRE n.email IS UNIQUE`, nil); err != nil {
 		t.Fatalf("CREATE CONSTRAINT: %v", err)
@@ -375,7 +374,7 @@ func TestShow_YieldReturn(t *testing.T) {
 // the deterministic name ordering of the underlying SHOW output.
 func TestShow_YieldDeterministicOrder(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 	for _, name := range []string{"zeta", "alpha", "mike"} {
 		if _, err := eng.Run(ctx, `CREATE INDEX `+name+` FOR (n:L) ON (n.p_`+name+`)`, nil); err != nil {
@@ -399,7 +398,7 @@ func TestShow_YieldDeterministicOrder(t *testing.T) {
 // across repeated runs.
 func TestShow_DeterministicOrder(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 
 	// Create in a non-sorted order.
@@ -434,7 +433,7 @@ func TestShow_DeterministicOrder(t *testing.T) {
 // backing index is listed by both.
 func TestShow_MatchesDbProcedures(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 
 	stmts := []string{
@@ -471,7 +470,7 @@ func TestShow_MatchesDbProcedures(t *testing.T) {
 // (it is a pure read) while a schema-writing DDL statement is still rejected.
 func TestShow_ReadOnlyTransaction(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 
 	if _, err := eng.Run(ctx, `CREATE CONSTRAINT c_ro FOR (n:Person) REQUIRE n.email IS UNIQUE`, nil); err != nil {
@@ -509,7 +508,7 @@ func TestShow_ReadOnlyTransaction(t *testing.T) {
 // or WAL), whereas a schema-writing DDL statement is rejected there.
 func TestShow_WriteTransaction(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 
 	if _, err := eng.Run(ctx, `CREATE INDEX i_wt FOR (n:Person) ON (n.email)`, nil); err != nil {

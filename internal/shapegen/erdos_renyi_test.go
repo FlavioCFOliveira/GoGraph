@@ -12,8 +12,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -64,11 +64,11 @@ func randomGolden(t *testing.T, name, got string) {
 // unordered pairs found in g's adjacency. The helper is used to
 // verify the "no parallel edges" invariant: if Size() == m and the
 // set has m members, every edge is a distinct unordered pair.
-func uniqueUndirectedPairs(g *lpg.Graph[int, int64]) map[[2]int]struct{} {
-	adj := g.AdjList()
+func uniqueUndirectedPairs(t fataler, g *lpg.Graph[int, int64]) map[[2]int]struct{} {
+	maxID := len(nodeKeys(t, g, 0))
 	pairs := make(map[[2]int]struct{})
-	for u := 0; u < int(adj.MaxNodeID()); u++ {
-		for v := range adj.Neighbours(u) {
+	for u := 0; u < maxID; u++ {
+		for v := range mustNeighbours(t, g, u) {
 			a, b := u, v
 			if a > b {
 				a, b = b, a
@@ -81,10 +81,10 @@ func uniqueUndirectedPairs(g *lpg.Graph[int, int64]) map[[2]int]struct{} {
 
 // hasSelfLoop reports whether g contains any (v, v) edge. The helper
 // is used to verify the "no self-loops" invariant.
-func hasSelfLoop(g *lpg.Graph[int, int64]) bool {
-	adj := g.AdjList()
-	for u := 0; u < int(adj.MaxNodeID()); u++ {
-		for v := range adj.Neighbours(u) {
+func hasSelfLoop(t fataler, g *lpg.Graph[int, int64]) bool {
+	maxID := len(nodeKeys(t, g, 0))
+	for u := 0; u < maxID; u++ {
+		for v := range mustNeighbours(t, g, u) {
 			if u == v {
 				return true
 			}
@@ -130,12 +130,13 @@ func TestRandom_ErdosRenyiNP_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want n:[0,1000]/50, p:[0,100]/10", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
 			assertOrder(t, g, uint64(c.n))
 			maxEdges := uint64(c.n * (c.n - 1) / 2)
-			gotSize := g.AdjList().Size()
+			gotSize := mustSize(t, g)
 			if c.pPercent == 0 && gotSize != 0 {
 				t.Fatalf("pPercent=0: Size = %d, want 0", gotSize)
 			}
@@ -146,10 +147,10 @@ func TestRandom_ErdosRenyiNP_Invariants(t *testing.T) {
 				t.Fatalf("Size = %d, exceeds upper bound %d", gotSize, maxEdges)
 			}
 			// Simple-graph invariants: no self-loops, no parallel edges.
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
+			pairs := uniqueUndirectedPairs(t, g)
 			if uint64(len(pairs)) != gotSize {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)", len(pairs), gotSize)
 			}
@@ -190,14 +191,16 @@ func TestRandom_ErdosRenyiNP_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xC0FFEE
 	g1, err := ErdosRenyiNP(50, 30, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := ErdosRenyiNP(50, 30, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -240,7 +243,8 @@ func TestRandom_ErdosRenyiNP_ExpectedEdgeCount(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", seed, err)
 		}
-		totalEdges += float64(g.AdjList().Size())
+		totalEdges += float64(mustSize(t, g))
+		lpgtest.Close(t, g)
 	}
 	sampleMean := totalEdges / float64(samples)
 	if math.Abs(sampleMean-mean) > tolerance {
@@ -253,29 +257,21 @@ func TestRandom_ErdosRenyiNP_ExpectedEdgeCount(t *testing.T) {
 func TestRandom_ErdosRenyiNP_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := ErdosRenyiNP(10, 50, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "erdos-renyi-np-n10-p50-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "erdos-renyi-np-n10-p50-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_ErdosRenyiNP_ShardFullPropagates exercises the AddEdge
-// error path of buildErdosRenyiNP. With MaxShardCapacity=1 a 300-node
-// graph is well past the 256-shard threshold; at least one AddEdge
-// from a source with intraIdx >= 1 must surface adjlist.ErrShardFull.
-// The harness bypasses the public constructor's n upper bound by
-// calling buildErdosRenyiNP directly with n=300, mirroring the
-// dags-family shard-full tests.
-//
-// pPercent is set high enough that at least one edge is attempted
-// from every source after the first 256 nodes are consumed by the
-// mapper. The seed is fixed so the test is deterministic.
-func TestRandom_ErdosRenyiNP_ShardFullPropagates(t *testing.T) {
+// TestRandom_ErdosRenyiNP_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_ErdosRenyiNP_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildErdosRenyiNP(g, 300, 100, 1); err == nil {
-		t.Fatal("buildErdosRenyiNP(g, 300, 100, 1) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildErdosRenyiNP(g, 300, 100, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildErdosRenyiNP(g, 300, 100, 1) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -319,6 +315,7 @@ func TestRandom_ErdosRenyiNM_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want n:[0,1000]/50, m:[0,499500]/50", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -326,10 +323,10 @@ func TestRandom_ErdosRenyiNM_Invariants(t *testing.T) {
 			assertSize(t, g, uint64(c.m))
 			// AC #3: exactly m unique unordered edges, no parallel
 			// edges, no self-loops.
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
+			pairs := uniqueUndirectedPairs(t, g)
 			if len(pairs) != c.m {
 				t.Fatalf("uniqueUndirectedPairs = %d, want exactly %d (parallel edges or missing edges detected)", len(pairs), c.m)
 			}
@@ -405,14 +402,16 @@ func TestRandom_ErdosRenyiNM_Determinism(t *testing.T) {
 	t.Parallel()
 	const seed uint64 = 0xDEADBEEF
 	g1, err := ErdosRenyiNM(20, 50, seed).Build(defaultCfg)
+	lpgtest.Own(t, g1)
 	if err != nil {
 		t.Fatalf("Build #1: %v", err)
 	}
 	g2, err := ErdosRenyiNM(20, 50, seed).Build(defaultCfg)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -421,26 +420,21 @@ func TestRandom_ErdosRenyiNM_Determinism(t *testing.T) {
 func TestRandom_ErdosRenyiNM_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := ErdosRenyiNM(10, 20, 42).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "erdos-renyi-nm-n10-m20-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "erdos-renyi-nm-n10-m20-seed42.txt", formatAdjacency(t, g))
 }
 
-// TestRandom_ErdosRenyiNM_ShardFullPropagates exercises the AddEdge
-// error path of buildErdosRenyiNM. The public constructor caps m at
-// 499_500 but a 300-node graph is well past the 256-shard threshold;
-// with MaxShardCapacity=1 at least one AddEdge from a source with
-// intraIdx >= 1 must surface adjlist.ErrShardFull. The harness
-// invokes the production helper directly, mirroring the dags-family
-// shard-full tests. m is set to 1000 (far enough to guarantee at
-// least one source with intraIdx >= 1 is reached).
-func TestRandom_ErdosRenyiNM_ShardFullPropagates(t *testing.T) {
+// TestRandom_ErdosRenyiNM_AddErrorPropagates proves the build helper returns the error of a
+// failed write verbatim: on a closed graph every write fails with
+// lpg.ErrClosed (the paged engine has no shard capacity to exhaust).
+func TestRandom_ErdosRenyiNM_AddErrorPropagates(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 1}
-	g := lpg.New[int, int64](cfg)
-	if err := buildErdosRenyiNM(g, 300, 1000, 1); err == nil {
-		t.Fatal("buildErdosRenyiNM(g, 300, 1000, 1) with MaxShardCapacity=1 returned nil error, want adjlist.ErrShardFull")
+	g := closedGraph(t)
+	if err := buildErdosRenyiNM(g, 300, 1000, 1); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("buildErdosRenyiNM(g, 300, 1000, 1) on a closed graph returned %v, want lpg.ErrClosed", err)
 	}
 }
 
@@ -482,7 +476,8 @@ func TestRandom_ErdosRenyiNM_UniformSamplingChiSquared(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", seed, err)
 		}
-		set := uniqueUndirectedPairs(g)
+		set := uniqueUndirectedPairs(t, g)
+		lpgtest.Close(t, g)
 		if len(set) != 1 {
 			t.Fatalf("seed=%d: produced %d unique pairs, want 1", seed, len(set))
 		}
@@ -578,37 +573,6 @@ func TestRandom_PairIndexToIJ_OutOfRange(t *testing.T) {
 }
 
 // -------------------------------------------------------------------
-// MaxShardCapacity preservation
-// -------------------------------------------------------------------
-
-// TestRandom_PreservesMaxShardCapacity confirms that both Erdős-Rényi
-// generators preserve cfg.MaxShardCapacity verbatim, mirroring the
-// other-family contracts.
-func TestRandom_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	for _, tc := range []struct {
-		name string
-		s    Shape[int, int64]
-	}{
-		{"erdos_renyi_np", ErdosRenyiNP(10, 50, 42)},
-		{"erdos_renyi_nm", ErdosRenyiNM(10, 20, 42)},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g, err := tc.s.Build(cfg)
-			if err != nil {
-				t.Fatalf("Build: %v", err)
-			}
-			if g == nil {
-				t.Fatal("Build returned nil graph")
-			}
-		})
-	}
-}
-
-// -------------------------------------------------------------------
 // Property-based sweep
 // -------------------------------------------------------------------
 
@@ -626,17 +590,18 @@ func TestRandom_Properties_RapidSweep(t *testing.T) {
 			pPercent := rapid.IntRange(0, 100).Draw(r, "p")
 			seed := rapid.Uint64().Draw(r, "seed")
 			g, err := ErdosRenyiNP(n, pPercent, seed).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d p=%d: Build: %v", n, pPercent, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("Order = %d, want %d", got, n)
 			}
 			maxSize := uint64(n * (n - 1) / 2)
-			if got := g.AdjList().Size(); got > maxSize {
+			if got := mustSize(t, g); got > maxSize {
 				t.Fatalf("Size = %d, exceeds max %d", got, maxSize)
 			}
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop")
 			}
 		})
@@ -650,19 +615,20 @@ func TestRandom_Properties_RapidSweep(t *testing.T) {
 			m := rapid.IntRange(0, maxEdges).Draw(r, "m")
 			seed := rapid.Uint64().Draw(r, "seed")
 			g, err := ErdosRenyiNM(n, m, seed).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d m=%d: Build: %v", n, m, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("Order = %d, want %d", got, n)
 			}
-			if got := g.AdjList().Size(); got != uint64(m) {
+			if got := mustSize(t, g); got != uint64(m) {
 				t.Fatalf("Size = %d, want %d", got, m)
 			}
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop")
 			}
-			if pairs := uniqueUndirectedPairs(g); len(pairs) != m {
+			if pairs := uniqueUndirectedPairs(t, g); len(pairs) != m {
 				t.Fatalf("uniqueUndirectedPairs = %d, want %d", len(pairs), m)
 			}
 		})
@@ -684,17 +650,18 @@ func TestRandom_ErdosRenyiNP_Soak(t *testing.T) {
 		pPercent = 10
 	)
 	g, err := ErdosRenyiNP(n, pPercent, 0xCAFE).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(n) {
+	if got := mustOrder(t, g); got != uint64(n) {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
 	maxEdges := uint64(n * (n - 1) / 2)
-	if got := g.AdjList().Size(); got > maxEdges {
+	if got := mustSize(t, g); got > maxEdges {
 		t.Fatalf("Size = %d, exceeds max %d", got, maxEdges)
 	}
-	if hasSelfLoop(g) {
+	if hasSelfLoop(t, g) {
 		t.Fatal("graph contains a self-loop")
 	}
 }
@@ -708,19 +675,20 @@ func TestRandom_ErdosRenyiNM_Soak(t *testing.T) {
 		m = 10_000
 	)
 	g, err := ErdosRenyiNM(n, m, 0xBEAD).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(n) {
+	if got := mustOrder(t, g); got != uint64(n) {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
-	if got := g.AdjList().Size(); got != uint64(m) {
+	if got := mustSize(t, g); got != uint64(m) {
 		t.Fatalf("Size = %d, want %d", got, m)
 	}
-	if hasSelfLoop(g) {
+	if hasSelfLoop(t, g) {
 		t.Fatal("graph contains a self-loop")
 	}
-	if pairs := uniqueUndirectedPairs(g); len(pairs) != m {
+	if pairs := uniqueUndirectedPairs(t, g); len(pairs) != m {
 		t.Fatalf("uniqueUndirectedPairs = %d, want %d (parallel edges detected)", len(pairs), m)
 	}
 }

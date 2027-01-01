@@ -10,8 +10,7 @@ package cypher
 import (
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestResolveMaxResultRows_Policy pins the zero/sentinel/positive mapping that
@@ -19,6 +18,7 @@ import (
 // unlimited sentinel maps to the internal "no limit" zero, and any positive
 // value passes through verbatim.
 func TestResolveMaxResultRows_Policy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		in   int64
@@ -43,7 +43,8 @@ func TestResolveMaxResultRows_Policy(t *testing.T) {
 // MATCH cannot materialise every row. Pre-fix the field was 0 (unlimited) and
 // this assertion failed; post-fix it equals DefaultMaxResultRows.
 func TestNewEngine_DefaultRowCapIsFinite(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 
 	eng := NewEngine(g)
 	if eng.maxResultRows == 0 {
@@ -58,7 +59,8 @@ func TestNewEngine_DefaultRowCapIsFinite(t *testing.T) {
 // TestNewEngineWithOptions_RowCapWiring covers the public knob's effect on the
 // internal field for each interpreted band, including the unlimited opt-out.
 func TestNewEngineWithOptions_RowCapWiring(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 
 	cases := []struct {
 		name string
@@ -85,7 +87,8 @@ func TestNewEngineWithOptions_RowCapWiring(t *testing.T) {
 // when capped and zero when the engine was built unlimited. The black-box
 // signature cannot read maxResultRows, so this white-box test pins the mirror.
 func TestEngine_ResultRowCap_MirrorsInternalField(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 
 	cases := []struct {
 		name string

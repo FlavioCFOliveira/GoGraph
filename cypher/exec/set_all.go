@@ -305,7 +305,7 @@ func (op *SetAllProperties) parseParamMap() error {
 	}
 	mv, isMap := v.(expr.MapValue)
 	if !isMap {
-		return fmt.Errorf("TypeError: SET %s with $%s: expected a Map but was %s", op.entityVar, op.paramName, v.Kind())
+		return &expr.EvalError{Msg: fmt.Sprintf("TypeError: SET %s with $%s: expected a Map but was %s", op.entityVar, op.paramName, v.Kind())}
 	}
 	props, nullKeys, err := exprMapValueToEntries(op.entityVar, mv)
 	if err != nil {
@@ -517,33 +517,21 @@ func lpgPropsToMapValue(props map[string]lpg.PropertyValue) expr.MapValue {
 func (op *SetAllProperties) applyExprValue(target entityBinding, v expr.Value) error {
 	if v == nil || expr.IsNull(v) {
 		if op.isReplace {
-			if err := op.clearTarget(target); err != nil {
-				return err
-			}
+			return op.edit(&target, nil, nil)
 		}
 		return nil
 	}
 	switch src := v.(type) {
 	case expr.MapValue:
 		return op.applyMapValue(target, src)
-	case expr.NodeValue:
-		nodeKey, ok := op.mutator.ResolveNodeLabel(graph.NodeID(src.ID))
-		if !ok {
-			return nil // unresolvable source: no-op (null-source semantics)
+	case expr.NodeValue, expr.RelationshipValue:
+		props, ok, err := entitySourceProps(op.mutator, src)
+		if err != nil || !ok {
+			return err
 		}
-		return op.copyFromSource(target, entityBinding{nodeKey: nodeKey})
-	case expr.RelationshipValue:
-		srcKey, srcOK := op.mutator.ResolveNodeLabel(graph.NodeID(src.StartID))
-		dstKey, dstOK := op.mutator.ResolveNodeLabel(graph.NodeID(src.EndID))
-		if !srcOK || !dstOK {
-			return nil
-		}
-		// Since rmp #2317 the value's ID IS the stable handle: carry it so
-		// copyFromSource reads the evaluated instance's own slot, not the
-		// per-pair aggregate (#2503).
-		return op.copyFromSource(target, entityBinding{isRel: true, relSrcKey: srcKey, relDstKey: dstKey, relHandle: src.ID})
+		return op.copyProps(target, props)
 	default:
-		return fmt.Errorf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", op.entityVar, v.Kind())
+		return &expr.EvalError{Msg: fmt.Sprintf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", op.entityVar, v.Kind())}
 	}
 }
 
@@ -557,22 +545,7 @@ func (op *SetAllProperties) applyMapValue(target entityBinding, mv expr.MapValue
 	if err != nil {
 		return err
 	}
-	if op.isReplace {
-		if err := op.clearTarget(target); err != nil {
-			return err
-		}
-	}
-	for _, k := range nullKeys {
-		if err := op.deleteOne(target, k); err != nil {
-			return err
-		}
-	}
-	for _, p := range props {
-		if err := op.writeOne(target, p.key, p.value); err != nil {
-			return err
-		}
-	}
-	return nil
+	return op.edit(&target, propEntries(props, new([]PropEntry)), nullKeys)
 }
 
 // effectiveMap returns the (entries, nullKeys) to apply for the current row:
@@ -619,58 +592,43 @@ func (op *SetAllProperties) targetIsNullRow(row Row) bool {
 // target. The full property snapshot is taken before any write, so reading
 // from a relationship and writing to the same relationship is safe.
 //
-// When the source variable is bound to a MAP value (rather than a node or
-// relationship) — e.g. `UNWIND [{x:1}] AS r … SET n = r` — the map is applied
-// as a whole-entity map, mirroring `SET n = {…}`. Without this the map value
-// falls through resolveEntityBinding's non-entity default and is silently
-// swallowed as a no-op, a fail-silent Consistency defect (#2030).
+// A cell that holds a value and not the id of an entity is applied as the same value
+// written in the statement is ([SetAllProperties.applyExprValue]): a map
+// (`UNWIND [{x:1}] AS r … SET n = r`, #2030), a node or relationship a projection
+// carried, null, or anything else, which is a TypeError.
 func (op *SetAllProperties) applyEntityCopy(target entityBinding, row Row) error {
-	if colIdx, ok := op.schema[op.sourceVar]; ok && colIdx < len(row) {
-		if mv, isMap := row[colIdx].(expr.MapValue); isMap {
-			return op.applyMapValue(target, mv)
-		}
+	colIdx, ok := op.schema[op.sourceVar]
+	if !ok || colIdx >= len(row) {
+		return op.applyExprValue(target, expr.Null)
 	}
-
+	if _, isID := row[colIdx].(expr.IntegerValue); !isID {
+		return op.applyExprValue(target, row[colIdx])
+	}
 	src, err := resolveEntityBinding(op.sourceVar, op.schema, op.srcRelCols, row, op.mutator)
 	if err != nil {
-		// Source is missing/null/unbound: treat as no-op (openCypher's
-		// null-source semantics).
-		return nil //nolint:nilerr // missing source variable is a no-op
+		return nil //nolint:nilerr // an entity whose nodes do not resolve is copied from as nothing
 	}
-	return op.copyFromSource(target, src)
+	var props map[string]lpg.PropertyValue
+	if src.isRel {
+		props, err = relSourceProps(op.mutator, src)
+	} else {
+		props, err = nodeSourceProps(op.mutator, src.nodeKey)
+	}
+	if err != nil {
+		return err
+	}
+	return op.copyProps(target, props)
 }
 
-// copyFromSource writes every property of the resolved source entity to the
-// target. The full property snapshot is taken before any write, so copying a
-// relationship onto itself is safe. Existing target properties are cleared
-// first for `=` (replace) semantics.
-//
-// A relationship source is read exactly as reads route: the cells of the bound
-// instance's own slot when a slot carries its handle, the per-pair store
-// otherwise ([relInstanceProps]). Copying from the aggregate leaked a
-// parallel TWIN's keys into the target — `SET x = r` copied a map that
-// `RETURN properties(r)` never showed (#2503, the source-side sibling of the
-// #2502 refresh routing).
-func (op *SetAllProperties) copyFromSource(target, src entityBinding) error {
-	var sourceProps map[string]lpg.PropertyValue
-	if src.isRel {
-		sourceProps = relInstanceProps(op.mutator, src.relSrcKey, src.relDstKey, src.relHandle)
-	} else {
-		sourceProps = op.mutator.NodeProperties(src.nodeKey)
-	}
-
-	if op.isReplace {
-		if err := op.clearTarget(target); err != nil {
-			return err
-		}
-	}
-
+// copyProps writes sourceProps, a snapshot of every property of the source entity, to
+// the target: copying an entity onto itself is safe. Existing target properties are
+// cleared first for `=` (replace) semantics.
+func (op *SetAllProperties) copyProps(target entityBinding, sourceProps map[string]lpg.PropertyValue) error {
+	props := make([]PropEntry, 0, len(sourceProps))
 	for k, v := range sourceProps {
-		if err := op.writeOne(target, k, v); err != nil {
-			return err
-		}
+		props = append(props, PropEntry{Key: k, Value: v})
 	}
-	return nil
+	return op.edit(&target, props, nil)
 }
 
 // applyMap writes the source map to the target for the given row: the static
@@ -683,47 +641,13 @@ func (op *SetAllProperties) applyMap(target entityBinding, row Row) error {
 	if err != nil {
 		return err
 	}
-	if op.isReplace {
-		if err := op.clearTarget(target); err != nil {
-			return err
-		}
-	}
-	for _, k := range nullKeys {
-		if err := op.deleteOne(target, k); err != nil {
-			return err
-		}
-	}
-	for _, p := range parsedMap {
-		if err := op.writeOne(target, p.key, p.value); err != nil {
-			return err
-		}
-	}
-	return nil
+	return op.edit(&target, propEntries(parsedMap, new([]PropEntry)), nullKeys)
 }
 
-// clearTarget removes every property from the target entity. Used to
-// implement `SET n = …` (replace) semantics. For relationships the per-pair
-// removal is mirrored to the per-instance by-handle store (#1686). For node
-// writes with a constraint registry attached, each removed value's UNIQUE
-// reservation is released so the registry stays in sync with the graph (a
-// value freed by a replace must become available again) — mirroring
-// delNodePropConstrained in merge_setall.go.
-func (op *SetAllProperties) clearTarget(target entityBinding) error {
-	if target.isRel {
-		for k := range relClearKeys(op.mutator, target.relSrcKey, target.relDstKey, target.relHandle) {
-			if err := op.deleteOne(target, k); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for k := range nodeClearKeys(op.mutator, target.nodeKey) {
-		// DelNodeProperty releases, at the mutator choke point (rmp #2358).
-		if err := op.mutator.DelNodeProperty(target.nodeKey, k); err != nil {
-			return err
-		}
-	}
-	return nil
+// edit sets props on target and removes nullKeys and, for `SET n = …`, every other
+// property, in one write.
+func (op *SetAllProperties) edit(target *entityBinding, props []PropEntry, nullKeys []string) error {
+	return editProps(op.mutator, target, &PropsEdit{Set: props, Remove: nullKeys, Replace: op.isReplace, CountReplaced: true})
 }
 
 // txVisiblePropertyEnumerator is the optional reader that enumerates an
@@ -772,7 +696,7 @@ func nodeClearKeys(mut GraphMutator, n string) map[string]struct{} {
 // tear down for the bound relationship: the keys of its own slot, or of the
 // per-pair store for a handle-less slot ([relInstanceProps]). The pair
 // aggregate would also name keys only a parallel twin carries (#2502). Shared
-// by [SetAllProperties.clearTarget] and [SetProperty.applyToRelationship].
+// by [editProps] and the MERGE actions.
 //
 // With a resolved handle the instance's slot is also read in THIS transaction's
 // view, for the reason [nodeClearKeys] records (rmp #2943): a peer's
@@ -792,48 +716,6 @@ func relClearKeys(mut GraphMutator, srcKey, dstKey string, handle uint64) map[st
 		}
 	}
 	return keys
-}
-
-// writeOne writes a single (key, value) pair to the target, dispatching to the
-// node or relationship mutator method. For node writes with a constraint
-// registry attached, the node's own prior value for key is released before the
-// uniqueness check (so an idempotent self-set — SET n = {pk: <same>} — is not
-// rejected as its own duplicate) and a genuine violation is returned as an
-// error so the enclosing statement rolls back atomically rather than being
-// silently skipped (a partial-commit / silent-data-loss defect). This mirrors
-// setNodePropConstrained in merge_setall.go and the per-property SET path in
-// set.go. A relationship write goes to its own slot when a slot carries its
-// handle, and to the per-pair store otherwise ([setRelPropByHandleOrPair]).
-func (op *SetAllProperties) writeOne(target entityBinding, key string, value lpg.PropertyValue) error {
-	if target.isRel {
-		return setRelPropByHandleOrPair(op.mutator, target.relSrcKey, target.relDstKey, target.relHandle, key, value)
-	}
-	// Released-then-reserved inside SetNodeProperty, at the mutator choke point,
-	// which is also what returns a genuine violation as an error so the enclosing
-	// statement rolls back atomically rather than silently skipping (rmp #2358).
-	if serr := op.mutator.SetNodeProperty(target.nodeKey, key, value); serr != nil {
-		return serr
-	}
-	return nil
-}
-
-// deleteOne removes a single property from the target, dispatching to the
-// node or relationship mutator method. A relationship removal follows the rule
-// of [SetAllProperties.writeOne] ([delRelPropByHandleOrPair]). For node writes
-// with a constraint registry attached, the removed value's UNIQUE reservation
-// is released so the registry stays in sync with the graph.
-func (op *SetAllProperties) deleteOne(target entityBinding, key string) error {
-	if target.isRel {
-		// The targeted instance alone; -properties is gated on its own cells
-		// (#2501): a whole-entity replace teardown must not count a key the
-		// targeted parallel instance never carried.
-		return delRelPropByHandleOrPair(op.mutator, target.relSrcKey, target.relDstKey, target.relHandle, key)
-	}
-	// DelNodeProperty releases, at the mutator choke point (rmp #2358).
-	if err := op.mutator.DelNodeProperty(target.nodeKey, key); err != nil {
-		return err
-	}
-	return nil
 }
 
 // Close closes the child operator.

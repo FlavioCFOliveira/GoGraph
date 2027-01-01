@@ -10,9 +10,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // classicGoldenDir is the directory holding the classic-family
@@ -77,6 +76,7 @@ func TestClassic_Path_Invariants(t *testing.T) {
 					t.Fatalf("Knobs = %#v, want exactly one n:[0,100000] default 5", got)
 				}
 				g, err := s.Build(defaultCfg)
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("Build: %v", err)
 				}
@@ -116,10 +116,11 @@ func TestClassic_Path_Goldens(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := Path(n).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			classicGolden(t, fmt.Sprintf("path-n%d-directed.txt", n), formatAdjacency(g))
+			classicGolden(t, fmt.Sprintf("path-n%d-directed.txt", n), formatAdjacency(t, g))
 		})
 	}
 }
@@ -143,6 +144,7 @@ func TestClassic_Cycle_Invariants(t *testing.T) {
 				t.Fatalf("Name = %q, want %q", got, want)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -156,6 +158,7 @@ func TestClassic_Cycle_Invariants(t *testing.T) {
 		t.Run(fmt.Sprintf("undirected_n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := Cycle(n, false).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -163,7 +166,7 @@ func TestClassic_Cycle_Invariants(t *testing.T) {
 			assertSize(t, g, uint64(n))
 			// 2-regular: every node has degree 2.
 			for v := 0; v < n; v++ {
-				if got := degreeUndirected(g, v); got != 2 {
+				if got := degreeUndirected(t, g, v); got != 2 {
 					t.Fatalf("undirected cycle n=%d, deg(%d) = %d, want 2", n, v, got)
 				}
 			}
@@ -221,10 +224,11 @@ func TestClassic_Cycle_Goldens(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := Cycle(n, true).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			classicGolden(t, fmt.Sprintf("cycle-n%d-directed.txt", n), formatAdjacency(g))
+			classicGolden(t, fmt.Sprintf("cycle-n%d-directed.txt", n), formatAdjacency(t, g))
 		})
 	}
 }
@@ -247,6 +251,7 @@ func TestClassic_Star_Invariants(t *testing.T) {
 					t.Fatalf("Name = %q, want %q", got, want)
 				}
 				g, err := s.Build(defaultCfg)
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("Build: %v", err)
 				}
@@ -258,20 +263,20 @@ func TestClassic_Star_Invariants(t *testing.T) {
 				assertSize(t, g, wantSize)
 				if n >= 2 {
 					if out {
-						if got := degreeOut(g, 0); got != n-1 {
+						if got := degreeOut(t, g, 0); got != n-1 {
 							t.Fatalf("out-degree(centre) = %d, want %d", got, n-1)
 						}
 						for v := 1; v < n; v++ {
-							if got := degreeOut(g, v); got != 0 {
+							if got := degreeOut(t, g, v); got != 0 {
 								t.Fatalf("out-degree(leaf %d) = %d, want 0", v, got)
 							}
 						}
 					} else {
-						if got := degreeOut(g, 0); got != 0 {
+						if got := degreeOut(t, g, 0); got != 0 {
 							t.Fatalf("out-degree(centre, incoming variant) = %d, want 0", got)
 						}
 						for v := 1; v < n; v++ {
-							if got := degreeOut(g, v); got != 1 {
+							if got := degreeOut(t, g, v); got != 1 {
 								t.Fatalf("out-degree(leaf %d, incoming variant) = %d, want 1", v, got)
 							}
 						}
@@ -312,10 +317,11 @@ func TestClassic_Star_Goldens(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := Star(n, true).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			classicGolden(t, fmt.Sprintf("star-n%d-outgoing.txt", n), formatAdjacency(g))
+			classicGolden(t, fmt.Sprintf("star-n%d-outgoing.txt", n), formatAdjacency(t, g))
 		})
 	}
 }
@@ -348,21 +354,22 @@ func TestClassic_DoubleStar_Invariants(t *testing.T) {
 					t.Fatalf("Knob names = %q,%q, want k1,k2", knobs[0].Name, knobs[1].Name)
 				}
 				g, err := s.Build(defaultCfg)
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("Build: %v", err)
 				}
 				assertOrder(t, g, uint64(2+k1+k2))
 				assertSize(t, g, uint64(k1+k2+1))
 				// Centre degrees.
-				if got := degreeUndirected(g, 0); got != k1+1 {
+				if got := degreeUndirected(t, g, 0); got != k1+1 {
 					t.Fatalf("deg(centre0) = %d, want %d", got, k1+1)
 				}
-				if got := degreeUndirected(g, 1); got != k2+1 {
+				if got := degreeUndirected(t, g, 1); got != k2+1 {
 					t.Fatalf("deg(centre1) = %d, want %d", got, k2+1)
 				}
 				// Leaf degrees.
 				for v := 2; v < 2+k1+k2; v++ {
-					if got := degreeUndirected(g, v); got != 1 {
+					if got := degreeUndirected(t, g, v); got != 1 {
 						t.Fatalf("deg(leaf %d) = %d, want 1", v, got)
 					}
 				}
@@ -394,10 +401,11 @@ func TestClassic_DoubleStar_PanicsOnNegative(t *testing.T) {
 func TestClassic_DoubleStar_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := DoubleStar(3, 3).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	classicGolden(t, "double-star-k1-3-k2-3.txt", formatAdjacency(g))
+	classicGolden(t, "double-star-k1-3-k2-3.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -419,6 +427,7 @@ func TestClassic_Complete_Invariants(t *testing.T) {
 					t.Fatalf("Name = %q, want %q", got, want)
 				}
 				g, err := s.Build(defaultCfg)
+				lpgtest.Own(t, g)
 				if err != nil {
 					t.Fatalf("Build: %v", err)
 				}
@@ -436,7 +445,7 @@ func TestClassic_Complete_Invariants(t *testing.T) {
 				}
 				if !directed && n >= 3 {
 					want := uint64(n) * uint64(n-1) * uint64(n-2) / 6
-					if got := countTrianglesUndirected(g, n); got != want {
+					if got := countTrianglesUndirected(t, g, n); got != want {
 						t.Fatalf("triangle count = %d, want C(%d,3) = %d", got, n, want)
 					}
 				}
@@ -447,7 +456,7 @@ func TestClassic_Complete_Invariants(t *testing.T) {
 							if i == j {
 								continue
 							}
-							if !g.AdjList().HasEdge(i, j) {
+							if !mustHasEdge(t, g, i, j) {
 								t.Fatalf("directed K_%d missing edge %d->%d", n, i, j)
 							}
 						}
@@ -455,7 +464,7 @@ func TestClassic_Complete_Invariants(t *testing.T) {
 				} else {
 					for i := 0; i < n; i++ {
 						for j := i + 1; j < n; j++ {
-							if !g.AdjList().HasEdge(i, j) || g.AdjList().HasEdge(j, i) {
+							if !mustHasEdge(t, g, i, j) || mustHasEdge(t, g, j, i) {
 								t.Fatalf("undirected K_%d: edge {%d,%d} is not the single arc %d->%d", n, i, j, i, j)
 							}
 						}
@@ -486,10 +495,11 @@ func TestClassic_Complete_Goldens(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			t.Parallel()
 			g, err := Complete(n, true).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			classicGolden(t, fmt.Sprintf("complete-n%d-directed.txt", n), formatAdjacency(g))
+			classicGolden(t, fmt.Sprintf("complete-n%d-directed.txt", n), formatAdjacency(t, g))
 		})
 	}
 }
@@ -516,6 +526,7 @@ func TestClassic_CompleteBipartite_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want m,n", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -523,13 +534,13 @@ func TestClassic_CompleteBipartite_Invariants(t *testing.T) {
 			assertSize(t, g, uint64(pair.m)*uint64(pair.n))
 			// Left side degrees (every left node connects to all n right nodes).
 			for v := 0; v < pair.m; v++ {
-				if got := degreeUndirected(g, v); got != pair.n {
+				if got := degreeUndirected(t, g, v); got != pair.n {
 					t.Fatalf("left node %d degree = %d, want %d", v, got, pair.n)
 				}
 			}
 			// Right side degrees.
 			for v := pair.m; v < pair.m+pair.n; v++ {
-				if got := degreeUndirected(g, v); got != pair.m {
+				if got := degreeUndirected(t, g, v); got != pair.m {
 					t.Fatalf("right node %d degree = %d, want %d", v, got, pair.m)
 				}
 			}
@@ -564,10 +575,11 @@ func TestClassic_CompleteBipartite_Goldens(t *testing.T) {
 		t.Run(fmt.Sprintf("m=%d_n=%d", pair.m, pair.n), func(t *testing.T) {
 			t.Parallel()
 			g, err := CompleteBipartite(pair.m, pair.n).Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			classicGolden(t, fmt.Sprintf("complete-bipartite-m%d-n%d.txt", pair.m, pair.n), formatAdjacency(g))
+			classicGolden(t, fmt.Sprintf("complete-bipartite-m%d-n%d.txt", pair.m, pair.n), formatAdjacency(t, g))
 		})
 	}
 }
@@ -603,6 +615,7 @@ func TestClassic_Multipartite_Invariants(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want empty (variadic parts)", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
@@ -634,10 +647,11 @@ func TestClassic_Multipartite_PanicsOnNegative(t *testing.T) {
 func TestClassic_Multipartite_Golden(t *testing.T) {
 	t.Parallel()
 	g, err := Multipartite([]int{2, 3, 4}).Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	classicGolden(t, "multipartite-2-3-4.txt", formatAdjacency(g))
+	classicGolden(t, "multipartite-2-3-4.txt", formatAdjacency(t, g))
 }
 
 // TestClassic_Multipartite_DefensiveCopy ensures that mutating the
@@ -649,10 +663,11 @@ func TestClassic_Multipartite_DefensiveCopy(t *testing.T) {
 	s := Multipartite(parts)
 	parts[0] = 100 // would inflate Order to 99+3+4 = 106 without the copy
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != 9 {
+	if got := mustOrder(t, g); got != 9 {
 		t.Fatalf("Order = %d, want 9 (caller mutation must not leak)", got)
 	}
 }
@@ -679,6 +694,7 @@ func TestClassic_Multipartite_Property(t *testing.T) {
 	rapid.Check(t, func(r *rapid.T) {
 		parts := rapid.SliceOfN(rapid.IntRange(0, 50), 1, 6).Draw(r, "parts")
 		g, err := Multipartite(parts).Build(defaultCfg)
+		defer lpgtest.Close(r, g)
 		if err != nil {
 			t.Fatalf("parts=%v: Build: %v", parts, err)
 		}
@@ -686,10 +702,10 @@ func TestClassic_Multipartite_Property(t *testing.T) {
 		for _, p := range parts {
 			total += p
 		}
-		if got := g.AdjList().Order(); got != uint64(total) {
+		if got := mustOrder(t, g); got != uint64(total) {
 			t.Fatalf("parts=%v: Order = %d, want %d", parts, got, total)
 		}
-		if got, want := g.AdjList().Size(), expectedMultipartiteSize(parts); got != want {
+		if got, want := mustSize(t, g), expectedMultipartiteSize(parts); got != want {
 			t.Fatalf("parts=%v: Size = %d, want %d", parts, got, want)
 		}
 	})
@@ -715,17 +731,18 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			n := rapid.IntRange(0, 200).Draw(r, "n")
 			directed := rapid.Bool().Draw(r, "directed")
 			g, err := Path(n).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d directed=%v: Build: %v", n, directed, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("Order = %d, want %d", got, n)
 			}
 			wantSize := uint64(0)
 			if n > 1 {
 				wantSize = uint64(n - 1)
 			}
-			if got := g.AdjList().Size(); got != wantSize {
+			if got := mustSize(t, g); got != wantSize {
 				t.Fatalf("Size = %d, want %d", got, wantSize)
 			}
 		})
@@ -736,13 +753,14 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 		rapid.Check(t, func(r *rapid.T) {
 			n := rapid.IntRange(1, 200).Draw(r, "n")
 			g, err := Cycle(n, true).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d: Build: %v", n, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("Order = %d, want %d", got, n)
 			}
-			if got := g.AdjList().Size(); got != uint64(n) {
+			if got := mustSize(t, g); got != uint64(n) {
 				t.Fatalf("Size = %d, want %d", got, n)
 			}
 		})
@@ -753,13 +771,14 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 		rapid.Check(t, func(r *rapid.T) {
 			n := rapid.IntRange(3, 200).Draw(r, "n")
 			g, err := Cycle(n, false).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d: Build: %v", n, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("Order = %d, want %d", got, n)
 			}
-			if got := g.AdjList().Size(); got != uint64(n) {
+			if got := mustSize(t, g); got != uint64(n) {
 				t.Fatalf("Size = %d, want %d", got, n)
 			}
 		})
@@ -771,17 +790,18 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			n := rapid.IntRange(0, 200).Draw(r, "n")
 			out := rapid.Bool().Draw(r, "outgoing")
 			g, err := Star(n, out).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d out=%v: Build: %v", n, out, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("Order = %d, want %d", got, n)
 			}
 			wantSize := uint64(0)
 			if n > 1 {
 				wantSize = uint64(n - 1)
 			}
-			if got := g.AdjList().Size(); got != wantSize {
+			if got := mustSize(t, g); got != wantSize {
 				t.Fatalf("Size = %d, want %d", got, wantSize)
 			}
 		})
@@ -793,13 +813,14 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			k1 := rapid.IntRange(0, 100).Draw(r, "k1")
 			k2 := rapid.IntRange(0, 100).Draw(r, "k2")
 			g, err := DoubleStar(k1, k2).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("k1=%d k2=%d: Build: %v", k1, k2, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(2+k1+k2) {
+			if got := mustOrder(t, g); got != uint64(2+k1+k2) {
 				t.Fatalf("Order = %d, want %d", got, 2+k1+k2)
 			}
-			if got := g.AdjList().Size(); got != uint64(k1+k2+1) {
+			if got := mustSize(t, g); got != uint64(k1+k2+1) {
 				t.Fatalf("Size = %d, want %d", got, k1+k2+1)
 			}
 		})
@@ -813,10 +834,11 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			n := rapid.IntRange(0, 60).Draw(r, "n")
 			directed := rapid.Bool().Draw(r, "directed")
 			g, err := Complete(n, directed).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("n=%d directed=%v: Build: %v", n, directed, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("Order = %d, want %d", got, n)
 			}
 			want := uint64(n) * uint64(n-1)
@@ -826,7 +848,7 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			if n == 0 {
 				want = 0
 			}
-			if got := g.AdjList().Size(); got != want {
+			if got := mustSize(t, g); got != want {
 				t.Fatalf("Size = %d, want %d", got, want)
 			}
 		})
@@ -838,56 +860,18 @@ func TestClassic_Properties_RapidSweep(t *testing.T) {
 			m := rapid.IntRange(0, 60).Draw(r, "m")
 			n := rapid.IntRange(0, 60).Draw(r, "n")
 			g, err := CompleteBipartite(m, n).Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("m=%d n=%d: Build: %v", m, n, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(m+n) {
+			if got := mustOrder(t, g); got != uint64(m+n) {
 				t.Fatalf("Order = %d, want %d", got, m+n)
 			}
-			if got := g.AdjList().Size(); got != uint64(m)*uint64(n) {
+			if got := mustSize(t, g); got != uint64(m)*uint64(n) {
 				t.Fatalf("Size = %d, want %d", got, m*n)
 			}
 		})
 	})
-}
-
-// -------------------------------------------------------------------
-// MaxShardCapacity preservation
-// -------------------------------------------------------------------
-
-// TestClassic_PreservesMaxShardCapacity confirms that every classic
-// generator preserves cfg.MaxShardCapacity verbatim, mirroring the
-// trivial-family contract.
-func TestClassic_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-	for _, tc := range []struct {
-		name string
-		s    Shape[int, int64]
-	}{
-		{"path", Path(3)},
-		{"cycle_directed", Cycle(3, true)},
-		{"cycle_undirected", Cycle(3, false)},
-		{"star_outgoing", Star(3, true)},
-		{"star_incoming", Star(3, false)},
-		{"double_star", DoubleStar(1, 1)},
-		{"complete_directed", Complete(3, true)},
-		{"complete_undirected", Complete(3, false)},
-		{"complete_bipartite", CompleteBipartite(2, 2)},
-		{"multipartite", Multipartite([]int{1, 2})},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g, err := tc.s.Build(cfg)
-			if err != nil {
-				t.Fatalf("Build: %v", err)
-			}
-			if g == nil {
-				t.Fatal("Build returned nil graph")
-			}
-		})
-	}
 }
 
 // -------------------------------------------------------------------
@@ -926,12 +910,11 @@ func bipartitePairs() []bipartitePair {
 func pathDiameter(n int) uint64 { return uint64(n - 1) }
 
 // degreeOut returns the number of outgoing neighbours of v in g
-// — i.e., len(adjacency[v]) — by iterating g.AdjList().Neighbours
-// once. The helper exists because [adjlist.AdjList] does not expose
-// a Degree accessor.
-func degreeOut(g *lpg.Graph[int, int64], v int) int {
+// — i.e., len(adjacency[v]) — by iterating its out-neighbours once
+// through the fallible read API (see [mustNeighbours]).
+func degreeOut(t fataler, g *lpg.Graph[int, int64], v int) int {
 	d := 0
-	for range g.AdjList().Neighbours(v) {
+	for range mustNeighbours(t, g, v) {
 		d++
 	}
 	return d
@@ -941,17 +924,16 @@ func degreeOut(g *lpg.Graph[int, int64], v int) int {
 // stores one arc per edge for: every arc with v as an endpoint counts
 // once, a self-loop included. It is the out-degree of v in the
 // symmetric projection (csr.CSR.BuildSymmetric).
-func degreeUndirected(g *lpg.Graph[int, int64], v int) int {
-	a := g.AdjList()
+func degreeUndirected(t fataler, g *lpg.Graph[int, int64], v int) int {
+	t.Helper()
 	d := 0
-	a.Mapper().Walk(func(_ graph.NodeID, u int) bool {
-		for w := range a.Neighbours(u) {
+	for _, u := range nodeKeys(t, g, 0) {
+		for w := range mustNeighbours(t, g, u) {
 			if u == v || w == v {
 				d++
 			}
 		}
-		return true
-	})
+	}
 	return d
 }
 
@@ -968,31 +950,31 @@ func assertDegreeSequencePath(t *testing.T, g *lpg.Graph[int, int64], n int, dir
 	}
 	if directed {
 		for v := 0; v < n-1; v++ {
-			if got := degreeOut(g, v); got != 1 {
+			if got := degreeOut(t, g, v); got != 1 {
 				t.Fatalf("directed Path n=%d: out-deg(%d) = %d, want 1", n, v, got)
 			}
 		}
-		if got := degreeOut(g, n-1); got != 0 {
+		if got := degreeOut(t, g, n-1); got != 0 {
 			t.Fatalf("directed Path n=%d: out-deg(%d) = %d, want 0", n, n-1, got)
 		}
 		return
 	}
 	// Undirected.
 	if n == 1 {
-		if got := degreeUndirected(g, 0); got != 0 {
+		if got := degreeUndirected(t, g, 0); got != 0 {
 			t.Fatalf("undirected Path n=1: deg(0) = %d, want 0", got)
 		}
 		return
 	}
 	// Endpoints have degree 1; interiors have degree 2.
-	if got := degreeUndirected(g, 0); got != 1 {
+	if got := degreeUndirected(t, g, 0); got != 1 {
 		t.Fatalf("undirected Path n=%d: deg(0) = %d, want 1", n, got)
 	}
-	if got := degreeUndirected(g, n-1); got != 1 {
+	if got := degreeUndirected(t, g, n-1); got != 1 {
 		t.Fatalf("undirected Path n=%d: deg(%d) = %d, want 1", n, n-1, got)
 	}
 	for v := 1; v < n-1; v++ {
-		if got := degreeUndirected(g, v); got != 2 {
+		if got := degreeUndirected(t, g, v); got != 2 {
 			t.Fatalf("undirected Path n=%d: deg(%d) = %d, want 2", n, v, got)
 		}
 	}
@@ -1027,7 +1009,7 @@ func assertNoIntraGroupEdges(t *testing.T, g *lpg.Graph[int, int64], parts []int
 		off += p
 	}
 	for u, group := range groupOf {
-		for v := range g.AdjList().Neighbours(u) {
+		for v := range mustNeighbours(t, g, u) {
 			if groupOf[v] == group {
 				t.Fatalf("intra-group edge in K_%v: %d -> %d (both in group %d)", parts, u, v, group)
 			}
@@ -1046,16 +1028,15 @@ func sum(parts []int) int {
 // countTrianglesUndirected counts unordered triples {a,b,c} that
 // form a triangle in g, by brute force over O(n^3). Used only on
 // the goldenSizes n-sweep so the cost is bounded.
-func countTrianglesUndirected(g *lpg.Graph[int, int64], n int) uint64 {
+func countTrianglesUndirected(t fataler, g *lpg.Graph[int, int64], n int) uint64 {
 	var c uint64
-	a := g.AdjList()
 	for i := 0; i < n; i++ {
 		for j := i + 1; j < n; j++ {
-			if !a.HasEdge(i, j) {
+			if !mustHasEdge(t, g, i, j) {
 				continue
 			}
 			for k := j + 1; k < n; k++ {
-				if a.HasEdge(j, k) && a.HasEdge(i, k) {
+				if mustHasEdge(t, g, j, k) && mustHasEdge(t, g, i, k) {
 					c++
 				}
 			}
@@ -1068,14 +1049,14 @@ func countTrianglesUndirected(g *lpg.Graph[int, int64], n int) uint64 {
 // boilerplate to a single line.
 func assertOrder(t *testing.T, g *lpg.Graph[int, int64], want uint64) {
 	t.Helper()
-	if got := g.AdjList().Order(); got != want {
+	if got := mustOrder(t, g); got != want {
 		t.Fatalf("Order = %d, want %d", got, want)
 	}
 }
 
 func assertSize(t *testing.T, g *lpg.Graph[int, int64], want uint64) {
 	t.Helper()
-	if got := g.AdjList().Size(); got != want {
+	if got := mustSize(t, g); got != want {
 		t.Fatalf("Size = %d, want %d", got, want)
 	}
 }
@@ -1089,7 +1070,7 @@ func assertSize(t *testing.T, g *lpg.Graph[int, int64], want uint64) {
 // the cost is well under a millisecond per call.
 //
 // "As-undirected" means the helper considers both the forward
-// adjacency (g.AdjList().Neighbours(u)) and an inverted adjacency
+// adjacency (mustNeighbours(t, g, u)) and an inverted adjacency
 // reconstructed by a single O(m) pre-pass. This makes the helper
 // usable on directed shapes (Star with outgoing=true, directed Path,
 // directed Complete) whose forward adjacency alone is not strongly
@@ -1098,7 +1079,7 @@ func assertSize(t *testing.T, g *lpg.Graph[int, int64], want uint64) {
 // catalogue's diameter is defined against.
 func assertDiameter(t *testing.T, shape string, g *lpg.Graph[int, int64], want uint64) {
 	t.Helper()
-	if got := bfsDiameterAsUndirected(g); got != want {
+	if got := bfsDiameterAsUndirected(t, g); got != want {
 		t.Fatalf("%s diameter = %d, want %d", shape, got, want)
 	}
 }
@@ -1109,20 +1090,8 @@ func assertDiameter(t *testing.T, shape string, g *lpg.Graph[int, int64], want u
 // BFS from every node finds the longest shortest path.
 //
 // Returns 0 for graphs with 0 or 1 nodes.
-func bfsDiameterAsUndirected(g *lpg.Graph[int, int64]) uint64 {
-	adj := g.AdjList()
-	maxID := uint64(adj.MaxNodeID())
-	if maxID == 0 {
-		return 0
-	}
-	nodes := make([]int, 0, maxID)
-	for id := uint64(0); id < maxID; id++ {
-		v, ok := adj.Mapper().Resolve(graph.NodeID(id))
-		if !ok {
-			continue
-		}
-		nodes = append(nodes, v)
-	}
+func bfsDiameterAsUndirected(t fataler, g *lpg.Graph[int, int64]) uint64 {
+	nodes := nodeKeys(t, g, 0)
 	if len(nodes) <= 1 {
 		return 0
 	}
@@ -1139,7 +1108,7 @@ func bfsDiameterAsUndirected(g *lpg.Graph[int, int64]) uint64 {
 		return m
 	}
 	for _, u := range nodes {
-		for v := range adj.Neighbours(u) {
+		for v := range mustNeighbours(t, g, u) {
 			ensure(u)[v] = struct{}{}
 			ensure(v)[u] = struct{}{}
 		}

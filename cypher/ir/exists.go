@@ -25,8 +25,8 @@ import (
 //     backward compatibility.
 //
 // correlationVars are the variable names that are in scope in the outer plan,
-// computed by [liveOutputVarSlice]. Neither of the two obvious shortcuts is
-// correct: outer.Vars() is too NARROW and collectAllVars(outer) is too WIDE.
+// computed by [planFacts.live]. Neither of the two obvious shortcuts is
+// correct: outer.Vars() is too NARROW and the set of every variable of outer is too WIDE.
 // See [existsSubPlan] for both failure modes.
 
 // translateExistsPredicate inspects predExpr and, if it is a top-level EXISTS
@@ -80,7 +80,7 @@ func isUnionBody(e *ast.ExistsSubquery) bool {
 // route the matching exec.Argument instance per outer row.
 //
 // The correlation set must be the outer plan's SCOPE, and it is computed by
-// [liveOutputVarSlice]. Getting it from either of the two neighbouring
+// [planFacts.live]. Getting it from either of the two neighbouring
 // definitions is wrong, in opposite directions, and each error is a silent
 // wrong answer rather than a failure (rmp #2659).
 //
@@ -103,7 +103,7 @@ func isUnionBody(e *ast.ExistsSubquery) bool {
 //     `id(a)`, `a` itself — lands on a slot the row does not carry and
 //     evaluates to null.
 //
-// Too WIDE — collectAllVars(outer). That walker descends every child, and
+// Too WIDE — the set of every variable of outer. That walk descends every child, and
 // [SemiApply.Children] / [AntiSemiApply.Children] return {Outer, Inner} while
 // [SemiApply.Vars] is documented as "only outer variables are visible
 // downstream". It therefore harvests a PRIOR subquery's private bindings, and
@@ -134,12 +134,12 @@ func isUnionBody(e *ast.ExistsSubquery) bool {
 // (clauses/with-where/WithWhere7.feature [1] and [3]).
 func (t *translator) existsSubPlan(exists *ast.ExistsSubquery, outer LogicalPlan, outerArgTag uint32) (LogicalPlan, error) {
 	// Scope-accurate and deterministically ordered — see the doc comment.
-	corrVars := liveOutputVarSlice(outer)
-	arg := NewArgumentWithTag(corrVars, outerArgTag)
+	arg := t.argument(t.facts(outer), false, outerArgTag)
+	defer t.enterPerRow()()
 
 	// EXISTS { pattern } — translate the pattern with the Argument as base.
 	if exists.Pattern != nil {
-		plan, err := t.matchPattern(exists.Pattern, arg, false)
+		plan, where, err := t.matchPattern(exists.Pattern, wherePredicate(exists.Where), arg, false)
 		if err != nil {
 			return nil, err
 		}
@@ -147,8 +147,8 @@ func (t *translator) existsSubPlan(exists *ast.ExistsSubquery, outer LogicalPlan
 		// EXISTS { (n)-->(m) WHERE n.prop = m.prop }) becomes a
 		// Selection wrapping the matched plan, so SemiApply / AntiSemiApply
 		// only see rows that satisfy the WHERE filter.
-		if exists.Where != nil {
-			plan = NewSelectionExpr(exists.Where.Predicate.String(), exists.Where.Predicate, plan)
+		if where != nil {
+			plan = NewSelectionExpr(where.String(), where, plan)
 		}
 		return plan, nil
 	}
@@ -156,54 +156,15 @@ func (t *translator) existsSubPlan(exists *ast.ExistsSubquery, outer LogicalPlan
 	// EXISTS { MATCH … } — translate the full subquery. A UNION body never
 	// reaches here: translateExistsPredicate routes it to the expression path.
 	if body, ok := exists.Query.(*ast.SingleQuery); ok && body != nil {
-		// Replace the first reading clause scan root with arg by processing the
-		// subquery but pre-seeding the plan with arg.
-		plan := LogicalPlan(arg)
-		for _, rc := range body.ReadingClauses {
-			var err error
-			plan, err = t.readingClause(rc, plan)
-			if err != nil {
-				return nil, err
-			}
+		// The body's own RETURN counts here as it does in [TranslateSubquery]
+		// (rmp #2779): `WHERE EXISTS { MATCH (a)-[:K]->(x) RETURN x LIMIT 0 }` is
+		// false. Its projection registers columns, which the builder keeps apart from
+		// those of the outer row: see `case *ir.SemiApply` in cypher/api.go.
+		plan, err := t.subqueryBody(body, arg)
+		if err != nil {
+			return nil, err
 		}
-		// The body's TRAILING projection is PART of the body, exactly as it is in
-		// [TranslateSubquery] (rmp #2675), and this lowering dropped it (rmp #2779).
-		// EXISTS is "the body produced at least one row" and the row count is the
-		// one the body's own RETURN yields, so a body carrying LIMIT 0, a SKIP past
-		// the end, or an aggregation over an empty match was read in the wrong
-		// direction:
-		//
-		//	WHERE EXISTS { MATCH (a)-[:K]->(x) RETURN x LIMIT 0 }        was TRUE, must be FALSE
-		//	WHERE EXISTS { MATCH (a)-[:K]->(x) RETURN x SKIP 2 }         was TRUE, must be FALSE
-		//	WHERE EXISTS { MATCH (z)-[:K]->(x) RETURN count(*) }         was FALSE, must be TRUE
-		//
-		// and the same predicate with `AND true` appended answered the other way,
-		// because a non-top-level EXISTS is evaluated as an expression through
-		// [TranslateSubquery], which #2675 had already fixed. Two spellings of one
-		// predicate disagreeing is the observable defect; see the citations at the
-		// q.Return branch of [TranslateSubquery] for where the required answers come
-		// from (github.com/neo4j/neo4j release tag 2026.07.1, CreateIrExpressions.scala,
-		// `case existsExpression @ ExistsExpression(q)`, plus this repo's own TCK
-		// Return4.feature [6] for the one-row-over-empty-input rule).
-		//
-		// This line ALONE is a regression, and #2675 measured it: the TCK fell from
-		// 3897 to 3892 (ExistentialSubquery2 [1] [2], ExistentialSubquery3 [1] [2]
-		// [3]) because the Projection this adds re-registers columns in the physical
-		// builder's SHARED column-index map at inner-side indices, while
-		// SemiApply/AntiSemiApply forward the narrower OUTER row — so the outer
-		// query's own variables resolved to absent slots and read null. The
-		// companion half of this fix is therefore the schema isolation the physical
-		// builder now applies to the SemiApply / AntiSemiApply inner side; see
-		// `case *ir.SemiApply` in cypher/api.go. Neither half is correct without the
-		// other.
-		if body.Return != nil {
-			projected, err := t.returnClause(body.Return, plan)
-			if err != nil {
-				return nil, err
-			}
-			plan = stripProduceResults(projected)
-		}
-		return plan, nil
+		return stripProduceResults(plan), nil
 	}
 
 	// Empty EXISTS — degenerate; return Argument alone.

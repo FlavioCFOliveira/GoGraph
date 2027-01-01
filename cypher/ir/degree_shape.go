@@ -38,8 +38,6 @@ package ir
 // cannot filter.
 
 import (
-	"strings"
-
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 )
 
@@ -163,13 +161,10 @@ func DegreeCountableComprehension(pc *ast.PatternComprehension) bool {
 // leaves unhoisted so the runtime degree rewrite can serve it.
 //
 // The function name is matched case-insensitively and only in the unnamespaced
-// form, matching how cypher/expr resolves it: a namespaced `foo.size(...)` is a
-// different function and must keep the ordinary hoist.
+// form, matching how cypher/expr resolves it: a namespaced `foo.size(...)` and a
+// size of the host are different functions and must keep the ordinary hoist.
 func isDegreeCountableSizeCall(n *ast.FunctionInvocation) bool {
-	if n == nil || len(n.Namespace) != 0 || len(n.Args) != 1 {
-		return false
-	}
-	if !strings.EqualFold(n.Name, "size") {
+	if n == nil || len(n.Args) != 1 || n.Builtin() != "size" {
 		return false
 	}
 	pc, ok := n.Args[0].(*ast.PatternComprehension)

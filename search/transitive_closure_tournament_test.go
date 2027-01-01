@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -28,14 +28,15 @@ func TestTransitiveClosure_Tournament(t *testing.T) {
 			t.Parallel()
 
 			g, err := shapegen.TransitiveTournament(n).Build(adjlist.Config{})
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			a := g.AdjList()
-			c := csr.BuildFromAdjList(a)
+			a := lpgtest.Project(t, g)
+			c := a.CSR
 			tc := TransitiveClosure(c)
 
-			mapper := a.Mapper()
+			mapper := a
 			for i := 0; i < n; i++ {
 				src, ok := mapper.Lookup(i)
 				if !ok {

@@ -18,8 +18,8 @@ import (
 )
 
 // FilterFn is a predicate over a Row. It must return (BoolValue(true), nil) to
-// accept the row. Any other non-error return value (including NULL and
-// BoolValue(false)) causes the row to be dropped. An error halts the pipeline.
+// accept the row. NULL and BoolValue(false) cause the row to be dropped. An error,
+// or a value of another kind ([expr.Holds]), halts the pipeline.
 type FilterFn func(row Row) (expr.Value, error)
 
 // Filter is a Volcano pipeline operator that applies a [FilterFn] predicate to
@@ -32,7 +32,7 @@ type FilterFn func(row Row) (expr.Value, error)
 type Filter struct {
 	child  Operator
 	predFn FilterFn
-	ctx    context.Context //nolint:containedctx // stored for per-Next ctx check
+	ctx    context.Context //nolint:containedctx // looked at when the child ends
 
 	// removed accumulates the rows this filter pulled from its child and then
 	// dropped, over its whole lifetime including every Init it has been restarted
@@ -61,19 +61,16 @@ func (op *Filter) Init(ctx context.Context) error {
 }
 
 // Next advances to the next row that passes the predicate. It pulls rows from
-// the child until one satisfies the predicate, end-of-stream, or an error.
+// the child until one satisfies the predicate, end-of-stream, or an error. The child
+// looks at the context for each of them.
 func (op *Filter) Next(out *Row) (bool, error) {
 	for {
-		if err := op.ctx.Err(); err != nil {
-			return false, err
-		}
-
 		ok, err := op.child.Next(out)
 		if err != nil {
 			return false, err
 		}
 		if !ok {
-			return false, nil
+			return false, op.ctx.Err()
 		}
 
 		result, err := op.predFn(*out)
@@ -82,8 +79,9 @@ func (op *Filter) Next(out *Row) (bool, error) {
 		}
 
 		// Only BoolValue(true) passes; NULL and false both drop the row.
-		if expr.IsTruthy(result) {
-			return true, nil
+		keep, err := expr.Holds(result)
+		if keep || err != nil {
+			return keep, err
 		}
 		op.removed++
 	}
@@ -109,7 +107,10 @@ func (op *Filter) Next(out *Row) (bool, error) {
 // same counter, so the columnar and boxed paths of one operator report into one
 // figure — as they must, since a ColumnarFilter driven row-at-a-time by a
 // non-columnar parent runs exactly the loop above.
-func (op *Filter) rowsRemovedByFilter() int64 { return op.removed }
+//
+// The nodes that the scan below left out by the filter's own test are among them
+// ([rejectedByTest]).
+func (op *Filter) rowsRemovedByFilter() int64 { return op.removed + rejectedByTest(op.child) }
 
 // Close releases resources and closes the child operator.
 func (op *Filter) Close() error {

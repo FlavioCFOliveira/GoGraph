@@ -1,11 +1,75 @@
 package shapegen
 
 import (
+	"bytes"
+	"os"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
+
+// trackedShardZeroKeys is the number of keys of the tracked file.
+const trackedShardZeroKeys = 100_000
+
+// TestMapperAdv_TrackedKeys checks the tracked keys against the generator, from
+// the first candidate and continuing from a prefix. With -shapegen-update it
+// rewrites the file first.
+func TestMapperAdv_TrackedKeys(t *testing.T) {
+	testfw.Begin(t)
+	path := shardZeroKeyCacheAbsPath()
+	if *updateGoldens {
+		text := strings.Join(extendShardZeroKeys(nil, trackedShardZeroKeys), "\n") + "\n"
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("rewrote %s", path)
+	}
+	tracked, ok := loadShardZeroCache(path)
+	if !ok || len(tracked) != trackedShardZeroKeys {
+		t.Fatalf("%d tracked keys (read %v), want %d", len(tracked), ok, trackedShardZeroKeys)
+	}
+	const n = 200
+	if got := extendShardZeroKeys(nil, n); !slices.Equal(got, tracked[:n]) {
+		t.Errorf("the first %d keys are not the tracked ones: %q", n, got)
+	}
+	if got := extendShardZeroKeys(slices.Clone(tracked[:n]), 2*n); !slices.Equal(got, tracked[:2*n]) {
+		t.Errorf("continuing from %d keys gives %q", n, got[n:])
+	}
+}
+
+// TestMapperAdv_LongRequestWritesNothing asks for more keys than the tracked
+// file holds, as internal/stress does, and requires the file unchanged
+// (rmp #4014).
+func TestMapperAdv_LongRequestWritesNothing(t *testing.T) {
+	testfw.Begin(t)
+	path := shardZeroKeyCacheAbsPath()
+	before, err := os.ReadFile(path) //nolint:gosec // the tracked keys of this package
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = trackedShardZeroKeys + 10
+	keys := ensureShardZeroKeys(n)
+	if len(keys) != n {
+		t.Fatalf("%d keys, want %d", len(keys), n)
+	}
+	m := graph.NewMapper[string]()
+	for _, k := range keys[trackedShardZeroKeys:] {
+		if shard := graph.MapperShardOf(m.Intern(k)); shard != 0 {
+			t.Errorf("key %q routed to shard %d", k, shard)
+		}
+	}
+	after, err := os.ReadFile(path) //nolint:gosec // the tracked keys of this package
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("the request rewrote %s: %d bytes became %d", path, len(before), len(after))
+	}
+}
 
 // TestMapperAdv_GenerateShardZeroKeys_AllShardZero exercises AC #1
 // and AC #2: the generator produces at least 1e5 distinct strings,

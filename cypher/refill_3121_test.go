@@ -1,3 +1,5 @@
+//go:build !race
+
 package cypher_test
 
 // refill_3121_test.go — regression gate for rmp #3121: after a large rolled-back
@@ -23,15 +25,17 @@ package cypher_test
 // refillBytesPerNode is generous for what a committed node keeps (its key, its
 // forward and reverse entries, its label and property).
 //
-// Layer: short.
+// Layer: short, uninstrumented build only (`//go:build !race`): the gate reads
+// the live heap and draws refillMinIssued ids, about 100 s under -race on the
+// paged engine against about 1.5 s without it (rmp #3597). The Makefile's
+// test-uninstrumented phase runs it on every `make ci`.
 
 import (
 	"context"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // refillCreates is how many nodes [TestRefillAfterLargeRollbackStaysSmall_3121]
@@ -41,10 +45,12 @@ import (
 const (
 	refillCreates      = 1000
 	refillBytesPerNode = 512
-	// refillMinIssued is larger than minIssued so that the cost of re-allocating
-	// the released slots (16 B per id before rmp #3121) stands well clear of the
-	// bound below.
-	refillMinIssued = 250_000
+	// refillMinIssued equals minIssued. It was 250 000, sized so the old
+	// engine's 16 B per released id stood clear of the bound; the paged engine
+	// (rmp #3532) has no mapper reverse table and draws ids about ten times
+	// slower, so the old target exceeded the cut's doubling cap under -race.
+	// The bound below still catches a retention of about 35 B per id or more.
+	refillMinIssued = 50_000
 	// refillBytesPerIssuedID is what one released id may still cost once new
 	// keys arrive. A released id costs nothing once the new keys start a shard's
 	// tail; the allowance leaves room for the tail pages the new keys open.
@@ -56,19 +62,17 @@ const (
 // file comment.
 func TestRefillAfterLargeRollbackStaysSmall_3121(t *testing.T) {
 	// Not parallel: the gate reads the process heap.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	defer func() { _ = g.Close() }()
 	eng := cypher.NewEngine(g)
 	const committed = 600
 	mustRun3119(t, eng, `UNWIND range(1, 600) AS i CREATE (:N {i: i})`, nil)
-	m := g.AdjList().Mapper()
 
 	before := liveHeap()
-	issued := cutUntilIssued(t, m, refillMinIssued, func(ctx context.Context) error {
-		return runExpectFailure(ctx, t, eng, `MATCH (a), (b), (c) CREATE ()`)
+	issued := cutUntilIssued(t, g, refillMinIssued, func(ctx context.Context) error {
+		return runExpectFailure(ctx, t, eng, streamingCreate)
 	})
 	mustRun3119(t, eng, `UNWIND range(1, $n) AS i CREATE (:R {i: i})`, map[string]any{"n": refillCreates})
-	after := liveHeap()
 	bound := uint64(refillSlack) + refillBytesPerNode*refillCreates + refillBytesPerIssuedID*issued
-	assertReleased(t, eng, g, committed+refillCreates, before, after, bound, issued)
+	assertReleased(t, eng, g, committed+refillCreates, before, bound, issued)
 }

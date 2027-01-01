@@ -19,13 +19,12 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // concatEngine returns an engine over an empty in-memory graph.
-func concatEngine() *cypher.Engine {
-	return cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+func concatEngine(tb testing.TB) *cypher.Engine {
+	return cypher.NewEngine(lpgtest.StringFloat64(tb))
 }
 
 // concatScalar runs q and returns column r of its single row, or the error
@@ -59,7 +58,7 @@ func assertConcat(t *testing.T, cases []struct {
 	want expr.Value
 }) {
 	t.Helper()
-	eng := concatEngine()
+	eng := concatEngine(t)
 	for _, tc := range cases {
 		t.Run(tc.q, func(t *testing.T) {
 			got, err := concatScalar(t, eng, tc.q)
@@ -83,6 +82,7 @@ func assertConcat(t *testing.T, cases []struct {
 // TestStringNumberConcat_ReturnsNull_1794. On the old code every mixed
 // STRING + scalar case returned null.
 func TestStringPlusScalar_ConcatenatesViaToString_3365(t *testing.T) {
+	t.Parallel()
 	assertConcat(t, []struct {
 		q    string
 		want expr.Value
@@ -96,38 +96,36 @@ func TestStringPlusScalar_ConcatenatesViaToString_3365(t *testing.T) {
 		{`RETURN 't' + 1.0 AS r`, expr.StringValue("t1.0")},
 		{`RETURN 'd' + date('2024-01-02') AS r`, expr.StringValue("d2024-01-02")},
 		{`RETURN 'count: ' + toString(5) AS r`, expr.StringValue("count: 5")},
-		// null and the kinds toString() refuses stay null.
+		// null stays null.
 		{`RETURN 't' + null AS r`, nil},
 		{`RETURN null + 't' AS r`, nil},
-		{`RETURN 't' + {a: 1} AS r`, nil},
-		{`RETURN {a: 1} + 't' AS r`, nil},
-		{`RETURN 't' + point({x: 1, y: 2}) AS r`, nil},
 		// LIST cases are unchanged: STRING + LIST appends or prepends.
 		{`RETURN 'x' + [1] AS r`, expr.ListValue{expr.StringValue("x"), expr.IntegerValue(1)}},
 		{`RETURN [1] + 'x' AS r`, expr.ListValue{expr.IntegerValue(1), expr.StringValue("x")}},
 	})
 }
 
-// TestStringPlusEntity_ReturnsNull_3365 pins that node, relationship and path
-// operands keep null.
-func TestStringPlusEntity_ReturnsNull_3365(t *testing.T) {
-	eng := concatEngine()
+// TestStringPlusUnprintable_3365 pins that an operand toString() refuses is an error; it
+// was null before rmp #3920.
+func TestStringPlusUnprintable_3365(t *testing.T) {
+	t.Parallel()
+	eng := concatEngine(t)
 	res, err := eng.RunInTxAny(context.Background(), `CREATE (:A)-[:R]->(:B)`, nil)
 	if err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	_ = res.Close()
 	for _, q := range []string{
+		`RETURN 't' + {a: 1} AS r`,
+		`RETURN {a: 1} + 't' AS r`,
+		`RETURN 't' + point({x: 1, y: 2}) AS r`,
 		`MATCH (n:A) RETURN 't' + n AS r`,
 		`MATCH ()-[x:R]->() RETURN x + 't' AS r`,
 		`MATCH p = (:A)-[:R]->(:B) RETURN 't' + p AS r`,
 	} {
-		got, err := concatScalar(t, eng, q)
-		if err != nil {
-			t.Fatalf("%s: unexpected error: %v", q, err)
-		}
-		if !expr.IsNull(got) {
-			t.Errorf("%s: got %#v, want null", q, got)
+		var ee *expr.EvalError
+		if got, err := concatScalar(t, eng, q); !errors.As(err, &ee) || !strings.HasPrefix(ee.Msg, "InvalidArgumentType:") {
+			t.Errorf("%s: got %#v, error %v, want InvalidArgumentType", q, got, err)
 		}
 	}
 }
@@ -136,7 +134,8 @@ func TestStringPlusEntity_ReturnsNull_3365(t *testing.T) {
 // empty STRING + v, and v + the empty STRING, for every kind toString()
 // supports.
 func TestToStringEqualsEmptyStringPlus_3365(t *testing.T) {
-	eng := concatEngine()
+	t.Parallel()
+	eng := concatEngine(t)
 	for _, v := range []string{
 		`'abc'`,
 		`42`,
@@ -177,6 +176,7 @@ func TestToStringEqualsEmptyStringPlus_3365(t *testing.T) {
 // TestDoubleBarConcat_3368 pins the || results. On the old code every query
 // failed to parse (`unexpected "|"`).
 func TestDoubleBarConcat_3368(t *testing.T) {
+	t.Parallel()
 	assertConcat(t, []struct {
 		q    string
 		want expr.Value
@@ -203,7 +203,8 @@ func TestDoubleBarConcat_3368(t *testing.T) {
 // or mixed operand pair is a typed InvalidArgumentType error, never a
 // conversion and never null.
 func TestDoubleBarConcat_NoConversion_3368(t *testing.T) {
-	eng := concatEngine()
+	t.Parallel()
+	eng := concatEngine(t)
 	for _, q := range []string{
 		`RETURN 't' || 1 AS r`,
 		`RETURN 1 || 't' AS r`,
@@ -225,7 +226,8 @@ func TestDoubleBarConcat_NoConversion_3368(t *testing.T) {
 // *expr.EvalError as STRING + STRING (#1482). On the old code the "+" query
 // completed with null and the "||" query failed to parse.
 func TestConcatByteBudget_3365_3368(t *testing.T) {
-	eng := concatEngine()
+	t.Parallel()
+	eng := concatEngine(t)
 	budgetErr := func(q string) string {
 		_, err := concatScalar(t, eng, q)
 		var ee *expr.EvalError

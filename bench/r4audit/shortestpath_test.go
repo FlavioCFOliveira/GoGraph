@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -19,8 +19,7 @@ import (
 // shape the round-3 head-to-head measured shortestPath on: average degree 10.
 func spSeed(t *testing.T, n, degree int) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := fixture.TestSeedStringGraph(t)
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -37,10 +36,9 @@ func spSeed(t *testing.T, n, degree int) *cypher.Engine {
 		src := fmt.Sprintf("n%d", i)
 		for j := 1; j <= degree; j++ {
 			dst := fmt.Sprintf("n%d", (i*7+j*13)%n)
-			if err := g.AddEdge(src, dst, 1); err != nil {
+			if err := g.AddEdgeLabeled(src, dst, 1, "K"); err != nil {
 				t.Fatal(err)
 			}
-			g.SetEdgeLabel(src, dst, "K")
 		}
 	}
 	eng := cypher.NewEngine(g)

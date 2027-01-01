@@ -19,8 +19,8 @@ package cypher
 //     predicate, and a type assertion on a nil interface yields ok == false.
 //     TestReorderFilteredScan_StringOnlySelectionIsNotAComponent holds the OUTCOME
 //     (a string-only Selection is never a component) whichever guard produces it.
-//   - reorderComponentCardinality's Apply DRAIN product may be written as the ROWS
-//     product with no observable difference, because [isReorderBareComponent]
+//   - The Apply DRAIN product of [reorderCosts.of] may be written as the ROWS
+//     product with no observable difference, because [reorderPoints.component]
 //     admits only arms whose drain equals their rows, and the products preserve
 //     that. TestReorderComponentCardinality_ApplyDeclinesACertifiedArm is what
 //     keeps that premise true.
@@ -88,8 +88,14 @@ func rangePredOn(nodeVar, key string, v int64) ast.Expression {
 // liveResolver returns the engine's own label resolver, the concrete type the
 // planner gate is handed on the read path. It is the only resolver that satisfies
 // statsSource, which some gates below depend on and one deliberately does not.
-func liveResolver(e *Engine) *lpgLabelResolver {
-	return &lpgLabelResolver{g: e.g.ReadAt(nil), eng: e}
+//
+// The paged engine serves reads only through a registered snapshot, so the
+// resolver's view is pinned at a snapshot begun now and ended when tb ends.
+func liveResolver(tb testing.TB, e *Engine) *lpgLabelResolver {
+	tb.Helper()
+	snap := e.g.BeginRead()
+	tb.Cleanup(func() { e.g.EndRead(snap) })
+	return &lpgLabelResolver{g: e.g.ReadAt(snap), eng: e}
 }
 
 // bareLabelResolver satisfies labelResolverIface and NOTHING else — in particular
@@ -115,11 +121,12 @@ func (r bareLabelResolver) ResolveLabelsBitmap(names []string) *roaring64.Bitmap
 // PredicateExpr guard: an ir.Selection built by [ir.NewSelection] carries only the
 // opaque predicate STRING, which no estimator can read.
 func TestReorderFilteredScan_StringOnlySelectionIsNotAComponent(t *testing.T) {
+	t.Parallel()
 	sel := ir.NewSelection("(a.x = 1)", &ir.NodeByLabelScan{NodeVar: "a", Label: "A"})
 	if _, ok := reorderFilteredScan(sel); ok {
 		t.Fatal("a Selection with no parsed predicate must not be a filtered component")
 	}
-	if isReorderComponent(sel) {
+	if isReorderComponentForTest(sel) {
 		t.Fatal("isReorderComponent admitted a string-only Selection")
 	}
 }
@@ -129,6 +136,7 @@ func TestReorderFilteredScan_StringOnlySelectionIsNotAComponent(t *testing.T) {
 // zero-value componentCost — whose estSource zero value is estExact — can never
 // reach the cost rule.
 func TestReorderComponentCardinality_DeclinesAnUnsupportedOperator(t *testing.T) {
+	t.Parallel()
 	for name, plan := range map[string]ir.LogicalPlan{
 		"argument":  ir.NewArgument([]string{"a"}),
 		"limit":     ir.NewLimit(1, &ir.NodeByLabelScan{NodeVar: "a", Label: "A"}),
@@ -136,7 +144,7 @@ func TestReorderComponentCardinality_DeclinesAnUnsupportedOperator(t *testing.T)
 		"nil child": nil,
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, ok, _ := reorderComponentCardinality(context.Background(), plan, bareLabelResolver{}, nil, 10)
+			got, ok, _ := (&reorderCosts{labelSrc: bareLabelResolver{}, totalNodes: 10}).of(context.Background(), plan)
 			if ok {
 				t.Fatalf("admitted %s as a component: %+v", name, got)
 			}
@@ -150,11 +158,12 @@ func TestReorderComponentCardinality_DeclinesAnUnsupportedOperator(t *testing.T)
 // estExact, so combining them must yield estFallback — the combination that makes
 // [planStaysDefault] keep the written order.
 func TestReorderComponentCardinality_ApplyTakesTheWeakerProvenance(t *testing.T) {
+	t.Parallel()
 	ap := &ir.Apply{
 		Outer: &ir.AllNodesScan{NodeVar: "a"},
 		Inner: &ir.NodeByLabelScan{NodeVar: "b", Label: "B"},
 	}
-	got, ok, _ := reorderComponentCardinality(context.Background(), ap, nil, nil, 10)
+	got, ok, _ := (&reorderCosts{labelSrc: nil, totalNodes: 10}).of(context.Background(), ap)
 	if !ok {
 		t.Fatal("an Apply of two bare scans must be a component")
 	}
@@ -174,14 +183,15 @@ func TestReorderComponentCardinality_ApplyTakesTheWeakerProvenance(t *testing.T)
 // composed, because the product model is only exact for arms whose drain equals
 // their rows.
 func TestReorderComponentCardinality_ApplyDeclinesACertifiedArm(t *testing.T) {
+	t.Parallel()
 	g := buildRangeSkewGraph(t, 2000, 50)
 	e := NewEngine(g)
 	refreshStats(t, e)
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 
 	rangeArm := ir.NewSelectionExpr("(a.x > 1980)", rangePredOn("a", "x", 1980),
 		&ir.NodeByLabelScan{NodeVar: "a", Label: "A"})
-	solo, ok, _ := reorderComponentCardinality(context.Background(), rangeArm, src, nil, 2050)
+	solo, ok, _ := (&reorderCosts{labelSrc: src, totalNodes: 2050}).of(context.Background(), rangeArm)
 	if !ok {
 		t.Fatal("a range-filtered label scan must be a component on its own")
 	}
@@ -194,7 +204,7 @@ func TestReorderComponentCardinality_ApplyDeclinesACertifiedArm(t *testing.T) {
 	}
 
 	ap := &ir.Apply{Outer: &ir.NodeByLabelScan{NodeVar: "b", Label: "B"}, Inner: rangeArm}
-	if _, ok, _ := reorderComponentCardinality(context.Background(), ap, src, nil, 2050); ok {
+	if _, ok, _ := (&reorderCosts{labelSrc: src, totalNodes: 2050}).of(context.Background(), ap); ok {
 		t.Fatal("composed an interval-carrying arm into an Apply component")
 	}
 }
@@ -202,11 +212,12 @@ func TestReorderComponentCardinality_ApplyDeclinesACertifiedArm(t *testing.T) {
 // TestReorderFilteredRows_CertifiedErrorIsScaledByTheLabelCount gates the rowsErr
 // computation: an equality carries no error and a range carries delta * N.
 func TestReorderFilteredRows_CertifiedErrorIsScaledByTheLabelCount(t *testing.T) {
+	t.Parallel()
 	const nA = 2000
 	g := buildRangeSkewGraph(t, nA, 50)
 	e := NewEngine(g)
 	refreshStats(t, e)
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	scan := &ir.NodeByLabelScan{NodeVar: "a", Label: "A"}
 	drain := labelCardinalityEstimate(src, "A")
 	if drain.rows != nA {
@@ -230,10 +241,11 @@ func TestReorderFilteredRows_CertifiedErrorIsScaledByTheLabelCount(t *testing.T)
 // count. The production resolver always can, so this site is unreachable through
 // the engine and only a direct call can hold it.
 func TestReorderFilteredRows_NonStatsResolverIsInert(t *testing.T) {
+	t.Parallel()
 	scan := &ir.NodeByLabelScan{NodeVar: "a", Label: "A"}
 	sel := ir.NewSelectionExpr("(a.x = 1)", eqPredOn("a", "x", 1), scan)
 	src := bareLabelResolver{counts: map[string]uint64{"A": 500}}
-	got, ok, _ := reorderComponentCardinality(context.Background(), sel, src, nil, 500)
+	got, ok, _ := (&reorderCosts{labelSrc: src, totalNodes: 500}).of(context.Background(), sel)
 	if !ok {
 		t.Fatal("the shape is a component regardless of the resolver")
 	}
@@ -247,6 +259,7 @@ func TestReorderFilteredRows_NonStatsResolverIsInert(t *testing.T) {
 
 // TestComponentCostRowInterval gates both interval ends and both clamps.
 func TestComponentCostRowInterval(t *testing.T) {
+	t.Parallel()
 	mk := func(drain, rows, err float64) componentCost {
 		return componentCost{
 			drain:   estimate{rows: drain, source: estExact},
@@ -282,6 +295,7 @@ func TestComponentCostRowInterval(t *testing.T) {
 // the two orders cost EXACTLY the same, so the written order must stand. The
 // margin comparison alone admits it, because it permits equality.
 func TestReorderSwapWins_TieIsNotAStrictImprovement(t *testing.T) {
+	t.Parallel()
 	exact := func(n float64) estimate { return estimate{rows: n, source: estExact} }
 	// Both orders cost exactly 20: written is 8 + 3*4, swapped is 4 + 2*8.
 	outer := componentCost{drain: exact(8), rows: exact(3)}
@@ -301,6 +315,7 @@ func TestReorderSwapWins_TieIsNotAStrictImprovement(t *testing.T) {
 // histogram estimate below one row makes rule 2's gain positive at a tie, so
 // without rule 1's strict comparison an equal-cardinality pair would swap.
 func TestReorderSwapWins_FractionalTieIsDeclined(t *testing.T) {
+	t.Parallel()
 	half := estimate{rows: 0.5, source: estExact}
 	outer := componentCost{drain: estimate{rows: 100, source: estExact}, rows: half}
 	inner := componentCost{drain: estimate{rows: 20, source: estExact}, rows: half}
@@ -315,6 +330,7 @@ func TestReorderSwapWins_FractionalTieIsDeclined(t *testing.T) {
 // because a 1.95x modelled win does not clear the 3x margin the activation design
 // requires of an estimated selectivity.
 func TestReorderSwapWins_StatsMarginDemandsAThreefoldWin(t *testing.T) {
+	t.Parallel()
 	drain := estimate{rows: 2000, source: estExact}
 	one := estimate{rows: 1, source: estExact}
 	inner := componentCost{drain: one, rows: one}
@@ -335,6 +351,7 @@ func TestReorderSwapWins_StatsMarginDemandsAThreefoldWin(t *testing.T) {
 // hold the site — and the site matters because estExact is estSource's ZERO value,
 // so a zero componentCost would sail through the veto as an exact zero.
 func TestComputeReorderSwaps_DeclinesANonComponentArm(t *testing.T) {
+	t.Parallel()
 	src := bareLabelResolver{counts: map[string]uint64{"B": 1}}
 	// The non-component arm is the INNER one, and that side is the one that
 	// matters: a zero componentCost reads as "0 rows, exactly", which is smaller
@@ -409,7 +426,7 @@ func TestJoinReorderStats_NullOperandIsInert(t *testing.T) {
 // parameters to the build-time gate went unnoticed, because the plan a caller can
 // see came from the EXPLAIN path.
 func TestJoinReorderStats_ReadPathSeesItsParameters(t *testing.T) {
-	g := buildSkewGraph(t, 20000, 100, 3)
+	g := buildSkewGraph(t, 2000, 100, 3)
 	on, _ := statsReorderPair(t, g)
 	const q = "MATCH (b:B), (a:A {x: $p}) RETURN a.x AS ax, b.y AS bv"
 	params := map[string]expr.Value{"p": expr.IntegerValue(1)}
@@ -534,7 +551,7 @@ func TestJoinReorderStats_EmptiedLabelDemotes(t *testing.T) {
 	}
 	mustWrite(t, on, "MATCH (a:A) REMOVE a:A")
 
-	src := liveResolver(on)
+	src := liveResolver(t, on)
 	if n := labelCardinalityEstimate(src, "A"); n.rows != 0 {
 		t.Fatalf("live :A count = %g, want 0", n.rows)
 	}
@@ -576,9 +593,9 @@ func TestJoinReorderStats_EmptiedLabelDemotes(t *testing.T) {
 // says fresh, and only the planner's screen demotes. Taking the larger denominator
 // would trust a statistic the smaller one rejects.
 func TestJoinReorderStats_GrowthDemotesWhereTheProviderDoesNot(t *testing.T) {
-	g := buildRangeSkewGraph(t, 5000, 2000)
+	g := buildRangeSkewGraph(t, rangeSkewA, rangeSkewB)
 	on, off := statsReorderPair(t, g)
-	const q = "MATCH (a:A) WHERE a.x > 4900 MATCH (b:B {y: 7}) RETURN a.x AS ax, b.y AS bv"
+	const q = "MATCH (a:A) WHERE a.x > 980 MATCH (b:B {y: 7}) RETURN a.x AS ax, b.y AS bv"
 
 	before := joinReorderBuildCount.Load()
 	_ = drainRows(t, on, q)
@@ -586,25 +603,28 @@ func TestJoinReorderStats_GrowthDemotesWhereTheProviderDoesNot(t *testing.T) {
 		t.Fatal("expected the histogram-driven swap to fire on a fresh statistic")
 	}
 
-	src := liveResolver(on)
+	src := liveResolver(t, on)
 	st, ok := lookupStats(src, "A", "x")
 	if !ok {
 		t.Fatal("the statistics bundle vanished; the test premise is gone")
 	}
 	n0 := st.LabelCount()
-	if n0 != 5000 {
-		t.Fatalf("build-time :A count = %d, want 5000", n0)
+	if n0 != rangeSkewA {
+		t.Fatalf("build-time :A count = %d, want %d", n0, rangeSkewA)
 	}
 
-	// Grow :A by 500 nodes, each gaining an x it never had, so the delete counter
+	// Grow :A by a tenth, each gaining an x it never had, so the delete counter
 	// stays at zero and only the write fraction can demote.
-	for i := 0; i < 500; i++ {
+	for i := 0; i < rangeSkewA/10; i++ {
 		mustWrite(t, on, fmt.Sprintf("CREATE (a:A {x: %d})", -1-i))
 	}
 
+	// The resolver reads at the snapshot it pinned; the growth is read through a
+	// fresh one.
+	src = liveResolver(t, on)
 	live := labelCardinalityEstimate(src, "A")
-	if live.rows != 5500 {
-		t.Fatalf("live :A count = %g, want 5500", live.rows)
+	if live.rows != rangeSkewA+rangeSkewA/10 {
+		t.Fatalf("live :A count = %g, want %d", live.rows, rangeSkewA+rangeSkewA/10)
 	}
 	thr := statsRangeBreakEven - 1.0/float64(statsHistogramBuckets)
 	byBuild := float64(st.Delta()) / float64(n0)

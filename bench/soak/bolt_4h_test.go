@@ -28,12 +28,10 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/goleak"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // soakSnapshot records heap and goroutine state at one point in time.
@@ -65,7 +63,7 @@ func TestBoltSoak_1024_4h(t *testing.T) {
 	t.Logf("soak_1024_4h: config nConns=%d duration=%v snapshotInterval=%v", nConns, duration, snapshotInterval)
 
 	// ── Build graph and engine ────────────────────────────────────────────────
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(t)
 	eng := cypher.NewEngine(g)
 
 	// Pre-seed the graph with two Person nodes so MATCH returns non-empty results.
@@ -250,7 +248,7 @@ func TestBoltSoak_1024_4h(t *testing.T) {
 		t.Error("soak_1024_4h: Serve goroutine did not exit after shutdown")
 	}
 
-	goleak.VerifyNone(t)
+	verifyNoLeak(t, g)
 }
 
 // writeSoakArtefact writes a plain-text snapshot log to dir/bolt-soak-1024-4h.txt.

@@ -5,7 +5,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -27,13 +27,14 @@ func TestDFS_BalancedBinaryTree(t *testing.T) {
 			t.Parallel()
 
 			g, err := shapegen.BalancedBinary(d).Build(adjlist.Config{})
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("BalancedBinary(%d): %v", d, err)
 			}
-			a := g.AdjList()
-			c := csr.BuildFromAdjList(a)
+			a := lpgtest.Project(t, g)
+			c := a.CSR
 
-			src, ok := a.Mapper().Lookup(0)
+			src, ok := a.Lookup(0)
 			if !ok {
 				t.Fatal("node 0 not found in mapper")
 			}

@@ -1,3 +1,5 @@
+//go:build !race
+
 package cypher_test
 
 // rollback_bounded_3122_test.go — regression gates for rmp #3122 and #3123: a
@@ -11,7 +13,7 @@ package cypher_test
 // tombstone bitmap, and recorded a death, an exclusive adjacency claim and two
 // write-set entries that the abort then withdrew again. Measured at v0.17.1
 // with the reporter's workload — 600 committed nodes, then
-// `MATCH (a), (b), (c) CREATE ()` cut by a deadline:
+// [streamingCreate] cut by a deadline:
 //
 //   - 1 s deadline: 1.45 million nodes; the statement returned 8.6–9.2 s after
 //     its deadline, 6.8 s of it in the replay, which copied 42 GB of bitmaps.
@@ -48,7 +50,14 @@ package cypher_test
 // 1.90 times the heap at the deadline before the fix, and 1.01 to 1.19 times
 // after it; the factor of 1.5 leaves a margin of about 1.25 on either side.
 //
-// Layer: short.
+// Layer: short, uninstrumented build only (`//go:build !race`). Both gates
+// measure wall-clock time and the heap, which the race detector distorts: under
+// -race the cut statement drew about 1,200 ids a second on the paged engine, so
+// reaching minIssued3122 took about six minutes a gate against about four
+// seconds without it (rmp #3597). The Makefile's test-uninstrumented phase runs
+// this package without the race detector on every `make ci`, so both gates
+// still gate every push. The race detector's view of the rollback path is kept
+// by TestAbortReleaseLeavesConcurrentCommitsIntact_3119.
 
 import (
 	"context"
@@ -61,9 +70,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -100,9 +108,9 @@ func heapObjects(s []metrics.Sample) uint64 {
 
 // runCut runs the reporter's cut statement once under deadline d, sampling the
 // heap every millisecond from the deadline until the statement returns.
-func runCut(t *testing.T, eng *cypher.Engine, m *graph.Mapper[string], d time.Duration) cutRun {
+func runCut(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64], d time.Duration) cutRun {
 	t.Helper()
-	issued0 := issuedIDs(m)
+	issued0 := issuedIDs(t, g)
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
 	var (
@@ -138,7 +146,7 @@ func runCut(t *testing.T, eng *cypher.Engine, m *graph.Mapper[string], d time.Du
 		}
 	}()
 	start := time.Now()
-	err := runExpectFailure(ctx, t, eng, `MATCH (a), (b), (c) CREATE ()`)
+	err := runExpectFailure(ctx, t, eng, streamingCreate)
 	elapsed := time.Since(start)
 	close(stop)
 	wg.Wait()
@@ -148,7 +156,7 @@ func runCut(t *testing.T, eng *cypher.Engine, m *graph.Mapper[string], d time.Du
 	return cutRun{
 		deadline:   d,
 		elapsed:    elapsed,
-		issued:     issuedIDs(m) - issued0,
+		issued:     issuedIDs(t, g) - issued0,
 		heapAtCut:  atCut.Load(),
 		heapPeak:   peak.Load(),
 		sampledCut: cut.Load(),
@@ -162,13 +170,12 @@ func runCut(t *testing.T, eng *cypher.Engine, m *graph.Mapper[string], d time.Du
 // at least doubles, so the gate reaches its size in two statements on any host.
 func cutUntilLarge(t *testing.T) cutRun {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	t.Cleanup(func() { _ = g.Close() })
 	eng := cypher.NewEngine(g)
 	mustRun3119(t, eng, `UNWIND range(1, 600) AS i CREATE (:N {i: i})`, nil)
-	m := g.AdjList().Mapper()
 	for d := 100 * time.Millisecond; ; {
-		r := runCut(t, eng, m, d)
+		r := runCut(t, eng, g, d)
 		t.Logf("deadline %v: %d ids, returned after %v (overrun %v), heap %d at the deadline, peak %d",
 			d, r.issued, r.elapsed, r.elapsed-d, r.heapAtCut, r.heapPeak)
 		if got := countNodes3119(t, eng); got != 600 {
@@ -191,6 +198,9 @@ func cutUntilLarge(t *testing.T) cutRun {
 // TestCutCreateReturnsPromptly_3122 is the latency gate; see the file comment.
 func TestCutCreateReturnsPromptly_3122(t *testing.T) {
 	// Not parallel: the gate measures wall-clock time.
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	r := cutUntilLarge(t)
 	overrun := r.elapsed - r.deadline
 	bound := time.Duration(maxOverrunFactor * float64(r.deadline))
@@ -202,7 +212,10 @@ func TestCutCreateReturnsPromptly_3122(t *testing.T) {
 
 // TestCutCreateRollbackPeakHeap_3123 is the memory gate; see the file comment.
 func TestCutCreateRollbackPeakHeap_3123(t *testing.T) {
-	// Not parallel: the gate reads the process heap.
+	t.Parallel() // the process whose heap the gate reads is its own
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	defer debug.SetGCPercent(debug.SetGCPercent(gcPercent3123))
 	r := cutUntilLarge(t)
 	if !r.sampledCut {

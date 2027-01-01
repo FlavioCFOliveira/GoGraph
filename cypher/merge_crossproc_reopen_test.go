@@ -28,47 +28,30 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 const mergeReopenChildMode = "cypher-merge-reopen-cycle"
 
-func mergeReopenRecOpts() recovery.Options[string, float64] {
-	return recovery.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-}
-
-func mergeReopenStoreOpts() txn.Options[string, float64] {
-	return txn.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-}
-
 func init() {
-	// Child mode: argv = [dir, query, persist]. persist is "wal" (append +
-	// fsync, no snapshot, no truncate — pure WAL-replay recovery) or "snap"
-	// (snapshot + fsync + WAL truncate — self-sufficient snapshot recovery).
+	// Child mode: argv = [dir, query, persist]. persist is "wal" (commit and
+	// close: recovery replays what the close-time checkpoint did not cover) or
+	// "snap" (an explicit checkpoint before the close).
 	subproc.Register(mergeReopenChildMode, func(args []string) int {
 		if len(args) < 3 {
 			fmt.Fprintln(os.Stderr, "merge-reopen-cycle: need dir, query, persist")
 			return 2
 		}
 		dir, query, persist := args[0], args[1], args[2]
-		res, err := recovery.Open[string, float64](dir, mergeReopenRecOpts())
+		o, eng, err := portDOpenErr(dir)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "recovery.Open: %v\n", err)
+			fmt.Fprintf(os.Stderr, "store.OpenCtx: %v\n", err)
 			return 1
 		}
-		w, err := wal.Open(filepath.Join(dir, "wal"))
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "wal.Open: %v\n", err)
-			return 1
-		}
-		store := txn.NewStoreWithOptions[string, float64](res.Graph, w, mergeReopenStoreOpts())
-		r, err := cypher.NewEngineWithStore(store).RunInTxAny(context.Background(), query, nil)
+		w := portIEngineStoreCloser{o: o, eng: eng}
+		r, err := eng.RunInTxAny(context.Background(), query, nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "RunInTx: %v\n", err)
 			return 1
@@ -84,17 +67,13 @@ func init() {
 			return 1
 		}
 		if persist == "snap" {
-			if err := checkpointTestStore(dir, res.Graph, w, nil); err != nil {
+			if err := o.Paged().Components().Checkpoint.RunOnce(context.Background()); err != nil {
 				fmt.Fprintf(os.Stderr, "checkpoint: %v\n", err)
 				return 1
 			}
 		}
-		if err := w.Sync(); err != nil {
-			fmt.Fprintf(os.Stderr, "Sync: %v\n", err)
-			return 1
-		}
 		if err := w.Close(); err != nil {
-			fmt.Fprintf(os.Stderr, "wal.Close: %v\n", err)
+			fmt.Fprintf(os.Stderr, "close: %v\n", err)
 			return 1
 		}
 		return 0
@@ -105,11 +84,9 @@ func init() {
 // produced by q (the single column must be aliased "c").
 func mergeReopenReadCount(t *testing.T, dir, q string) int64 {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, mergeReopenRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open(read): %v", err)
-	}
-	r, err := cypher.NewEngine(res.Graph).RunAny(context.Background(), q, nil)
+	_, eng, closeStore := portIOpenDir(t, dir)
+	defer closeStore()
+	r, err := eng.RunAny(context.Background(), q, nil)
 	if err != nil {
 		t.Fatalf("read %q: %v", q, err)
 	}
@@ -145,8 +122,8 @@ func runMergeReopen(t *testing.T, persist string) {
 
 	if got := mergeReopenReadCount(t, dir, `MATCH (n:Node) RETURN count(n) AS c`); got != int64(len(keys)) {
 		// Surface the surviving keys to make a regression self-explanatory.
-		res, _ := recovery.Open[string, float64](dir, mergeReopenRecOpts())
-		kr, _ := cypher.NewEngine(res.Graph).RunAny(context.Background(), `MATCH (n:Node) RETURN n.key AS k ORDER BY k`, nil)
+		_, eng, _ := portIOpenDir(t, dir)
+		kr, _ := eng.RunAny(context.Background(), `MATCH (n:Node) RETURN n.key AS k ORDER BY k`, nil)
 		var survivors []string
 		for _, row := range collectRecords(t, kr) {
 			if s, ok := row["k"].(expr.StringValue); ok {

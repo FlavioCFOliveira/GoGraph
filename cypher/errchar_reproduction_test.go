@@ -23,15 +23,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newErrCharFixture builds the audit's graph: 2 `:A` nodes and 3 `:B` nodes,
 // each carrying an integer property v.
 func newErrCharFixture(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	const seed = `CREATE (:A {v: 1}), (:A {v: 2}), (:B {v: 3}), (:B {v: 4}), (:B {v: 5})`
@@ -70,6 +69,7 @@ func rowCount(eng *cypher.Engine, query string) (int, error) {
 // TestErrChar_AuditReproductionRejected proves the two queries the audit
 // reproduced are now rejected rather than answered wrongly.
 func TestErrChar_AuditReproductionRejected(t *testing.T) {
+	t.Parallel()
 	eng := newErrCharFixture(t)
 
 	tests := []struct {
@@ -101,6 +101,7 @@ func TestErrChar_AuditReproductionRejected(t *testing.T) {
 // non-conformant spellings: the openCypher forms the rejected queries were
 // meant to express still execute, and still return the right rows.
 func TestErrChar_ConformantEquivalentsUnchanged(t *testing.T) {
+	t.Parallel()
 	eng := newErrCharFixture(t)
 
 	tests := []struct {

@@ -99,7 +99,7 @@ func TestReadScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"cypher/plan_cache"`, `"cypher/csr_pair_cache"`, `"state": "warm"`} {
+	for _, want := range []string{`"cypher/plan_cache"`, `"storage/engine"`, `"state": "warm"`} {
 		if !bytes.Contains(hdr, []byte(want)) && !bytes.Contains(hdr, []byte(strings.ReplaceAll(want, " ", ""))) {
 			t.Fatalf("header lacks %s:\n%s", want, hdr)
 		}
@@ -240,7 +240,7 @@ func TestListShowsFamily(t *testing.T) {
 	}
 	out := stdout.String()
 	for _, want := range []string{
-		"CypherEngine", "plancache: string = warm", "csrpaircache: string = on",
+		"CypherEngine", "plancache: string = warm",
 		"CypherQuery ", "rows", "CypherQueries", "CypherWrite", "CypherExplicitTx", "CypherVerifyWrites",
 		"CypherExplain", "CypherProfile", "CypherFunction", "CypherProcedure", "FluentQuery", "CypherQueryCold", "cypher.keys",
 	} {

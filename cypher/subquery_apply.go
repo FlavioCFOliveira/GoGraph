@@ -42,7 +42,8 @@ package cypher
 //     (rmp #2235) recognises for this scope: those answer from the adjacency
 //     without any inner plan, which no Apply can beat.
 //   - A UNION body, which the evaluator drives branch by branch.
-//   - A nested occurrence (`COUNT { … } + 1`), a grouping key, a WHERE predicate
+//   - A nested occurrence (`COUNT { … } + 1`), a grouping key (in the
+//     aggregation, and in the projection that reads its column), a WHERE predicate
 //     and every write build: only a [ir.Projection] item that IS the subquery is
 //     lifted, and only on a build that carries a [subqueryEvaluator].
 
@@ -91,6 +92,9 @@ func liftProjectionSubqueries(
 		ops   []*subqueryApply
 		probe expr.RowContext
 		ready bool
+		// All the applies of a projection read one layout, and run one after the other.
+		bp    *rowBindPlan
+		slots *[]expr.Value
 	)
 	for i := range items {
 		sub := items[i].Expr
@@ -127,12 +131,15 @@ func liftProjectionSubqueries(
 		// between here and the projection build, and the plan-cache entry memoises
 		// it across executions (rmp #3097), keyed on the first item as
 		// buildIRProjection keys it.
-		rs := bopts.projGeneralRowSchema(&items[0], schema)
-		// One use serves every name: it is never written after this point.
-		use := &nodeScalarUse{needsWholeNode: true, nodeRefOnly: true}
-		uses := make(map[string]*nodeScalarUse, len(rs.walk))
-		for i := range rs.walk {
-			uses[rs.walk[i].name] = use
+		if bp == nil {
+			rs := bopts.projInputSchema(&items[0], schema).withWalk()
+			// One use serves every name: it is never written after this point.
+			use := &nodeScalarUse{needsWholeNode: true, nodeRefOnly: true}
+			uses := make(map[string]*nodeScalarUse, len(rs.walk))
+			for i := range rs.walk {
+				uses[rs.walk[i].name] = use
+			}
+			bp, slots = newRowBindPlan(rs, bopts, g, uses), new([]expr.Value)
 		}
 		op := &subqueryApply{
 			outer:   child,
@@ -140,7 +147,8 @@ func liftProjectionSubqueries(
 			sub:     sub,
 			body:    body,
 			exists:  exists,
-			bp:      newRowBindPlan(rs, bopts, g, uses),
+			bp:      bp,
+			slots:   slots,
 		}
 		child = op
 		ops = append(ops, op)
@@ -152,6 +160,7 @@ func liftProjectionSubqueries(
 	lifted := make(map[ast.Expression]int, len(ops))
 	for i, op := range ops {
 		lifted[op.sub] = len(ops) - i
+		op.above, op.appends = len(ops)-1-i, i > 0
 	}
 	return child, lifted
 }
@@ -242,10 +251,16 @@ type subqueryApply struct {
 	cs *compiledSubquery
 	// slotOf[i] is the binding slot that seeds cs.outerVars[i].
 	slotOf []int
-	slots  []expr.Value
+	// slots is the buffer of the bound row, shared by the applies of one projection: each
+	// has read its input before it fills it.
+	slots *[]expr.Value
 
 	pull exec.Row
-	out  exec.Row
+	// out is the row this apply made room for. The applies above it, of which there are
+	// above, append their values to that row: appends reports that outer is such an apply.
+	out     exec.Row
+	above   int
+	appends bool
 }
 
 // Init implements [exec.Operator].
@@ -267,10 +282,10 @@ func (op *subqueryApply) Next(out *exec.Row) (bool, error) {
 	row := op.pull
 
 	width := op.bp.rs.width
-	if cap(op.slots) < width {
-		op.slots = make([]expr.Value, width)
+	if cap(*op.slots) < width {
+		*op.slots = make([]expr.Value, width)
 	}
-	slots := op.slots[:width]
+	slots := (*op.slots)[:width]
 	clear(slots)
 	populateRowCtx(slots, row, op.bp, nil)
 
@@ -286,7 +301,7 @@ func (op *subqueryApply) Next(out *exec.Row) (bool, error) {
 	}
 	seed := cs.seed[:n]
 	for i, s := range op.slotOf {
-		seed[i] = seedValue(slots[s], cs.keepValue[i])
+		seed[i] = seedValue(slots[s], cs.scalar[i])
 	}
 	cs.arg.SetOuterRow(seed)
 	if err := cs.op.Init(op.ctx); err != nil {
@@ -298,8 +313,13 @@ func (op *subqueryApply) Next(out *exec.Row) (bool, error) {
 	}
 
 	need := len(row) + 1
-	if cap(op.out) < need {
-		op.out = make(exec.Row, need)
+	if op.appends && cap(row) >= need {
+		row = append(row, v) // the room the lowest apply made
+		*out = row
+		return true, nil
+	}
+	if cap(op.out) < need+op.above {
+		op.out = make(exec.Row, need+op.above)
 	}
 	op.out = op.out[:need]
 	copy(op.out, row)
@@ -312,9 +332,20 @@ func (op *subqueryApply) Next(out *exec.Row) (bool, error) {
 // in the sorted order [outerVarsFromRow] gives the evaluator.
 func (op *subqueryApply) compile(slots []expr.Value) error {
 	walk := op.bp.rs.walk
-	names := make([]string, 0, len(walk))
+	// Only what the body names is passed into it, unless it can read a variable without
+	// naming it: n items over m variables otherwise make n pipelines m columns wide.
+	named := map[string]struct{}{}
+	all := !analyseSubqueryBodyUse(op.sub, map[string]bool{}, func(name string) *nodeScalarUse {
+		named[name] = struct{}{}
+		return &nodeScalarUse{}
+	})
+	var names []string
+	columns := make(map[string]int, len(named))
 	for i := range walk {
-		if i < len(slots) && slots[i] != nil {
+		if _, ok := named[walk[i].name]; (ok || all) && i < len(slots) && slots[i] != nil {
+			if _, twice := columns[walk[i].name]; !twice {
+				columns[walk[i].name] = i
+			}
 			names = append(names, walk[i].name)
 		}
 	}
@@ -323,7 +354,19 @@ func (op *subqueryApply) compile(slots []expr.Value) error {
 	if op.exists {
 		kind = "EXISTS"
 	}
-	cs, err := resolveSubqueryEvaluator(op.subEval).compileSubASTVars(op.body, names, !op.exists)
+	// The binding program classifies every slot: a scalar column passes through
+	// populateRowCtx unchanged, and the inner build must keep it a scalar too
+	// (rmp #3532, FINDING 5773). Every other plain variable here is a node bound
+	// by its raw id (nodeRefOnly), which no value test could tell from a number.
+	vars := op.bp.resolved()
+	slotOf := make([]int, len(names))
+	scalar := make([]bool, len(names))
+	for i, name := range names {
+		j := columns[name]
+		slotOf[i] = j
+		scalar[i] = j < len(vars) && vars[j].kind&bindScalarPassThrough != 0
+	}
+	cs, err := resolveSubqueryEvaluator(op.subEval).compileSubASTVars(op.body, names, scalar, !op.exists)
 	if err != nil {
 		return fmt.Errorf("compile %s subquery: %w", kind, err)
 	}
@@ -331,15 +374,7 @@ func (op *subqueryApply) compile(slots []expr.Value) error {
 		// Unreachable: a UNION body is never lifted.
 		return fmt.Errorf("compile %s subquery: lifted body is not a single pipeline", kind)
 	}
-	op.slotOf = make([]int, len(names))
-	for i, name := range names {
-		for j := range walk {
-			if walk[j].name == name {
-				op.slotOf[i] = j
-				break
-			}
-		}
-	}
+	op.slotOf = slotOf
 	op.cs = cs
 	return nil
 }
@@ -380,7 +415,7 @@ func (op *subqueryApply) Close() error {
 			err = cerr
 		}
 	}
-	op.out, op.slots = nil, nil
+	op.out, *op.slots = nil, nil
 	return err
 }
 
@@ -394,12 +429,11 @@ func (op *subqueryApply) Close() error {
 // the body binds afresh is indistinguishable here from an outer one.
 //
 // The classification follows what the subquery's seed row carries: the id of a
-// correlated node, and the id of a correlated relationship unless a body
-// expression reads it, in which case the relationship value itself
-// ([seedValue]):
+// correlated node, and a correlated relationship itself ([seedValue]):
 //
 //   - IDENTITY — a pattern element or path variable, the receiver of a property
-//     access or label test, or a name the body binds (alias, UNWIND, FOREACH,
+//     access or label test, a relationship pattern with a property map, or a name
+//     the body binds (alias, UNWIND, FOREACH,
 //     comprehension or reduce variable). The name goes into identity, marked
 //     true when a body expression reads it (a receiver); the caller makes it
 //     nodeRefOnly when nothing else in the expression needs it, and loads it in
@@ -465,6 +499,11 @@ func analyseSubqueryBodyUse(sub ast.Expression, identity map[string]bool, get fu
 			identPtr(x.Variable)
 		case *ast.RelationshipPattern:
 			identPtr(x.Variable)
+			if x.Variable != nil && x.Properties != nil {
+				// The map reads the properties of the relationship, which the seed
+				// row carries as a value (rmp #3930).
+				identity[*x.Variable] = true
+			}
 		case *ast.PathPattern:
 			identPtr(x.Variable)
 		case *ast.PatternComprehension:

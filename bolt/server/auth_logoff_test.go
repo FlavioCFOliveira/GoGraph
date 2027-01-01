@@ -72,6 +72,8 @@ func TestLogoff_DeauthorizesUntilFreshLogon(t *testing.T) {
 	t.Run("logon_after_logoff_restores_access", func(t *testing.T) {
 		t.Parallel()
 		sess := newSession(newTestEngine(t), acceptAdminAuthHandler(), "")
+		// The RUN's stream is left open; end it before the graph's cleanup.
+		t.Cleanup(sess.Close)
 
 		if msgs, err := sess.HandleMessage(ctx, goodHello()); err != nil || !isSuccess(msgs) {
 			t.Fatalf("HELLO: msgs=%#v err=%v", msgs, err)

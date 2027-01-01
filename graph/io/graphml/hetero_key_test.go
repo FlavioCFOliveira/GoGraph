@@ -11,13 +11,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestGraphML_HeterogeneousKeyRoundTrips_1791(t *testing.T) {
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	for _, k := range []string{"a", "b", "c"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode %s: %v", k, err)
@@ -40,6 +40,7 @@ func TestGraphML_HeterogeneousKeyRoundTrips_1791(t *testing.T) {
 	}
 
 	g2, _, err := graphml.ReadWithProps(&buf)
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v (output:\n%s)", err, buf.String())
 	}
@@ -77,7 +78,7 @@ func TestGraphML_HeterogeneousKeyRoundTrips_1791(t *testing.T) {
 func TestGraphML_HomogeneousKeyUnchangedID_1791(t *testing.T) {
 	// A name with a single kind keeps the legacy "p_<name>" id (byte-stable
 	// output for the common case) — no per-kind suffix.
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	_ = g.AddNode("a")
 	_ = g.AddNode("b")
 	_ = g.SetNodeProperty("a", "name", lpg.StringValue("x"))

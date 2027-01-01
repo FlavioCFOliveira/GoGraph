@@ -35,9 +35,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // The label populations the spike measured, so the figures are comparable.
@@ -50,7 +50,7 @@ var populations = []int{5000, 10000, 20000}
 // warning interleaves with benchmark output.
 func newEngine(tb testing.TB, n int) *cypher.Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(tb)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{
 		fmt.Sprintf(`UNWIND range(1, %d) AS i CREATE (:P {id: i, name: 'name-' + toString(i)})`, n),

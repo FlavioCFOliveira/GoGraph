@@ -343,7 +343,7 @@ func TestStaleReaderBeyondCycleBoundIsDetected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Check: %v", err)
 	}
-	if rep.Truncated {
+	if rep.Undecided {
 		t.Fatalf("the verdict is inconclusive; want a named violation:\n%s", rep)
 	}
 	named := false

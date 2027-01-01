@@ -21,8 +21,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // presenceRows executes a read query and returns its rows as maps.
@@ -62,7 +62,7 @@ func mustExec(t *testing.T, eng *cypher.Engine, q string) {
 // All names are unique so a query can identify each edge by its endpoints.
 func newRelPresenceGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	mustExec(t, eng, `CREATE (a:P {name:'alice'})-[:FRIEND {since:2020}]->(b:P {name:'bob'})`)
 	mustExec(t, eng, `CREATE (c:P {name:'carol'})-[:FRIEND]->(d:P {name:'dave'})`)
@@ -74,6 +74,7 @@ func newRelPresenceGraph(t *testing.T) *lpg.Graph[string, float64] {
 // relationship is bound but its only property read is `r.since IS NOT NULL`, so
 // the presence fast path is exercised. The result must match the value path.
 func TestRelPresence_IsNotNull_FiltersPresentEdges(t *testing.T) {
+	t.Parallel()
 	g := newRelPresenceGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -104,6 +105,7 @@ func TestRelPresence_IsNotNull_FiltersPresentEdges(t *testing.T) {
 
 // TestRelPresence_IsNull_FiltersAbsentEdges is the IS NULL complement.
 func TestRelPresence_IsNull_FiltersAbsentEdges(t *testing.T) {
+	t.Parallel()
 	g := newRelPresenceGraph(t)
 	eng := cypher.NewEngine(g)
 	rows := presenceRows(t, eng,
@@ -116,6 +118,7 @@ func TestRelPresence_IsNull_FiltersAbsentEdges(t *testing.T) {
 // read ONLY by the IS NOT NULL operator and collapsed to a boolean, so only the
 // boolean escapes into the row — identical to the value path.
 func TestRelPresence_Projection_ReturnsBoolean(t *testing.T) {
+	t.Parallel()
 	g := newRelPresenceGraph(t)
 	eng := cypher.NewEngine(g)
 	rows := presenceRows(t, eng,
@@ -141,6 +144,7 @@ func TestRelPresence_Projection_ReturnsBoolean(t *testing.T) {
 // NOT the presence placeholder. If the placeholder had leaked, r.since would
 // come back as the boolean true rather than the integer 2020.
 func TestRelPresence_ValueStillMaterialised(t *testing.T) {
+	t.Parallel()
 	g := newRelPresenceGraph(t)
 	eng := cypher.NewEngine(g)
 	rows := presenceRows(t, eng,
@@ -166,6 +170,7 @@ func TestRelPresence_ValueStillMaterialised(t *testing.T) {
 // each edge in both directions, and r.since IS NOT NULL must hold on the reverse
 // hop too (the direction probe yields the stored endpoints for EdgeHasProperty).
 func TestRelPresence_BothDirections(t *testing.T) {
+	t.Parallel()
 	g := newRelPresenceGraph(t)
 	eng := cypher.NewEngine(g)
 	// Undirected: alice<->bob is visited from both alice and bob. Both rows must
@@ -190,7 +195,8 @@ func TestRelPresence_BothDirections(t *testing.T) {
 // must be FALSE for it — exactly what EdgeHasProperty's kind gate reports, and
 // exactly what the value path (lpgPropToExpr -> Null) would evaluate.
 func TestRelPresence_NullMappingKindReadsAbsent(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	mustExec(t, eng, `CREATE (a:P {name:'x'})-[:R]->(b:P {name:'y'})`)
 	// Set a PropTime and a PropBytes property through the lpg public API; both
@@ -233,7 +239,8 @@ func TestRelPresence_NullMappingKindReadsAbsent(t *testing.T) {
 // matched row reports present. This pins the cross-slot coalescing scan that
 // EdgeHasProperty shares with EdgeProperties (C9).
 func TestRelPresence_ParallelEdgesDateKind(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	mustExec(t, eng, `CREATE (a:P {name:'a'}), (b:P {name:'b'})`)
 	mustExec(t, eng, `MATCH (a:P {name:'a'}),(b:P {name:'b'}) CREATE (a)-[:R {since:1}]->(b)`)
@@ -290,6 +297,7 @@ func assertStrings(t *testing.T, label string, got, want []string) {
 // appears only inside IS [NOT] NULL operands stays presence-only even when it
 // appears in several of them.
 func TestRelPresence_NotAndComposed(t *testing.T) {
+	t.Parallel()
 	g := newRelPresenceGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -314,7 +322,8 @@ func TestRelPresence_NotAndComposed(t *testing.T) {
 // variables, each carrying an IS [NOT] NULL presence check, in one predicate
 // (cypher-expert review anchor, #1638).
 func TestRelPresence_TwoRelVarsComposed(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	// a -[since]-> b -[no since]-> c : satisfies r1 IS NOT NULL AND r2 IS NULL.
 	mustExec(t, eng, `CREATE (a:P {name:'a'})-[:FRIEND {since:2020}]->(b:P {name:'b'})-[:FRIEND]->(c:P {name:'c'})`)
@@ -333,7 +342,8 @@ func TestRelPresence_TwoRelVarsComposed(t *testing.T) {
 // non-escaping WHERE predicate only; the escaping projection takes the value
 // path, so r.weight is the stored value, not a presence placeholder.
 func TestRelPresence_MixedDifferentKeys(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	mustExec(t, eng, `CREATE (a:P {name:'a'})-[:FRIEND {since:2020, weight:5}]->(b:P {name:'b'})`)
 	mustExec(t, eng, `CREATE (c:P {name:'c'})-[:FRIEND {weight:9}]->(d:P {name:'d'})`) // since absent

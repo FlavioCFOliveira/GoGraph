@@ -17,6 +17,14 @@ a `benchstat` delta against the previous run, indexed in
 each individual change measurable and reviewable, and every entry is gated on
 TCK staying at 3897/3897 and ACID/race remaining green.
 
+Needless work that profiles have found, with its causes and tasks:
+[`needless-work-2026-12-30.md`](needless-work-2026-12-30.md).
+A second profile, from a clean slate, with its causes:
+[`engine-profile-2026-12-30.md`](engine-profile-2026-12-30.md); what their correction changed:
+[`engine-corrections-2026-12-31.md`](engine-corrections-2026-12-31.md).
+The result of the whole sprint against the commit before it, with what became slower:
+[`engine-causes-2027-01-01.md`](engine-causes-2027-01-01.md).
+
 ## Convention
 
 Each release ships its own file: `<version>.md`. The file
@@ -66,6 +74,8 @@ so no `v0.1.0.md` exists.
 - [v0.2.0.md](v0.2.0.md) — headline benchmarks and the
   concurrency-level load-test sweep (1/8/64/256/1024 goroutines) for
   the v0.2.0 release.
+- [v0.19.0-comparison.md](v0.19.0-comparison.md) — the paged storage engine
+  (commit `b146f72d`) against v0.19.0: time, memory and disk use.
 - [SOAK.md](SOAK.md) — procedure and acceptance gate for the
   mixed-workload reliability soak.
 - [comparison.md](comparison.md) — cross-library performance

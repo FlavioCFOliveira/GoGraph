@@ -19,8 +19,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // benchPullSession returns a session over eng past HELLO whose RECORDs are
@@ -72,7 +72,7 @@ func benchPullAll(tb testing.TB, sess *Session, query string) {
 // buildScalarGraph builds n :P nodes with an integer and a 32-byte string.
 func buildScalarGraph(tb testing.TB, n int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("p%d", i)
 		if err := g.AddNode(key); err != nil {

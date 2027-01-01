@@ -122,10 +122,18 @@ func TestMerge_MatchesDespiteAPeersUncommittedLabelRemoval(t *testing.T) {
 		t.Fatalf("T1 REMOVE n:Target: %v", err)
 	}
 
-	if got := mergeBranch(t, t2, "Target", "y"); got != "match" {
-		t.Errorf("T2's MERGE took ON %s; want ON MATCH. A peer's UNCOMMITTED removal hid a node "+
-			"that carries :Target in every committed state, so MERGE created a duplicate "+
-			"(rmp #2365)", got)
+	// The MERGE carries NO action clause. On the paged engine the node is the
+	// unit of conflict (D19), so an ON MATCH write to the node T1 holds is
+	// refused with a serialization conflict — the right outcome, but one that
+	// hides which branch was taken. An action-free MERGE isolates the decision:
+	// a match leaves one node, a wrong ON CREATE leaves two (rmp #3532, lane E).
+	if err := execInTx(t2, "MERGE (n:Target {k:'y'})"); err != nil {
+		t.Fatalf("T2 MERGE: %v", err)
+	}
+	if n := countInTx(t, t2, "MATCH (n:Target {k:'y'}) RETURN count(n) AS c"); n != "1" {
+		t.Errorf("after T2's MERGE there are %s node(s) with :Target {k:'y'}, want 1. A peer's "+
+			"UNCOMMITTED removal hid a node that carries :Target in every committed state, so "+
+			"MERGE created a duplicate (rmp #2365)", n)
 	}
 }
 
@@ -252,8 +260,15 @@ func TestMerge_ConflictsRatherThanDuplicating_OnAPeersUncommittedPropertyWrite(t
 			"wrote over the peer or created a duplicate (rmp #2365)")
 	}
 	assertPropertyStoreConflict(t, err)
-	if n := countInTx(t, t2, "MATCH (n:Target) RETURN count(n) AS c"); n != "1" {
-		t.Errorf("the refused MERGE left %s :Target node(s), want 1: a conflict must leave no "+
+	// A failed statement dooms its explicit transaction (as in Neo4j, whose
+	// transaction is then marked for rollback, and PostgreSQL's "current
+	// transaction is aborted"): T2 can run nothing more, so the absence of a
+	// partial node is read from the committed state once T2 has rolled back.
+	if rerr := t2.Rollback(); rerr != nil {
+		t.Fatalf("T2 rollback: %v", rerr)
+	}
+	if n := countQ(t, ctx, eng, "MATCH (n:Target) RETURN count(n) AS c"); n != 1 {
+		t.Errorf("the refused MERGE left %d committed :Target node(s), want 1: a conflict must leave no "+
 			"partially-created node behind", n)
 	}
 }

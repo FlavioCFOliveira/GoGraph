@@ -7,7 +7,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // LabelPropagationMode selects the update rule of [LabelPropagation].
@@ -329,4 +332,51 @@ func relabel(labels []int) Partition {
 		out[i] = remap[l]
 	}
 	return Partition{Community: out, NumCommunities: k}
+}
+
+// Element sizes, in bytes, of the working arrays the store-backed entry
+// points of this package declare to a working set.
+const (
+	stateWord = 8 // int, uint64, float64, graph.NodeID on 64-bit targets
+	stateFlag = 1 // bool
+)
+
+// LabelPropagationStore is [LabelPropagationCtx] over the undirected
+// projection of the paged store (the symmetric input that
+// [LabelPropagation] documents), built from src through filter and run under the
+// shared budget (D11a). Community labels are indexed by store node id.
+//
+// Working state reserved before the run: the live mask (n bytes); the label,
+// active-list, count and next-label arrays and the relabel remap and output
+// (8n bytes each); and the touched-label list, grown by append up to n.
+//
+// Errors: search.ErrNoBudget for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's
+// errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [LabelPropagationCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func LabelPropagationStore[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	budget *memtrack.Account, opts LabelPropagationOptions) (Partition, error) {
+	var out Partition
+	err := storeproj.Run(ctx, src, filter, storeproj.Undirected, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, _ := storeproj.Dims(c)
+			ws.Array(n, stateFlag+6*stateWord)
+			ws.Grown(n, stateWord)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = LabelPropagationCtx(ctx, c, opts)
+			return rerr
+		})
+	if err != nil {
+		return Partition{}, err
+	}
+	return out, nil
 }

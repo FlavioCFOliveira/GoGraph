@@ -43,7 +43,7 @@ const (
 const mixedWrite = "CREATE (a:BenchMix {k: $k, v: $k})-[:BENCH_MIX {k: $k}]->(a)"
 
 // Packages exercised by the mixed load test.
-var mixedPackages = []string{"cypher", "cypher/exec", "graph/lpg", "graph/mvcc", "store/txn", "store/wal", "store/checkpoint"}
+var mixedPackages = []string{"cypher", "cypher/exec", "graph/lpg", "graph/mvcc", "store/wal", "store/checkpoint"}
 
 // mixedState is the CypherMixedEngine run state: a WAL-backed Cypher engine
 // over the durability StoreDB's opened store, the read queries and their

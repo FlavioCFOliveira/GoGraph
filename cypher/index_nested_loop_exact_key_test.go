@@ -33,9 +33,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // twoPow53 is the largest magnitude an int64 carries that float64 represents
@@ -81,13 +80,10 @@ func inljExactAge(i int) any {
 }
 
 // inljExactFixtureGraph builds the fixture described on [inljExactAge]. Every
-// node carries a numeric age, which is the planner's admission condition
-// (numericIndexCoversScan): a gap or a string would make the planner DECLINE the
-// seek and the test would prove nothing.
+// node carries a numeric age.
 func inljExactFixtureGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < inljExactFixtureSize; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {

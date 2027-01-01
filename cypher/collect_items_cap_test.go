@@ -32,6 +32,7 @@ import (
 // failure mode (an unbounded collect on a large graph) at small scale via the
 // public knob.
 func TestEngine_CollectItemsCap_TripsBoundedError(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes  = 20
 		budget = 5
@@ -55,6 +56,7 @@ func TestEngine_CollectItemsCap_TripsBoundedError(t *testing.T) {
 // TestEngine_CollectItemsCap_PercentileTripsBoundedError mirrors the collect
 // case for a percentile aggregator, which buffers all values just like collect.
 func TestEngine_CollectItemsCap_PercentileTripsBoundedError(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes  = 20
 		budget = 5
@@ -79,6 +81,7 @@ func TestEngine_CollectItemsCap_PercentileTripsBoundedError(t *testing.T) {
 // bounds collect(DISTINCT …): the DISTINCT wrapper forwards each distinct value
 // to the inner CollectAgg, whose budget still applies.
 func TestEngine_CollectItemsCap_DistinctTripsBoundedError(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes  = 20
 		budget = 5
@@ -105,6 +108,7 @@ func TestEngine_CollectItemsCap_DistinctTripsBoundedError(t *testing.T) {
 // error. This is the guard that the default is high enough for the TCK and the
 // examples.
 func TestEngine_CollectItemsCap_DefaultAllowsSmallCollect(t *testing.T) {
+	t.Parallel()
 	const nodes = 7
 	g := newGraph(t, nodes)
 	eng := cypher.NewEngine(g) // default budget
@@ -140,6 +144,7 @@ func TestEngine_CollectItemsCap_DefaultAllowsSmallCollect(t *testing.T) {
 // `collect(n)` over a node count that would trip a small budget returns the full
 // list with no error.
 func TestEngine_CollectItemsCap_UnlimitedOptOut(t *testing.T) {
+	t.Parallel()
 	const nodes = 50
 	g := newGraph(t, nodes)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{

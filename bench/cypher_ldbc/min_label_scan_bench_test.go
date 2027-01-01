@@ -26,9 +26,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -51,8 +51,8 @@ const minLabelScanBenchQuery = "MATCH (n:Common:Rare) RETURN n.k AS k"
 // buildMinLabelScanBenchGraph seeds mlsCommonPop nodes all carrying :Common, of
 // which the first mlsRarePop also carry :Rare. Every node has a unique integer
 // key "k" so the projection does real per-row work under both plans.
-func buildMinLabelScanBenchGraph() *lpg.Graph[string, float64] {
-	g := lpg.New[string, float64](adjlist.Config{})
+func buildMinLabelScanBenchGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	g := fixture.TestStringGraph(tb)
 	for i := 0; i < mlsCommonPop; i++ {
 		k := fmt.Sprintf("n%d", i)
 		_ = g.AddNode(k)
@@ -62,7 +62,6 @@ func buildMinLabelScanBenchGraph() *lpg.Graph[string, float64] {
 		}
 		_ = g.SetNodeProperty(k, "k", lpg.Int64Value(int64(i)))
 	}
-	g.SetIndexManager(index.NewManager())
 	return g
 }
 
@@ -70,7 +69,7 @@ func buildMinLabelScanBenchGraph() *lpg.Graph[string, float64] {
 // either enabled or disabled, on a freshly-seeded graph.
 func benchMinLabelScan(b *testing.B, enabled bool) {
 	b.Helper()
-	g := buildMinLabelScanBenchGraph()
+	g := buildMinLabelScanBenchGraph(b)
 	engine := cypher.NewEngineWithOptions(g, cypher.EngineOptions{
 		DisableMinLabelScan: !enabled,
 		// The result is |Rare| = 1000 rows; lift the row cap so neither variant
@@ -113,7 +112,7 @@ func BenchmarkMinLabelScanSelective_FirstLabel(b *testing.B) {
 // test layer: it confirms the benchmark query returns the identical row count
 // under both plans, so the benchmark compares like with like.
 func TestMinLabelScanBench_ResultsMatch(t *testing.T) {
-	g := buildMinLabelScanBenchGraph()
+	g := buildMinLabelScanBenchGraph(t)
 	on := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: cypher.MaxResultRowsUnlimited})
 	off := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableMinLabelScan: true, MaxResultRows: cypher.MaxResultRowsUnlimited})
 	count := func(e *cypher.Engine) int {

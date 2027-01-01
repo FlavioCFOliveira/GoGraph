@@ -69,8 +69,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -97,8 +98,7 @@ var planBuilderFrames = []string{
 // The comparison is by SUFFIX because runtime.CallersFrames reports fully
 // qualified names ("github.com/…/cypher.newSchemaWalk"). An equality test here
 // matched nothing, counted every derivation as zero, and made this gate pass on
-// a tree it had not examined — the exact failure mode
-// [TestSchemaWalkGateIsNotBlind] now rules out.
+// a tree it had not examined without a word.
 func isPlanBuildStack(frames []string) bool {
 	for _, f := range frames {
 		for _, want := range planBuilderFrames {
@@ -156,7 +156,7 @@ func walkShapeEngine(tb testing.TB, n int) *cypher.Engine {
 	if e, ok := walkEngines[n]; ok {
 		return e
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.SharedStringGraph(tb) // cached across tests; closed by TestMain
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {

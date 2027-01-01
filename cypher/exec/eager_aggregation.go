@@ -33,9 +33,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exactsum"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -98,6 +100,7 @@ type EagerAggregation struct {
 	chunkKeyVals [][]expr.Value
 	kernels      []aggKernel
 
+	keyBuf       []expr.Value              // the key of the row in hand; see getOrCreate
 	keyCols      []int                     // column indices that form the group key
 	aggFactories []funcs.AggregatorFactory // one factory per aggregate expression
 	budget       byteBudget                // estimated-byte cap on retained group keys (#1841)
@@ -257,6 +260,7 @@ func (op *EagerAggregation) Close() error {
 	op.chunkKeyVals = nil
 	op.kernels = nil
 	op.scratch = nil
+	op.keyBuf = nil
 	op.budget.end()
 	return op.child.Close()
 }
@@ -289,6 +293,13 @@ func (op *EagerAggregation) consume() error {
 		}
 		if !ok {
 			break
+		}
+		// Hashing and comparing a list or map can be long: look at the context for
+		// each row with one.
+		if slices.ContainsFunc(row, expr.IsNested) {
+			if err := op.ctx.Err(); err != nil {
+				return err
+			}
 		}
 
 		entry, err := op.getOrCreate(row)
@@ -328,6 +339,15 @@ func (op *EagerAggregation) consume() error {
 		entry := &groupEntry{keyVals: nil, aggs: aggs}
 		op.order = append(op.order, entry)
 	}
+	// A sum that overflows is known only now. Ask every group before the first row goes
+	// out: with a LIMIT above, the error would otherwise depend on the order of the groups.
+	for _, entry := range op.order {
+		for _, agg := range entry.aggs {
+			if err := exactsum.Err(agg); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -335,8 +355,11 @@ func (op *EagerAggregation) consume() error {
 // a new entry if absent, and returns the entry. Returns ErrAggMemoryExceeded
 // if the group cap is reached.
 func (op *EagerAggregation) getOrCreate(row Row) (*groupEntry, error) {
-	// Extract key columns.
-	keyVals := make([]expr.Value, len(op.keyCols))
+	// Extract key columns, into a buffer of the operator: only a new group keeps them.
+	if len(op.keyBuf) != len(op.keyCols) {
+		op.keyBuf = make([]expr.Value, len(op.keyCols))
+	}
+	keyVals := op.keyBuf
 	for i, col := range op.keyCols {
 		if col < len(row) {
 			keyVals[i] = row[col]
@@ -369,7 +392,7 @@ func (op *EagerAggregation) getOrCreate(row Row) (*groupEntry, error) {
 		op.budget.bindAggregator(aggs[i])
 	}
 
-	entry := &groupEntry{keyVals: keyVals, aggs: aggs}
+	entry := &groupEntry{keyVals: slices.Clone(keyVals), aggs: aggs}
 	op.groups[h] = append(bucket, entry)
 	op.order = append(op.order, entry)
 	return entry, nil
@@ -428,8 +451,11 @@ func (op *EagerAggregation) consumeChunk() error {
 				gids = gids[:n]
 			}
 			// Phase 1: assign group ids (opens new groups, boxing keys once each).
+			// Hashing and comparing a list or map can be long: look at the context for
+			// each row with one among its keys, as [EagerAggregation.consume] does.
+			boxed := op.boxedKeyCols(op.scratch)
 			for row := 0; row < n; row++ {
-				if iter%4096 == 0 {
+				if iter%4096 == 0 || op.nestedKey(op.scratch, boxed, row) {
 					if err := op.ctx.Err(); err != nil {
 						return err
 					}
@@ -458,7 +484,7 @@ func (op *EagerAggregation) consumeChunk() error {
 		if ferr != nil {
 			return ferr
 		}
-		if n < DefaultChunkCapacity {
+		if partial := op.scratch.TakePartial(); n < DefaultChunkCapacity && !partial {
 			break // child exhausted (short fill), mirroring materializeColumnar
 		}
 	}
@@ -476,7 +502,38 @@ func (op *EagerAggregation) consumeChunk() error {
 		}
 		op.chunkKeyVals = append(op.chunkKeyVals, nil)
 	}
+	// As in [EagerAggregation.consume]: the errors that only the end of the input shows.
+	for _, k := range op.kernels {
+		if f, ok := k.(finishingKernel); ok {
+			if err := f.finish(); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+// boxedKeyCols returns the grouping-key columns of src that may hold a list or a map: those
+// without a scalar backing. It is nil when there is none.
+func (op *EagerAggregation) boxedKeyCols(src *Chunk) []int {
+	var cols []int
+	for _, col := range op.keyCols {
+		if col < src.NumCols() && !src.IsInt64Column(col) && !src.IsFloat64Column(col) &&
+			!src.IsStringColumn(col) && !src.IsBoolColumn(col) {
+			cols = append(cols, col)
+		}
+	}
+	return cols
+}
+
+// nestedKey reports whether a list or a map is in one of the columns cols of row.
+func (op *EagerAggregation) nestedKey(src *Chunk, cols []int, row int) bool {
+	for _, col := range cols {
+		if expr.IsNested(src.BoxCell(col, row)) {
+			return true
+		}
+	}
+	return false
 }
 
 // groupIDChunk hashes and compares the grouping key of source row row UNBOXED and

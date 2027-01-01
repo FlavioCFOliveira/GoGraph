@@ -9,7 +9,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/ds"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // wccParallelMinEdges is the smallest edge count for which
@@ -185,4 +188,41 @@ func wccMergeInto(global, local *ds.UnionFindSlice, live int) {
 			global.Union(n, r)
 		}
 	}
+}
+
+// WCCParallelStore is [WCCParallelCtx] over the outgoing projection of the
+// paged store, built from src through filter and run under the shared budget (D11a).
+// Component labels are indexed by store node id; numWorkers is as for
+// [WCCParallel].
+//
+// Working state reserved before the run: that of [WCCStore] plus one private
+// union-find over the live nodes per worker, the worker count being
+// numWorkers (GOMAXPROCS when ≤ 0) capped at arcs.
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [WCCParallelCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func WCCParallelStore[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	budget *memtrack.Account, numWorkers int) (component []int, k int, err error) {
+	err = storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, live, e := storeproj.Dims(c)
+			wccState(ws, n, live, storeproj.Workers(numWorkers, e)+1)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			component, k, rerr = WCCParallelCtx(ctx, c, numWorkers)
+			return rerr
+		})
+	if err != nil {
+		return nil, 0, err
+	}
+	return component, k, nil
 }

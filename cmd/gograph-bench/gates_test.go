@@ -102,13 +102,26 @@ func TestCatalogueFresh(t *testing.T) {
 	}
 }
 
+// uncoveredComponent lists the component packages that no task type can
+// name truthfully, each with the reason. A coverage build of gograph-bench
+// over every shipped task family executes none of them (rmp #3592); an entry
+// leaves this list when a task type drives the package.
+var uncoveredComponent = map[string]string{
+	"graph/lpg/schema": "no bench-reachable path: a host program declares a schema, and gograph-bench declares none",
+	"store/snapshot":   "legacy snapshot format, read only by internal/migrate and tooling; the paged engine never opens it and gograph-bench does not link it",
+}
+
 // excludedComponent reports whether a module-relative package path is outside
 // the coverage requirement: the doc-only root package, cypher/tck (the
-// openCypher conformance harness), and everything under internal/, cmd/,
-// bench/ and examples/. Directories holding only test files (graph/io) are
-// not packages with code and are dropped by componentPackages.
+// openCypher conformance harness), everything under internal/, cmd/, bench/
+// and examples/, and the packages of uncoveredComponent. Directories holding
+// only test files (graph/io) are not packages with code and are dropped by
+// componentPackages.
 func excludedComponent(rel string) bool {
 	if rel == "" || rel == "cypher/tck" {
+		return true
+	}
+	if _, ok := uncoveredComponent[rel]; ok {
 		return true
 	}
 	top, _, _ := strings.Cut(rel, "/")

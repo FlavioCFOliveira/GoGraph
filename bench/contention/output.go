@@ -16,7 +16,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
-	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
 )
 
 // This file holds the output side of the workloads: the helpers that turn a
@@ -278,8 +277,8 @@ func newBoltRecs() *boltRecs { return newPerWorker[[]*proto.Record]() }
 // with the first-column sum. It returns an error only for a transport
 // failure; a FAILURE reply clears its flag instead, so the operation's timed
 // body is unchanged and Check reports the refusal.
-func boltRead(c *sim.WireClient, query string, slot *[]*proto.Record) (Out, error) {
-	reply, err := c.Run(query, nil)
+func boltRead(c *wireClient, query string, slot *[]*proto.Record) (Out, error) {
+	reply, err := c.Run(query)
 	if err != nil {
 		return Out{}, err
 	}

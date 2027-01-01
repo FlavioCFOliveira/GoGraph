@@ -14,13 +14,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newTestGraph creates an empty LPG graph for engine-level tests.
-func newTestGraph() *lpg.Graph[string, float64] {
-	return lpg.New[string, float64](adjlist.Config{})
+func newTestGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	tb.Helper()
+	return lpgtest.StringFloat64(tb)
 }
 
 // drainResult collects all records from a Result and returns the record
@@ -68,7 +69,7 @@ func readQuery(t *testing.T, eng *cypher.Engine, q string) int {
 // all existing properties are cleared before the new map is applied.
 func TestEngine_SetAllProperties_Replace(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (n:Person {name: "Alice", age: 30}) RETURN n`)
@@ -84,7 +85,7 @@ func TestEngine_SetAllProperties_Replace(t *testing.T) {
 // existing properties are preserved unless overridden.
 func TestEngine_SetAllProperties_Merge(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (n:Item {a: 1, b: 2}) RETURN n`)
@@ -100,7 +101,7 @@ func TestEngine_SetAllProperties_Merge(t *testing.T) {
 // (`SET n = m`): the source entity's properties are copied to the target.
 func TestEngine_SetAllProperties_EntityCopy(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (a:A {x: 42}), (b:B {y: 99}) RETURN a, b`)
@@ -120,7 +121,7 @@ func TestEngine_SetAllProperties_EntityCopy(t *testing.T) {
 // does not yet exist — the ON CREATE path fires.
 func TestEngine_MergeRelationship_Create(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (a:A), (b:B) RETURN a, b`)
@@ -147,7 +148,7 @@ func TestEngine_MergeRelationship_Create(t *testing.T) {
 // TestEngine_MergeRelationship_OnCreateSet exercises MERGE … ON CREATE SET.
 func TestEngine_MergeRelationship_OnCreateSet(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (a:A), (b:B) RETURN a, b`)
@@ -167,7 +168,7 @@ func TestEngine_MergeRelationship_OnCreateSet(t *testing.T) {
 // TestEngine_MergeRelationship_OnMatchSet exercises MERGE … ON MATCH SET.
 func TestEngine_MergeRelationship_OnMatchSet(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (a:A), (b:B) RETURN a, b`)
@@ -191,7 +192,7 @@ func TestEngine_MergeRelationship_OnMatchSet(t *testing.T) {
 // relationship properties.
 func TestEngine_MergeRelationship_WithProps(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (a:A), (b:B) RETURN a, b`)
@@ -213,7 +214,7 @@ func TestEngine_MergeRelationship_WithProps(t *testing.T) {
 // MATCH that produces no results, leaving the node variable null).
 func TestEngine_DeleteNode_NullTarget(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	// No nodes exist; the OPTIONAL MATCH binds n to null. DELETE on a
@@ -226,7 +227,7 @@ func TestEngine_DeleteNode_NullTarget(t *testing.T) {
 // relationship via the engine's DELETE-rel path.
 func TestEngine_DeleteRelationship_DirectedEdge(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (a:A)-[:LINK]->(b:B) RETURN 1`)
@@ -245,7 +246,7 @@ func TestEngine_DeleteRelationship_DirectedEdge(t *testing.T) {
 // the Engine — hits the relationship branch in applyToRelationship (set.go).
 func TestEngine_SetRelationshipProperties(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (a:A)-[:REL {w: 1}]->(b:B) RETURN 1`)
@@ -261,7 +262,7 @@ func TestEngine_SetRelationshipProperties(t *testing.T) {
 // relationship to hit the relationship target branch in SetAllProperties.
 func TestEngine_SetRelationshipAllProperties(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (a:A)-[:E {x: 1}]->(b:B) RETURN 1`)
@@ -281,7 +282,7 @@ func TestEngine_SetRelationshipAllProperties(t *testing.T) {
 // to several others both as source and destination.
 func TestEngine_DetachDelete_StarNode(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	// Create a star topology: n→a, n→b, c→n.
@@ -304,7 +305,7 @@ func TestEngine_DetachDelete_StarNode(t *testing.T) {
 // the real engine plan rather than via hand-built stubs.
 func TestEngine_CreateAndMatchPattern(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `
@@ -326,7 +327,7 @@ func TestEngine_CreateAndMatchPattern(t *testing.T) {
 // TestEngine_REMOVE_Label exercises the REMOVE label operator path.
 func TestEngine_REMOVE_Label(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (n:Person:Employee {name: "X"}) RETURN n`)
@@ -341,7 +342,7 @@ func TestEngine_REMOVE_Label(t *testing.T) {
 // TestEngine_REMOVE_Property exercises the REMOVE property operator path.
 func TestEngine_REMOVE_Property(t *testing.T) {
 	t.Parallel()
-	g := newTestGraph()
+	g := newTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	runQuery(t, eng, `CREATE (n:Item {k: 1, v: 2}) RETURN n`)

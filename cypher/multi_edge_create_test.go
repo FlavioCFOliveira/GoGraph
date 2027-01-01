@@ -17,12 +17,12 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestRunInTx_MultiEdgeSingleCreate(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -44,7 +44,8 @@ func TestRunInTx_MultiEdgeSingleCreate(t *testing.T) {
 }
 
 func TestRunInTx_MultiEdgeBidirectional(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -59,7 +60,8 @@ func TestRunInTx_MultiEdgeBidirectional(t *testing.T) {
 }
 
 func TestRunInTx_MatchPlusCreateRelationship(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -83,7 +85,8 @@ func TestRunInTx_MatchPlusCreateRelationship(t *testing.T) {
 }
 
 func TestRunInTx_AnonymousEndpoint(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

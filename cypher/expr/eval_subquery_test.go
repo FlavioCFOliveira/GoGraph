@@ -133,7 +133,7 @@ func TestEvalCallState_NilSafe(t *testing.T) {
 	se := &fakeSubEval{}
 	pe := &fakePatEval{}
 	myCtx := context.WithValue(context.Background(), evalStateTestKey("k"), "v")
-	st := &evalCallState{ctx: myCtx, sub: se, pat: pe}
+	st := &evalCallState{work: Work{ctx: myCtx}, sub: se, pat: pe}
 	if got := st.evalContext(); got != myCtx {
 		t.Errorf("evalContext() = %v; want the state's own context", got)
 	}

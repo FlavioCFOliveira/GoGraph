@@ -18,12 +18,11 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func benchEngine(b *testing.B) *cypher.Engine {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	b.Cleanup(func() { _ = g.Close() })
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()

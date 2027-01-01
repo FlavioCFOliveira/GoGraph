@@ -42,7 +42,6 @@ package cypher
 import (
 	"context"
 	"fmt"
-	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -51,6 +50,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	lpg "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
 // subqueryEvaluator implements [expr.SubqueryEvaluator] by compiling each
@@ -126,6 +126,13 @@ type subqueryEvaluator struct {
 	// forgets to bind degrades to the pre-#2507 behaviour — an unresolvable
 	// subquery predicate — rather than panicking mid-query.
 	outer *buildOpts
+
+	// stmtLimit is the resolved [EngineOptions.MaxStatementMemory], 0 without one, and
+	// stmtPool the engine's statement memory pool, nil when it tracks nothing.
+	stmtLimit int64
+	stmtPool  *memtrack.Pool
+	// maxRegexSize is the resolved [EngineOptions.MaxRegexSize].
+	maxRegexSize int
 }
 
 // bind attaches the enclosing query's parameter map and build options to the
@@ -154,6 +161,11 @@ type compiledSubquery struct {
 	// plan correlates against. Position i in outerVars corresponds to column
 	// i in the seed Row that the inner Argument re-emits.
 	outerVars []string
+	// scalar[i] tells that outerVars[i] is a scalar column of the pipeline, and
+	// byValue lists the variables classified by their value on the row the pipeline
+	// was compiled for; see [compiledSubquery.fits].
+	scalar  []bool
+	byValue []int
 
 	// branches holds one compiled pipeline per branch of a UNION body, in
 	// document order, each with its OWN seed Argument (rmp #2627). It is nil
@@ -161,12 +173,6 @@ type compiledSubquery struct {
 	// de-duplicating UNION), op is the [exec.Union] fold over the branches' ops,
 	// arg is nil, and a drive seeds every branch's Argument before Init.
 	branches []*compiledSubquery
-
-	// keepValue[i] reports that outerVars[i] is named by an expression of the
-	// body, so a relationship bound to it seeds as its value rather than its id
-	// (rmp #3202); see [seedValue]. It is set on every pipeline a drive seeds:
-	// the top-level one and each UNION branch.
-	keepValue []bool
 
 	// seed is the seed Row every drive of this pipeline rewrites in place
 	// (rmp #2616), so a drive allocates no row of its own. Reuse is sound
@@ -220,7 +226,7 @@ func (e *subqueryEvaluator) EvalExists(ctx context.Context, sub *ast.ExistsSubqu
 	// recogniser. Reading sub.Pattern here is what made the block form
 	// structurally unreachable.
 	if sh := e.degreeShapeFor(sub, row); sh != nil {
-		if n, ok := sh.count(e.g, row, 1); ok {
+		if n, ok := sh.count(e.g, nil, row, 1); ok {
 			degreeRewriteCount.Add(1)
 			return expr.BoolValue(n > 0), nil
 		}
@@ -283,7 +289,7 @@ func (e *subqueryEvaluator) EvalCount(ctx context.Context, sub *ast.CountSubquer
 	// (rmp #2242). That holds identically for a block form's `MATCH … WHERE …`
 	// since rmp #2648.
 	if sh := e.degreeShapeFor(sub, row); sh != nil {
-		if n, ok := sh.count(e.g, row, -1); ok {
+		if n, ok := sh.count(e.g, nil, row, -1); ok {
 			degreeRewriteCount.Add(1)
 			return expr.IntegerValue(n), nil
 		}
@@ -361,26 +367,36 @@ func collectItemLimit(maxItems int) int {
 // it emits to out. A compiled COLLECT body always ends in a projection onto its
 // one declared column, so that column is the row's first.
 func (e *subqueryEvaluator) collectAll(ctx context.Context, cs *compiledSubquery, row expr.RowContext, out expr.ListValue, limit int) (expr.ListValue, error) {
+	ended := false
+	defer closeUnlessEnded(cs.op, &ended)
 	if err := e.prepareDrive(ctx, cs, row); err != nil {
 		return nil, err
 	}
+	var nested expr.NestedElements
+	mem := newListMemory(ctx, e)
+	defer mem.close()
 	for {
 		var r exec.Row
 		ok, err := cs.op.Next(&r)
 		if err != nil {
-			_ = cs.op.Close() // the drive's own error is the one reported
 			return nil, fmt.Errorf("COLLECT inner drive: %w", err)
 		}
 		if !ok {
+			ended = true
 			return out, nil
 		}
 		if limit > 0 && len(out) >= limit {
-			_ = cs.op.Close() // the budget error is the one reported
 			return nil, funcs.ErrCollectItemsExceeded
 		}
 		v := expr.Null
 		if len(r) > 0 && r[0] != nil {
 			v = r[0]
+		}
+		if nested.Exceed(v, limit) {
+			return nil, funcs.ErrCollectItemsExceeded
+		}
+		if err := mem.add(v); err != nil {
+			return nil, err
 		}
 		out = append(out, v)
 	}
@@ -393,7 +409,7 @@ func (e *subqueryEvaluator) collectAll(ctx context.Context, cs *compiledSubquery
 // [subqueryEvaluator.collectAll] reads. A de-duplicating UNION body is combined
 // across branches, as COUNT's is.
 func (e *subqueryEvaluator) compileCollect(sub *ast.CollectSubquery, row expr.RowContext) (*compiledSubquery, error) {
-	if cs, ok := e.compiled[sub]; ok {
+	if cs, ok := e.compiled[sub]; ok && cs.fits(row) {
 		return cs, nil
 	}
 	body := sub.Query
@@ -416,7 +432,7 @@ func (e *subqueryEvaluator) compileCollect(sub *ast.CollectSubquery, row expr.Ro
 // correlation variable set the inner plan will see; subsequent evaluations
 // reuse the same compiled pipeline regardless of the outer row's contents.
 func (e *subqueryEvaluator) compileExists(sub *ast.ExistsSubquery, row expr.RowContext) (*compiledSubquery, error) {
-	if cs, ok := e.compiled[sub]; ok {
+	if cs, ok := e.compiled[sub]; ok && cs.fits(row) {
 		return cs, nil
 	}
 	innerAST := existsToQuery(sub)
@@ -434,7 +450,7 @@ func (e *subqueryEvaluator) compileExists(sub *ast.ExistsSubquery, row expr.RowC
 // compileCount returns the compiled pipeline for sub, building it on first
 // use. See [compileExists] for the schema convention.
 func (e *subqueryEvaluator) compileCount(sub *ast.CountSubquery, row expr.RowContext) (*compiledSubquery, error) {
-	if cs, ok := e.compiled[sub]; ok {
+	if cs, ok := e.compiled[sub]; ok && cs.fits(row) {
 		return cs, nil
 	}
 	innerAST := countToQuery(sub)
@@ -461,75 +477,108 @@ func (e *subqueryEvaluator) compileSubAST(innerAST ast.Query, row expr.RowContex
 	// Collect the outer-scope variables in deterministic order. Stable order
 	// matters: column i in the seed Row must map to the same variable on every
 	// drive call.
-	return e.compileSubASTVars(innerAST, outerVarsFromRow(row), combine)
+	outerVars := outerVarsFromRow(row)
+	cs, err := e.compileSubASTVars(innerAST, outerVars, outerScalars(row, outerVars), combine)
+	if err != nil {
+		return nil, err
+	}
+	for i, v := range outerVars {
+		if _, known := row.SlotScalar(v); !known {
+			cs.byValue = append(cs.byValue, i)
+		}
+	}
+	return cs, nil
 }
 
 // compileSubASTVars is [subqueryEvaluator.compileSubAST] for a caller that has
 // already enumerated the correlation variables, in sorted order: the
 // projection-position Apply lift (rmp #3197), which seeds the pipeline from an
 // outer row rather than from a [expr.RowContext].
-func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []string, combine bool) (*compiledSubquery, error) {
+//
+// scalar[i] reports that outerVars[i] is a scalar column of the outer scope.
+// The inner build registers it as a scalar column of its own, so an integer
+// seeded for it is read as the number it is, never upgraded to the node whose
+// id it happens to equal (rmp #3532, FINDING 5773).
+func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []string, scalar []bool, combine bool) (*compiledSubquery, error) {
 	// Build the inner plan with an Argument leaf carrying the correlation
 	// vars. The Argument's Tag is shared with the seed exec.Argument we
 	// register under argByTag below so the physical builder routes the seed
 	// instance to the IR leaf.
 	tag := ir.NextArgTag()
-	innerPlan, err := ir.TranslateSubquery(innerAST, outerVars, tag)
+	translate := ir.TranslateSubquery
+	if e.outer != nil && e.outer.deleteNodeVars != nil {
+		translate = ir.TranslateSubqueryAfterDelete
+	}
+	innerPlan, err := translate(innerAST, outerVars, tag)
 	if err != nil {
 		return nil, fmt.Errorf("translate inner: %w", err)
+	}
+	if err := e.admitPlan(innerPlan, len(outerVars)); err != nil {
+		return nil, err
 	}
 	var cs *compiledSubquery
 	switch innerPlan.(type) {
 	case *ir.Union, *ir.UnionAll:
-		cs, err = e.compileUnion(innerPlan, outerVars, tag, combine)
+		cs, err = e.compileUnion(innerPlan, outerVars, scalar, tag, combine)
 	default:
-		cs, err = e.compileBranch(innerPlan, outerVars, tag)
+		cs, err = e.compileBranch(innerPlan, outerVars, scalar, tag)
 	}
 	if err != nil {
 		return nil, err
 	}
-	// Every pipeline a drive may seed carries the flags: the top-level one, and
-	// each UNION branch, which an EXISTS drives on its own.
-	cs.keepValue = bodyExpressionVars(innerAST, outerVars)
-	for _, b := range cs.branches {
-		b.keepValue = cs.keepValue
-	}
 	return cs, nil
 }
 
-// bodyExpressionVars reports, for each of outerVars, whether an expression of
-// the body names it — any [ast.Variable] occurrence, which is how a body reads
-// a variable other than as a pattern element (rmp #3202).
-func bodyExpressionVars(body ast.Query, outerVars []string) []bool {
-	keep := make([]bool, len(outerVars))
-	for n := range ast.Walk(body) {
-		if v, ok := n.(*ast.Variable); ok {
-			if i, found := slices.BinarySearch(outerVars, v.Name); found {
-				keep[i] = true
-			}
-		}
+// admitPlan charges the memory the plan of a subquery holds for its length to the
+// statement, once: the pipeline is reused for every row.
+func (e *subqueryEvaluator) admitPlan(plan ir.LogicalPlan, outerWidth int) error {
+	bytes := planMemory(plan, outerWidth)
+	if bytes < planMemoryAccounted {
+		return nil
 	}
-	return keep
+	if err := checkPlanMemory(bytes, planMemoryLimit(e.stmtLimit)); err != nil {
+		return err
+	}
+	if e.outer == nil {
+		return nil
+	}
+	return chargePlan(e.outer.queryCtx, bytes)
 }
 
-// seedValue is the value a drive seeds for one correlation variable.
-//
-// A node always seeds as its id ([downgradeForRow]): the inner pipeline
-// materialises a node it reads from the id itself. A relationship cannot be
-// rebuilt from its edge id inside the body, whose scope carries none of the
-// outer pattern's relationship metadata, so a body EXPRESSION that reads one —
-// `type(r)`, `properties(r)`, `s = r`, `r.w` — needs the value (rmp #3202).
-// keep says the body names the variable in an expression; a relationship it
-// names only as a pattern element still seeds as its id.
-//
-// A lazy relationship is never kept: it may be drawn from a pooled arena that
-// is recycled after the row. The scalar-use analysis loads in full every
-// relationship a body expression reads, so a kept one is never lazy.
-func seedValue(v expr.Value, keep bool) expr.Value {
-	if keep {
-		if rv, ok := v.(expr.RelationshipValue); ok {
-			return rv
+// fits reports whether the pipeline, compiled for another row, serves row. A variable
+// the plan does not classify, such as that of a list comprehension, may hold a node
+// on one row and a number on the next, and the two build different columns
+// (rmp #3843).
+func (cs *compiledSubquery) fits(row expr.RowContext) bool {
+	for _, i := range cs.byValue {
+		v, _ := row.Get(cs.outerVars[i])
+		if _, isInt := v.(expr.IntegerValue); isInt != cs.scalar[i] {
+			return false
 		}
+	}
+	return true
+}
+
+// seedValue is the form the value v of a correlation variable has in a seed row.
+//
+// A node seeds as its id: the inner pipeline materialises a node it reads from the id
+// itself. In a scalar column, where an integer is a number, it seeds as the value
+// (rmp #3843). A relationship seeds as the value: the body's scope carries none of the
+// outer pattern's relationship metadata, so an id would be a number there, equal to
+// no relationship a hop crosses (rmp #3202, #3842).
+func seedValue(v expr.Value, scalar bool) expr.Value {
+	switch t := v.(type) {
+	case expr.NodeValue:
+		if scalar || t.Deleted { // the id of a deleted node resolves to nothing
+			return t
+		}
+	case expr.RelationshipValue:
+		return t
+	case *expr.LazyRelationshipValue:
+		// It may be drawn from a pooled arena that is recycled after the row, so
+		// its identity is copied. That is all a body can ask of it: the scalar-use
+		// analysis loads in full every relationship a body expression reads.
+		return expr.RelationshipValue{ID: t.ID(), Type: t.RelType()}
 	}
 	return downgradeForRow(v)
 }
@@ -539,7 +588,7 @@ func seedValue(v expr.Value, keep bool) expr.Value {
 // body — is built as its child and then projected onto exactly its declared
 // columns, so every branch emits rows of the same shape in the same column
 // order, which is what a de-duplicating UNION compares.
-func (e *subqueryEvaluator) compileBranch(innerPlan ir.LogicalPlan, outerVars []string, tag uint32) (*compiledSubquery, error) {
+func (e *subqueryEvaluator) compileBranch(innerPlan ir.LogicalPlan, outerVars []string, scalar []bool, tag uint32) (*compiledSubquery, error) {
 	var cols []string
 	if pr, ok := innerPlan.(*ir.ProduceResults); ok {
 		cols = pr.Columns
@@ -564,7 +613,15 @@ func (e *subqueryEvaluator) compileBranch(innerPlan ir.LogicalPlan, outerVars []
 	// evaluator. See [buildOpts.forSubquery] for what the child carries and, more
 	// importantly, for what it must not.
 	opts := e.outer.forSubquery()
-	op, err := buildOperator(innerPlan, e.walker, e.labels, e.reg, e.params, schema, nil, nil, argByTag, opts)
+	for i, v := range outerVars {
+		if scalar[i] {
+			if opts.scalarCols == nil {
+				opts.scalarCols = make(map[string]struct{}, len(outerVars)-i)
+			}
+			opts.scalarCols[v] = struct{}{}
+		}
+	}
+	op, err := buildOperator(innerPlan, e.walker, e.labels, e.reg, e.params, schema, nil, opts.procReg, argByTag, opts)
 	if err != nil {
 		return nil, fmt.Errorf("build inner operator: %w", err)
 	}
@@ -577,6 +634,7 @@ func (e *subqueryEvaluator) compileBranch(innerPlan ir.LogicalPlan, outerVars []
 		op:        op,
 		arg:       seed,
 		outerVars: outerVars,
+		scalar:    scalar,
 	}, nil
 }
 
@@ -596,7 +654,7 @@ func (e *subqueryEvaluator) compileBranch(innerPlan ir.LogicalPlan, outerVars []
 // buildPlanEngine), so a COUNT over a UNION counts DISTINCT rows by the same
 // row equality and under the same distinct-row cap as a top-level UNION. In
 // every other case the branches are left to be driven one by one.
-func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string, tag uint32, combine bool) (*compiledSubquery, error) {
+func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string, scalar []bool, tag uint32, combine bool) (*compiledSubquery, error) {
 	var (
 		branchPlans []ir.LogicalPlan
 		distinct    bool
@@ -621,9 +679,9 @@ func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string
 		branchPlans[i], branchPlans[j] = branchPlans[j], branchPlans[i]
 	}
 
-	out := &compiledSubquery{outerVars: outerVars, branches: make([]*compiledSubquery, 0, len(branchPlans))}
+	out := &compiledSubquery{outerVars: outerVars, scalar: scalar, branches: make([]*compiledSubquery, 0, len(branchPlans))}
 	for _, bp := range branchPlans {
-		b, err := e.compileBranch(bp, outerVars, tag)
+		b, err := e.compileBranch(bp, outerVars, scalar, tag)
 		if err != nil {
 			return nil, err
 		}
@@ -632,7 +690,7 @@ func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string
 	if combine && distinct {
 		op := out.branches[0].op
 		for _, b := range out.branches[1:] {
-			op = exec.NewUnion(op, b.op, 0)
+			op = exec.NewUnion(op, b.op, 0).WithByteBudget(resultByteBudget(e.outer.forSubquery()))
 		}
 		out.op = op
 	}
@@ -657,29 +715,33 @@ func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string
 // goroutines — are never built inside a subquery: [buildOpts.forSubquery] leaves
 // every parallel field at zero, as a safety requirement of its own. Every other
 // operator's Close only drops references, and the pipeline becomes garbage with
-// the per-execution evaluator. A drive that fails still Closes its pipeline, as
-// before, because the statement is abandoned.
+// the per-execution evaluator. A drive that fails, by an error or a panic,
+// still Closes its pipeline, because the statement is abandoned.
 
 // driveOne seeds the inner argument and pulls at most one row, returning
 // (true, nil) when one was produced and (false, nil) when the inner plan was
 // empty. A short-circuited drive leaves operator state behind, which the next
 // drive's Init resets.
 func (e *subqueryEvaluator) driveOne(ctx context.Context, cs *compiledSubquery, row expr.RowContext) (bool, error) {
+	ended := false
+	defer closeUnlessEnded(cs.op, &ended)
 	if err := e.prepareDrive(ctx, cs, row); err != nil {
 		return false, err
 	}
 	var dummy exec.Row
 	ok, err := cs.op.Next(&dummy)
 	if err != nil {
-		_ = cs.op.Close() // the drive's own error is the one reported
 		return false, fmt.Errorf("EXISTS inner drive: %w", err)
 	}
+	ended = true
 	return ok, nil
 }
 
 // driveAll drives the inner plan to completion and counts the rows it
 // emitted.
 func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, row expr.RowContext) (int64, error) {
+	ended := false
+	defer closeUnlessEnded(cs.op, &ended)
 	if err := e.prepareDrive(ctx, cs, row); err != nil {
 		return 0, err
 	}
@@ -688,7 +750,6 @@ func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, 
 		var r exec.Row
 		ok, err := cs.op.Next(&r)
 		if err != nil {
-			_ = cs.op.Close() // the drive's own error is the one reported
 			return 0, fmt.Errorf("COUNT inner drive: %w", err)
 		}
 		if !ok {
@@ -696,6 +757,7 @@ func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, 
 		}
 		count++
 	}
+	ended = true
 	return count, nil
 }
 
@@ -708,10 +770,10 @@ func (e *subqueryEvaluator) prepareDrive(ctx context.Context, cs *compiledSubque
 	}
 	seedRow := cs.seed[:n]
 	for i, v := range cs.outerVars {
-		// Downgrade NodeValue / RelValue back to IntegerValue(ID) so the inner
+		// Downgrade a NodeValue back to IntegerValue(ID) so the inner
 		// plan's scan/expand operators see the same NodeID layout they expect.
 		bound, _ := row.Get(v)
-		seedRow[i] = seedValue(bound, cs.keepValue[i])
+		seedRow[i] = seedValue(bound, cs.scalar[i])
 	}
 	if cs.arg != nil {
 		cs.arg.SetOuterRow(seedRow)
@@ -747,7 +809,26 @@ func outerVarsFromRow(row expr.RowContext) []string {
 	return out
 }
 
-// downgradeForRow converts a node or relationship value, eager or lazy, back to
+// outerScalars reports, for each of outerVars, whether row binds it to a scalar
+// column (rmp #3532, FINDING 5773). A slot of a plan layout answers from the
+// plan's own classification ([expr.RowContext.SlotScalar]): there an integer may
+// be a node bound by its raw id, so the value cannot tell. Any other binding
+// carries a typed value, a node being a node value, so an integer there is a
+// number.
+func outerScalars(row expr.RowContext, outerVars []string) []bool {
+	scalar := make([]bool, len(outerVars))
+	for i, v := range outerVars {
+		if s, known := row.SlotScalar(v); known {
+			scalar[i] = s
+			continue
+		}
+		val, _ := row.Get(v)
+		_, scalar[i] = val.(expr.IntegerValue)
+	}
+	return scalar
+}
+
+// downgradeForRow converts a node value, eager or lazy, back to
 // the IntegerValue representation expected by inner scans and expands. Other
 // values pass through unchanged.
 func downgradeForRow(v expr.Value) expr.Value {
@@ -757,14 +838,10 @@ func downgradeForRow(v expr.Value) expr.Value {
 	switch t := v.(type) {
 	case expr.NodeValue:
 		return expr.IntegerValue(int64(t.ID))
-	case expr.RelationshipValue:
-		return expr.IntegerValue(int64(t.ID))
 	case *expr.LazyNodeValue:
 		// A lazy binding reaches a subquery since rmp #3198. It may be drawn from
 		// a pooled arena that is recycled after the row, so only its id may be
 		// kept in the seed.
-		return expr.IntegerValue(int64(t.ID()))
-	case *expr.LazyRelationshipValue:
 		return expr.IntegerValue(int64(t.ID()))
 	default:
 		return v

@@ -19,7 +19,7 @@ import (
 
 func TestRemoveSubscriptedPropertyTarget_3221(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	mustRun3040(t, eng, "CREATE ({i: 1, a: 1, b: 2, c: 3, d: 4})")
 	for _, tc := range []struct{ q, key string }{
 		{"MATCH (n {i: 1}) WITH n, [n] AS l REMOVE l[0].a", "a"},
@@ -58,14 +58,14 @@ func TestNestedEntityReadsAreFresh_3222(t *testing.T) {
 		{"MATCH (n) WITH collect(n) AS l UNWIND l AS x SET x.w = x.i * 10 WITH collect(x) AS xs, l RETURN [x IN l | x.w] AS v", "[10, 20]"},
 	}
 	for _, tc := range cases {
-		eng := newEngine3040()
+		eng := newEngine3040(t)
 		mustRun3040(t, eng, "CREATE ({i: 1}), ({i: 2})")
 		if got := singleValue3040(t, eng, tc.q, "v").String(); got != tc.want {
 			t.Errorf("%s = %s, want %s", tc.q, got, tc.want)
 		}
 	}
 	// A read-only statement and reads before the first write are unchanged.
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	mustRun3040(t, eng, "CREATE ({i: 1})")
 	if got := singleValue3040(t, eng, "MATCH (n) WITH [n] AS l RETURN l[0].i AS v", "v"); !sameValue3040(got, expr.IntegerValue(1)) {
 		t.Errorf("read-only nested read = %v, want 1", got)
@@ -74,7 +74,7 @@ func TestNestedEntityReadsAreFresh_3222(t *testing.T) {
 
 func TestDynamicPropertyKeys_3223(t *testing.T) {
 	t.Parallel()
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	mustRun3040(t, eng, "CREATE ({i: 1, gone: 1, old: 2})")
 	for _, tc := range []struct {
 		q    string

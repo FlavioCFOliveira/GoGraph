@@ -2,20 +2,18 @@ package ir
 
 import (
 	"fmt"
+	"iter"
+	"slices"
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 )
 
-// aggregation.go — aggregate-function detection for RETURN / WITH projections.
+// aggregation.go — translation of a RETURN / WITH projection that aggregates.
 //
-// detectAggregation scans a Projection's item list and separates items into:
-//   - groupBy: the non-aggregate projection expressions (grouping keys).
-//   - aggs:    the aggregate descriptors for aggregate-function items.
-//
-// hasAgg is true when at least one aggregate function was found. The caller
-// (translateWith, translateReturn) uses hasAgg to decide whether to wrap the
-// child in an EagerAggregation operator.
+// [hasAggregate] tells whether a projection calls an aggregate function and
+// [translator.aggregate] translates one that does, into an EagerAggregation under a
+// Projection.
 //
 // Recognised aggregate function names (case-insensitive, no namespace prefix):
 //
@@ -59,143 +57,254 @@ func IsAggregateFunc(name string) bool {
 	return isAggregateFunc(name)
 }
 
-// detectAggregation inspects proj and returns the grouping keys, parsed
-// grouping-key AST expressions (one entry per groupBy, nil where the key is a
-// bare alias), aggregate descriptors, and whether any aggregates were found.
-//
-// A projection item that contains an aggregate function call ANYWHERE in
-// its expression (top-level or nested inside arithmetic, function calls,
-// etc.) triggers aggregation. Bare aggregates (`count(x)`) emit one
-// AggregateExpr with the item's surface name (alias or function string).
-// Nested aggregates (`$age + avg(x.age) - 1000`) are extracted into
-// synthetic `__agg_<n>` columns and the projection item is NOT a
-// grouping key (it consumes one or more aggregates plus literals /
-// parameters). The wrapping expression itself is preserved on
-// ProjectionItem.Expr (via the rewritten form returned by
-// [rewriteProjectionForAggregation]); the physical Projection evaluator
-// resolves the synthetic Variable references against the
-// EagerAggregation output row.
-func detectAggregation(proj *ast.Projection) (
-	groupBy []string,
-	groupByExprs []ast.Expression,
-	aggs []AggregateExpr,
-	hasAgg bool,
-) {
-	if proj == nil {
-		return nil, nil, nil, false
-	}
-
-	for _, item := range proj.Items {
-		if fn, ok := extractAggFunc(item.Expr); ok {
-			hasAgg = true
-			outName := fn.String()
-			if item.Alias != nil {
-				outName = *item.Alias
-			} else if item.Text != "" {
-				// The column the projection above reads is named by the item's
-				// source text (projectionColumnName); the aggregate's output
-				// slot carries the same name so the two meet (rmp #3213).
-				outName = item.Text
-			}
-			argStr := ""
-			var argExpr ast.Expression
-			var secondArg ast.Expression
-			if !fn.CountStar && len(fn.Args) >= 1 {
-				argStr = fn.Args[0].String()
-				if argStr == "*" {
-					argStr = ""
-				} else {
-					argExpr = fn.Args[0]
-				}
-			}
-			if !fn.CountStar && len(fn.Args) >= 2 {
-				secondArg = fn.Args[1]
-			}
-			aggs = append(aggs, AggregateExpr{
-				OutputName:    outName,
-				Function:      strings.ToLower(fn.Name),
-				Argument:      argStr,
-				ArgumentExpr:  argExpr,
-				SecondArgExpr: secondArg,
-				Distinct:      fn.Distinct,
-			})
-			continue
-		}
-
-		if containsAggregate(item.Expr) {
-			// Nested aggregate(s) — extract them; the wrapping expression
-			// remains on the projection item (handled by the caller via
-			// rewriteProjectionForAggregation). For grouping purposes the
-			// item is NOT a key.
-			hasAgg = true
-			counter := len(aggs)
-			_ = extractAggregatesFromExpr(item.Expr, &aggs, &counter)
-			continue
-		}
-
-		// Pure non-aggregate item — becomes a grouping key.
-		key := item.Expr.String()
-		if item.Alias != nil {
-			key = *item.Alias
-		} else if v, ok := item.Expr.(*ast.Variable); ok {
-			key = v.Name
-		}
-		groupBy = append(groupBy, key)
-		groupByExprs = append(groupByExprs, item.Expr)
-	}
-
-	return groupBy, groupByExprs, aggs, hasAgg
+// hasAggregate reports whether an item of proj calls an aggregate function, at any
+// depth.
+func hasAggregate(proj *ast.Projection) bool {
+	return proj != nil && slices.ContainsFunc(proj.Items, func(it *ast.ProjectionItem) bool {
+		return containsAggregate(it.Expr)
+	})
 }
 
-// rewriteProjectionForAggregation walks proj.Items and, for any item whose
-// expression contains a nested aggregate (not a bare aggregate at top level),
-// returns a copy of the items list with the aggregate FunctionInvocations
-// replaced by Variable references to synthetic `__agg_<n>` columns. The
-// synthetic counter starts at the total aggregate count emitted by
-// detectAggregation for all PREVIOUS items, mirroring detectAggregation's
-// own bookkeeping so the synthetic Variable names line up with the
-// EagerAggregation output schema. Returns nil if no rewriting was needed
-// (caller can use the original items unchanged).
-func rewriteProjectionForAggregation(proj *ast.Projection) []ProjectionItem {
-	if proj == nil {
-		return nil
+// aggregate translates proj, which calls an aggregate function, over child: it returns
+// the [EagerAggregation] and the items of the [Projection] above it.
+//
+// An item without an aggregate is a grouping key. The aggregation evaluates the keys
+// and the arguments of the aggregates over the rows of child, one column for each, and
+// the items above read those columns only: a key or a lone aggregate is a reference to
+// its column, and in a larger expression every aggregate and every projected key is
+// replaced by one, so `RETURN a.k AS y, a.k + count(*)` adds the count to y.
+//
+// A column takes the name of its item, unless the name means something else to an
+// expression of proj ([translator.namesBelow]). Then it takes a name of the
+// translator's own, and only the projection gives it the alias. So a name below the
+// projection is always the variable the expression was written over, never the alias of
+// a neighbour (rmp #3870, #3871).
+func (t *translator) aggregate(proj *ast.Projection, child LogicalPlan) (*EagerAggregation, []ProjectionItem) {
+	below := t.namesBelow(proj, child)
+	agg := &EagerAggregation{Child: child}
+	keys := newColumnSubst(len(proj.Items))
+	var patterns patternKeys
+	columns := make([]string, len(proj.Items))
+	addKey := func(name string, e ast.Expression) {
+		agg.GroupBy = append(agg.GroupBy, name)
+		agg.GroupByExprs = append(agg.GroupByExprs, e)
+		keys.add(e, name)
 	}
-	out := make([]ProjectionItem, 0, len(proj.Items))
-	aggCount := 0
-	anyRewrite := false
-	for _, item := range proj.Items {
-		if _, ok := extractAggFunc(item.Expr); ok {
-			out = append(out, ProjectionItem{
-				Name:       projectionColumnName(item),
-				Expression: item.Expr.String(),
-				Expr:       item.Expr,
-			})
-			aggCount++
+	for i, it := range proj.Items {
+		if containsAggregate(it.Expr) {
 			continue
 		}
-		if !containsAggregate(item.Expr) {
-			out = append(out, ProjectionItem{
-				Name:       projectionColumnName(item),
-				Expression: item.Expr.String(),
-				Expr:       item.Expr,
-			})
+		name := projectionColumnName(it)
+		if v, ok := it.Expr.(*ast.Variable); (!ok || v.Name != name) && below(name) {
+			name = keyColumn(len(agg.GroupBy))
+		}
+		columns[i] = name
+		addKey(name, it.Expr)
+	}
+
+	items := make([]ProjectionItem, len(proj.Items))
+	for i, it := range proj.Items {
+		items[i] = ProjectionItem{Name: projectionColumnName(it), Expression: it.Expr.String()}
+		if columns[i] != "" {
+			items[i].Expr = &ast.Variable{Name: columns[i]}
 			continue
 		}
-		anyRewrite = true
-		counter := aggCount
-		var throwaway []AggregateExpr
-		rewritten := extractAggregatesFromExpr(item.Expr, &throwaway, &counter)
-		aggCount = counter
-		out = append(out, ProjectionItem{
-			Name:       projectionColumnName(item),
-			Expression: rewritten.String(),
-			Expr:       rewritten,
-		})
+		if fn, ok := extractAggFunc(it.Expr); ok {
+			name := items[i].Name
+			if below(name) {
+				name = aggregateColumn(len(agg.Aggregates))
+			}
+			agg.Aggregates = append(agg.Aggregates, newAggregateExpr(fn, name))
+			items[i].Expr = &ast.Variable{Name: name}
+			continue
+		}
+		rest := extractAggregatesFromExpr(it.Expr, &agg.Aggregates)
+		t.addPatternColumns(agg, &patterns, rest)
+		items[i].Expr = keys.subst(rest)
+		items[i].Expression = items[i].Expr.String()
 	}
-	if !anyRewrite {
+	return agg, items
+}
+
+// keyColumn and aggregateColumn name the column of grouping key i and of aggregate i
+// when the name of its item cannot.
+func keyColumn(i int) string       { return fmt.Sprintf("__key_%d", i) }
+func aggregateColumn(i int) string { return fmt.Sprintf("__agg_%d", i) }
+
+// namesBelow reports which names mean something to the expressions of proj, evaluated
+// over child: those of the variables in scope and those the expressions mention, which
+// may be bound by a pattern inside them, as `a` in `COUNT { MATCH (a) }`. A column of
+// such a name would be taken for that variable.
+func (t *translator) namesBelow(proj *ast.Projection, child LogicalPlan) func(string) bool {
+	live := t.facts(child).live
+	mentioned := make(map[string]struct{})
+	for _, it := range proj.Items {
+		for name := range mentionedNames(it.Expr) {
+			mentioned[name] = struct{}{}
+		}
+	}
+	return func(name string) bool {
+		_, ok := mentioned[name]
+		return ok || live.has(name)
+	}
+}
+
+// mentionedNames yields the name of every variable reference and every pattern variable
+// under root, with repetitions.
+func mentionedNames(root ast.Node) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for n := range ast.Walk(root) {
+			if name := mentionedName(n); name != nil && !yield(*name) {
+				return
+			}
+		}
+	}
+}
+
+// mentionedName returns the name n itself mentions, or nil.
+func mentionedName(n ast.Node) *string {
+	switch v := n.(type) {
+	case *ast.Variable:
+		return &v.Name
+	case *ast.NodePattern:
+		return v.Variable
+	case *ast.RelationshipPattern:
+		return v.Variable
+	case *ast.PathPattern:
+		return v.Variable
+	case *ast.PatternComprehension:
+		return v.Variable
+	}
+	return nil
+}
+
+// addPatternColumns gives agg a column for every variable that a pattern or a subquery of
+// e, an item over agg, reads and that has none of its own name. They read variables by
+// name, where [columnSubst] replaces nothing.
+//
+// The semantic analyser admits two such variables. One is a grouping key under an alias:
+// the column holds it again. Of the other only properties are grouping keys, and only
+// those are read: the column holds a map of them. The grouping keys determine both, so
+// the groups stay the same.
+func (t *translator) addPatternColumns(agg *EagerAggregation, keys *patternKeys, e ast.Expression) {
+	live := t.facts(agg.Child).live
+	for n := range ast.Walk(e) {
+		switch n.(type) {
+		case *ast.PathPattern, *ast.PatternComprehension, *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+		default:
+			continue
+		}
+		for name := range mentionedNames(n) {
+			if !live.has(name) || !keys.first(agg, name) {
+				continue
+			}
+			if value := groupedValue(name, keys.of[name]); value != nil {
+				agg.GroupBy = append(agg.GroupBy, name)
+				agg.GroupByExprs = append(agg.GroupByExprs, value)
+			}
+		}
+	}
+}
+
+// patternKeys is what [translator.addPatternColumns] knows of the grouping keys of one
+// aggregation, so that no name goes through all of them (rmp #4131).
+type patternKeys struct {
+	of   map[string][]ast.Expression // the keys that are a variable or its properties, by the variable
+	seen map[string]struct{}         // the names that have a column, or were asked for
+}
+
+// first reports whether name has no column in agg and is asked for the first time.
+func (k *patternKeys) first(agg *EagerAggregation, name string) bool {
+	if k.seen == nil {
+		k.of, k.seen = map[string][]ast.Expression{}, map[string]struct{}{}
+		for i, key := range agg.GroupByExprs {
+			k.seen[agg.GroupBy[i]] = struct{}{}
+			e := key
+			for p, ok := e.(*ast.Property); ok; p, ok = e.(*ast.Property) {
+				e = p.Receiver
+			}
+			if v, ok := e.(*ast.Variable); ok {
+				k.of[v.Name] = append(k.of[v.Name], key)
+			}
+		}
+	}
+	if _, ok := k.seen[name]; ok {
+		return false
+	}
+	k.seen[name] = struct{}{}
+	return true
+}
+
+// groupedValue returns the variable name when it is one of keys, else a map of the
+// properties of it that are, nested as they are, or nil when there is none.
+func groupedValue(name string, keys []ast.Expression) ast.Expression {
+	var props *ast.MapLiteral
+	places := map[*ast.MapLiteral]map[string]int{}
+	for _, key := range keys {
+		if v, ok := key.(*ast.Variable); ok && v.Name == name {
+			return key
+		}
+		var path []string
+		e := key
+		for {
+			p, ok := e.(*ast.Property)
+			if !ok {
+				break
+			}
+			path = append(path, p.Key)
+			e = p.Receiver
+		}
+		if v, ok := e.(*ast.Variable); !ok || v.Name != name || len(path) == 0 {
+			continue
+		}
+		if props == nil {
+			props = &ast.MapLiteral{}
+		}
+		slices.Reverse(path)
+		addProperty(places, props, path, key)
+	}
+	if props == nil {
 		return nil
 	}
-	return out
+	return props
+}
+
+// addProperty puts value at path in m. A value already on the way holds it. places holds the
+// place of each key in the maps put together so far.
+func addProperty(places map[*ast.MapLiteral]map[string]int, m *ast.MapLiteral, path []string, value ast.Expression) {
+	last := len(path) == 1
+	if places[m] == nil {
+		places[m] = map[string]int{}
+	}
+	i, ok := places[m][path[0]]
+	if !ok {
+		m.Keys, m.Values = append(m.Keys, path[0]), append(m.Values, nil)
+		i = len(m.Keys) - 1
+		places[m][path[0]] = i
+		if !last {
+			m.Values[i] = &ast.MapLiteral{}
+		}
+	}
+	if last {
+		m.Values[i] = value
+	} else if inner, ok := m.Values[i].(*ast.MapLiteral); ok {
+		addProperty(places, inner, path[1:], value)
+	}
+}
+
+// newAggregateExpr returns the aggregate fn calls, with its value in column name.
+func newAggregateExpr(fn *ast.FunctionInvocation, name string) AggregateExpr {
+	a := AggregateExpr{OutputName: name, Function: strings.ToLower(fn.Name), Distinct: fn.Distinct}
+	if fn.CountStar {
+		return a
+	}
+	if len(fn.Args) >= 1 {
+		a.Argument, a.ArgumentExpr = fn.Args[0].String(), fn.Args[0]
+	}
+	if len(fn.Args) >= 2 {
+		a.SecondArgExpr = fn.Args[1]
+	}
+	return a
 }
 
 // extractAggFunc returns the FunctionInvocation if expr is (or wraps) an
@@ -205,12 +314,9 @@ func extractAggFunc(expr ast.Expression) (*ast.FunctionInvocation, bool) {
 	if !ok {
 		return nil, false
 	}
-	// Namespace-qualified calls (e.g. apoc.agg.sum) are not treated as
-	// built-in aggregates.
-	if len(fn.Namespace) > 0 {
-		return nil, false
-	}
-	if !isAggregateFunc(fn.Name) {
+	// Neither a namespace-qualified call (e.g. apoc.agg.sum) nor a call of a function
+	// of the host is a built-in aggregate.
+	if !isAggregateFunc(fn.Builtin()) {
 		return nil, false
 	}
 	return fn, true
@@ -221,63 +327,9 @@ func extractAggFunc(expr ast.Expression) (*ast.FunctionInvocation, bool) {
 // stdev/stdevp/percentileCont/percentileDisc). Used to decide whether a
 // projection item that is not itself a bare aggregate call should still
 // trigger EagerAggregation insertion.
-func containsAggregate(e ast.Expression) bool { // per-AST-node dispatch
-	if e == nil {
-		return false
-	}
-	switch n := e.(type) {
-	case *ast.FunctionInvocation:
-		if _, ok := extractAggFunc(n); ok {
-			return true
-		}
-		for _, a := range n.Args {
-			if containsAggregate(a) {
-				return true
-			}
-		}
-	case *ast.BinaryOp:
-		return containsAggregate(n.Left) || containsAggregate(n.Right)
-	case *ast.UnaryOp:
-		return containsAggregate(n.Operand)
-	case *ast.Property:
-		return containsAggregate(n.Receiver)
-	case *ast.SubscriptExpr:
-		return containsAggregate(n.Expr) || containsAggregate(n.Index)
-	case *ast.SliceExpr:
-		return containsAggregate(n.Expr) || containsAggregate(n.From) || containsAggregate(n.To)
-	case *ast.ListLiteral:
-		for _, el := range n.Elements {
-			if containsAggregate(el) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, v := range n.Values {
-			if containsAggregate(v) {
-				return true
-			}
-		}
-	case *ast.CaseExpression:
-		if containsAggregate(n.Subject) || containsAggregate(n.ElseExpr) {
-			return true
-		}
-		for _, alt := range n.Alternatives {
-			if containsAggregate(alt.Condition) || containsAggregate(alt.Consequent) {
-				return true
-			}
-		}
-	case *ast.ReduceExpr:
-		if containsAggregate(n.Init) || containsAggregate(n.Source) || containsAggregate(n.Projection) {
-			return true
-		}
-	case *ast.ListComprehension:
-		// The Source expression sits in the outer scope — its
-		// aggregates DO count toward the surrounding projection. The
-		// Predicate/Projection run per element with v.Variable in
-		// scope and are not eligible to introduce outer aggregates,
-		// but a stray aggregate inside still surfaces the same
-		// outer-scope rules; descend conservatively.
-		if containsAggregate(n.Source) || containsAggregate(n.Predicate) || containsAggregate(n.Projection) {
+func containsAggregate(e ast.Expression) bool {
+	for n := range ast.WalkRow(e) {
+		if fn, ok := n.(*ast.FunctionInvocation); ok && isAggregateFunc(fn.Builtin()) {
 			return true
 		}
 	}
@@ -289,114 +341,16 @@ func containsAggregate(e ast.Expression) bool { // per-AST-node dispatch
 // rewritten expression evaluates against the EagerAggregation output row
 // (which carries one column per registered aggregate at a synthetic
 // name). Each extracted aggregate is appended to *aggs as an
-// AggregateExpr whose OutputName is the synthetic Variable name.
-//
-// counter is incremented per extracted aggregate to make names unique
-// across the whole projection.
-func extractAggregatesFromExpr(e ast.Expression, aggs *[]AggregateExpr, counter *int) ast.Expression { // per-AST-node dispatch
+// AggregateExpr whose OutputName is the synthetic Variable name. The
+// analysis refuses an aggregate in the parts [ast.MapParts] leaves out.
+func extractAggregatesFromExpr(e ast.Expression, aggs *[]AggregateExpr) ast.Expression {
 	if e == nil {
 		return nil
 	}
 	if fn, ok := extractAggFunc(e); ok {
-		name := fmt.Sprintf("__agg_%d", *counter)
-		*counter++
-		var argStr string
-		var argExpr, secondArg ast.Expression
-		if !fn.CountStar && len(fn.Args) >= 1 {
-			argStr = fn.Args[0].String()
-			if argStr != "*" {
-				argExpr = fn.Args[0]
-			} else {
-				argStr = ""
-			}
-		}
-		if !fn.CountStar && len(fn.Args) >= 2 {
-			secondArg = fn.Args[1]
-		}
-		*aggs = append(*aggs, AggregateExpr{
-			OutputName:    name,
-			Function:      strings.ToLower(fn.Name),
-			Argument:      argStr,
-			ArgumentExpr:  argExpr,
-			SecondArgExpr: secondArg,
-			Distinct:      fn.Distinct,
-		})
+		name := aggregateColumn(len(*aggs))
+		*aggs = append(*aggs, newAggregateExpr(fn, name))
 		return &ast.Variable{Name: name}
 	}
-	switch n := e.(type) {
-	case *ast.BinaryOp:
-		cp := *n
-		cp.Left = extractAggregatesFromExpr(n.Left, aggs, counter)
-		cp.Right = extractAggregatesFromExpr(n.Right, aggs, counter)
-		return &cp
-	case *ast.UnaryOp:
-		cp := *n
-		cp.Operand = extractAggregatesFromExpr(n.Operand, aggs, counter)
-		return &cp
-	case *ast.Property:
-		cp := *n
-		cp.Receiver = extractAggregatesFromExpr(n.Receiver, aggs, counter)
-		return &cp
-	case *ast.SubscriptExpr:
-		cp := *n
-		cp.Expr = extractAggregatesFromExpr(n.Expr, aggs, counter)
-		cp.Index = extractAggregatesFromExpr(n.Index, aggs, counter)
-		return &cp
-	case *ast.FunctionInvocation:
-		cp := *n
-		cp.Args = make([]ast.Expression, len(n.Args))
-		for i, a := range n.Args {
-			cp.Args[i] = extractAggregatesFromExpr(a, aggs, counter)
-		}
-		return &cp
-	case *ast.ReduceExpr:
-		cp := *n
-		cp.Init = extractAggregatesFromExpr(n.Init, aggs, counter)
-		cp.Source = extractAggregatesFromExpr(n.Source, aggs, counter)
-		cp.Projection = extractAggregatesFromExpr(n.Projection, aggs, counter)
-		return &cp
-	case *ast.ListComprehension:
-		cp := *n
-		cp.Source = extractAggregatesFromExpr(n.Source, aggs, counter)
-		// Predicate/Projection run per-element after the Source has
-		// been collected; we still pass through the walker so any
-		// (uncommon) aggregate is registered. The same conservative
-		// stance as containsAggregate.
-		cp.Predicate = extractAggregatesFromExpr(n.Predicate, aggs, counter)
-		cp.Projection = extractAggregatesFromExpr(n.Projection, aggs, counter)
-		return &cp
-	case *ast.MapLiteral:
-		cp := *n
-		cp.Values = make([]ast.Expression, len(n.Values))
-		for i, v := range n.Values {
-			cp.Values[i] = extractAggregatesFromExpr(v, aggs, counter)
-		}
-		return &cp
-	case *ast.ListLiteral:
-		cp := *n
-		cp.Elements = make([]ast.Expression, len(n.Elements))
-		for i, el := range n.Elements {
-			cp.Elements[i] = extractAggregatesFromExpr(el, aggs, counter)
-		}
-		return &cp
-	case *ast.SliceExpr:
-		cp := *n
-		cp.Expr = extractAggregatesFromExpr(n.Expr, aggs, counter)
-		cp.From = extractAggregatesFromExpr(n.From, aggs, counter)
-		cp.To = extractAggregatesFromExpr(n.To, aggs, counter)
-		return &cp
-	case *ast.CaseExpression:
-		cp := *n
-		cp.Subject = extractAggregatesFromExpr(n.Subject, aggs, counter)
-		cp.ElseExpr = extractAggregatesFromExpr(n.ElseExpr, aggs, counter)
-		cp.Alternatives = make([]*ast.CaseAlternative, len(n.Alternatives))
-		for i, alt := range n.Alternatives {
-			altCp := *alt
-			altCp.Condition = extractAggregatesFromExpr(alt.Condition, aggs, counter)
-			altCp.Consequent = extractAggregatesFromExpr(alt.Consequent, aggs, counter)
-			cp.Alternatives[i] = &altCp
-		}
-		return &cp
-	}
-	return e
+	return ast.MapParts(e, func(part ast.Expression) ast.Expression { return extractAggregatesFromExpr(part, aggs) })
 }

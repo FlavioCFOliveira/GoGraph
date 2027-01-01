@@ -17,8 +17,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -31,7 +30,7 @@ func TestIsolation_Cypher_NoPartialWriteObservable(t *testing.T) {
 	testlayers.RequireSoak(t) // concurrency isolation stress → soak layer (short-layer per-package budget, #1460)
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

@@ -16,8 +16,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestRelInstanceType_HoldsAcrossConcurrentCreateAndDelete drives both directions of
@@ -45,6 +44,7 @@ import (
 // snapshot across statements (rmp #2307); without one each statement would open its
 // own instant and the skew this test exists for could not be constructed.
 func TestRelInstanceType_HoldsAcrossConcurrentCreateAndDelete(t *testing.T) {
+	t.Parallel()
 	for _, arm := range []struct {
 		name string
 		// after is the statement run AFTER the snapshot is taken, producing the skew.
@@ -64,7 +64,7 @@ func TestRelInstanceType_HoldsAcrossConcurrentCreateAndDelete(t *testing.T) {
 		},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			eng := cypher.NewEngine(g)
 			defer func() {
 				if err := eng.Close(); err != nil {

@@ -1,0 +1,150 @@
+package simdisk
+
+import (
+	"bytes"
+	"slices"
+)
+
+// disk_lost.go — what a failed fsync leaves behind (rmp #2540, #4050).
+//
+// Linux marks the dirty pages of a file clean when their write-back fails, and reports the
+// error once. Later fsyncs do not write them and succeed. The new content can be read until the
+// page leaves the cache; then the disk gives what it holds. A page written again is dirty again,
+// all of it. Rebello et al., "Can Applications Recover from fsync Failures?" (USENIX ATC 2020),
+// Table 1: ext4 in ordered mode and XFS behave so, and Btrfs takes the old content back at once,
+// which is [Disk.EvictLost] right after the failure.
+
+// osPageSize is the page of the cache of the operating system.
+const osPageSize = 4096
+
+// loseDirtyPages marks every page that differs from the durable image as lost.
+func (f *simFile) loseDirtyPages() {
+	old := append([]byte{}, f.durableImage()...)
+	f.durableData = old
+	if f.lost == nil {
+		f.lost = make(map[int64]struct{})
+	}
+	for off := 0; off < len(f.data); off += osPageSize {
+		end := min(off+osPageSize, len(f.data))
+		if end > len(old) || !bytes.Equal(old[off:end], f.data[off:end]) {
+			f.lost[int64(off/osPageSize)] = struct{}{}
+		}
+	}
+}
+
+// syncWithoutLost is [simFile.markSyncedTo] for a file with lost pages: these keep their old
+// content, and read as zeros where the file has grown.
+func (f *simFile) syncWithoutLost(n int64) {
+	f.durableMod = f.mod
+	if f.truncPending {
+		f.truncPending = false
+		f.applyDurableTruncate(f.truncPendingTo)
+	}
+	n = min(n, int64(len(f.data)))
+	old := f.durableImage()
+	img := make([]byte, max(n, int64(len(old))))
+	copy(img, old)
+	for off := int64(0); off < n; off += osPageSize {
+		if _, lost := f.lost[off/osPageSize]; !lost {
+			copy(img[off:min(off+osPageSize, n)], f.data[off:])
+		}
+	}
+	f.durableData, f.durableLen = img, 0
+	for off := int64(0); off < n; off += osPageSize {
+		if _, lost := f.lost[off/osPageSize]; !lost {
+			f.clean(off, min(off+osPageSize, n))
+		}
+	}
+}
+
+// rewritten forgets that the pages of [from, to) are lost: they were written again.
+func (f *simFile) rewritten(from, to int64) {
+	if len(f.lost) == 0 || from >= to {
+		return
+	}
+	for p := from / osPageSize; p <= (to-1)/osPageSize; p++ {
+		delete(f.lost, p)
+	}
+}
+
+// dropLostAbove forgets the lost pages that a truncation to size removed. A page cut in the
+// middle stays lost.
+func (f *simFile) dropLostAbove(size int64) {
+	for p := range f.lost {
+		if p*osPageSize >= size {
+			delete(f.lost, p)
+		}
+	}
+}
+
+// LostPages returns how many pages of all files read as they were written although a failed
+// fsync dropped them.
+func (d *Disk) LostPages() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := 0
+	for _, f := range d.files {
+		n += len(f.lost)
+	}
+	return n
+}
+
+// EvictLost takes lost pages out of the cache: each one for which evict reports true reads from
+// now on as the disk holds it. It returns their number. evict sees the pages in the order of
+// path and number, runs under the disk's lock, and must not call the disk.
+func (d *Disk) EvictLost(evict func(path string, page int64) bool) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	paths := make([]string, 0, len(d.files))
+	for p, f := range d.files {
+		if len(f.lost) > 0 {
+			paths = append(paths, p)
+		}
+	}
+	slices.Sort(paths)
+	n := 0
+	for _, path := range paths {
+		f := d.files[path]
+		pages := make([]int64, 0, len(f.lost))
+		for p := range f.lost {
+			pages = append(pages, p)
+		}
+		slices.Sort(pages)
+		img := f.durableImage()
+		for _, p := range pages {
+			if !evict(path, p) {
+				continue
+			}
+			off := p * osPageSize
+			live := f.data[off:min(off+osPageSize, int64(len(f.data)))]
+			clear(live)
+			if off < int64(len(img)) {
+				copy(live, img[off:])
+			}
+			f.clean(off, off+osPageSize)
+			delete(f.lost, p)
+			n++
+		}
+	}
+	return n
+}
+
+// ArmSyncFaultForPath makes the next [FileHandle.Sync] of path fail, once. An empty path
+// disarms. It draws nothing from the seed.
+func (d *Disk) ArmSyncFaultForPath(path string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.syncFaultPath = path
+}
+
+// SetDirSyncFaultLoses makes a failed directory fsync lose the changes of names that it should
+// have written: they stay visible, later fsyncs of the directory succeed without them, and a
+// host crash undoes them, unless the same name was made anew and synced since. It is the rule
+// of [Disk.LostPages] applied to directories, and harsher than a journaling file system, which
+// stops at a failed write of its journal. Without it such a change stays pending.
+// [OutcomeOldNameReturns] and [OutcomeHalfRename] refine it.
+func (d *Disk) SetDirSyncFaultLoses(on bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.dirFaultLoses = on
+}

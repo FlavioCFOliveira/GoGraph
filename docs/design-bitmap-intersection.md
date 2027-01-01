@@ -1,5 +1,11 @@
 # Design — set-at-a-time bitmap intersection access paths
 
+> **Current state (sprint 382, 2026-12-16).** The snapshot-atomicity argument
+> below rests on the in-memory engine's `ApplyAtomically` / `visMu` window and
+> its live Roaring label bitmaps, deleted with that engine in `821f116a`. On the
+> paged engine `ResolveLabelsCardinality` always declines, so the planner keeps
+> the min-label plan, and a label scan resolves labels at the query's snapshot.
+
 Design record for rmp task **#2132** (sprint 312, *Planner R2-P2: set-at-a-time
 bitmap intersection access paths*). It fixes the gate, the cost model, the
 precedence order, the verdict on extending the lever to property predicates, and

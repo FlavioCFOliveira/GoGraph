@@ -20,6 +20,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exactsum"
 )
 
 // genAggSource deterministically produces n rows of (key, value), key ∈ [0, groups),
@@ -107,7 +108,7 @@ func BenchmarkColumnarAgg_SumCountGroupBy(b *testing.B) {
 				op, err := exec.NewEagerAggregation(
 					src,
 					[]int{0},
-					[]funcs.AggregatorFactory{funcs.NewSumAgg(), funcs.NewCountStarAgg()},
+					[]funcs.AggregatorFactory{exactsum.New, funcs.NewCountStarAgg()},
 					0,
 				)
 				if err != nil {

@@ -64,6 +64,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -163,6 +164,7 @@ func (op *Top) Init(ctx context.Context) error {
 	op.h.keys = op.keys
 	op.h.decorated = !sortseam.KeyDecorationDisabled() && op.n > 0
 	op.h.entries = op.h.entries[:0]
+	op.h.work = nil
 	op.rows = op.rows[:0]
 	op.kvBuf = op.kvBuf[:0]
 	op.built = false
@@ -240,8 +242,8 @@ func (op *Top) Close() error {
 func (op *Top) consumeAndFinish() error {
 	if op.n == 0 {
 		// ORDER BY … LIMIT 0 admits nothing but must still drain the child, so
-		// that every write below it runs to completion (#1801). Nothing is
-		// evaluated and nothing is retained.
+		// that every write below it runs to completion (#1801). The keys are
+		// evaluated for their errors (rmp #3916), and nothing is retained.
 		return op.drainChild()
 	}
 
@@ -317,8 +319,13 @@ func (op *Top) consumeAndFinish() error {
 				// hostile or simply enormous n) the operator stays in
 				// accumulation for good and behaves exactly as Sort does, count
 				// cap and byte budget included.
-				op.decorateArrivals()
-				op.selectBest()
+				if err := op.decorateArrivals(); err != nil {
+					return err
+				}
+				op.boundCompares(op.kvBuf)
+				if err := op.selectBest(); err != nil {
+					return err
+				}
 				selected = true
 			}
 			continue
@@ -327,14 +334,20 @@ func (op *Top) consumeAndFinish() error {
 		// Past the selection every arrival is a CANDIDATE, and a candidate needs
 		// its keys before the admission test can reject it.
 		if h.decorated {
-			for j := range op.keys {
-				scratch[j] = sortKeyValue(op.keys[j], row)
+			if err := decorateRow(op.ctx, op.keys, row, seq, scratch); err != nil {
+				return err
 			}
+			op.boundCompares(scratch)
+		} else if err := checkSortKeys(op.ctx, op.keys, row, seq); err != nil {
+			return err
 		}
 
 		if !heapBuilt {
 			// A row arrived after the selection, so the heap earns its cost now.
 			h.heapify()
+			if err := h.work.Err(); err != nil {
+				return err
+			}
 			heapBuilt = true
 			op.usedHeap = true
 		}
@@ -354,12 +367,20 @@ func (op *Top) consumeAndFinish() error {
 	}
 
 	if selected {
-		op.emitFromEntries(!heapBuilt)
-		return nil
+		return op.emitFromEntries(!heapBuilt)
 	}
-	op.decorateArrivals()
-	op.orderArrivalsAndTruncate()
-	return nil
+	if err := op.decorateArrivals(); err != nil {
+		return err
+	}
+	return op.orderArrivalsAndTruncate()
+}
+
+// boundCompares makes the comparisons of the heap end with the context, once a list or a
+// map is among the sort keys kv: comparing two of them can be long (rmp #3987).
+func (op *Top) boundCompares(kv []expr.Value) {
+	if op.h.work == nil && slices.ContainsFunc(kv, expr.IsNested) {
+		op.h.work = expr.NewWork(op.ctx)
+	}
 }
 
 // decorateArrivals materialises the sort keys of every buffered arrival into the
@@ -373,9 +394,17 @@ func (op *Top) consumeAndFinish() error {
 // one sized allocation in place of an append growth series. The difference is
 // what separated this operator's allocated bytes from Sort's on a bound close to
 // the input size.
-func (op *Top) decorateArrivals() {
+//
+// The control arm stores nothing: it evaluates the keys for their errors alone, which
+// its comparators cannot return.
+func (op *Top) decorateArrivals() error {
 	if !op.h.decorated {
-		return
+		for i, row := range op.rows {
+			if err := checkSortKeys(op.ctx, op.keys, row, i); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	n, k := len(op.rows), len(op.keys)
 	kv := op.kvBuf
@@ -384,16 +413,12 @@ func (op *Top) decorateArrivals() {
 	} else {
 		kv = kv[:n*k]
 	}
-	for r, row := range op.rows {
-		base := r * k
-		for j := range op.keys {
-			kv[base+j] = sortKeyValue(op.keys[j], row)
-		}
-	}
 	op.kvBuf = kv
+	_, err := decorateRows(op.ctx, op.keys, op.rows, kv, &op.budget)
+	return err
 }
 
-// drainChild consumes the child for its side effects alone.
+// drainChild consumes the child for its side effects and the errors of its rows' keys.
 func (op *Top) drainChild() error {
 	var row Row
 	iter := 0
@@ -410,6 +435,9 @@ func (op *Top) drainChild() error {
 		}
 		if !ok {
 			return nil
+		}
+		if err := checkSortKeys(op.ctx, op.keys, row, iter); err != nil {
+			return err
 		}
 	}
 }
@@ -461,19 +489,15 @@ func (op *Top) takePerm(n int) []int {
 // arena. Reaching them through a per-entry slice header instead costs a random
 // 64-byte-strided load per operand and measured 22.80ms against Sort's 8.88ms on
 // the 120 000-row fixture at n == M, where this is the only path taken.
-func (op *Top) sortArrivalPerm(perm []int) {
+func (op *Top) sortArrivalPerm(perm []int) error {
 	if op.h.decorated {
-		k := len(op.keys)
-		kv := op.kvBuf
-		sort.SliceStable(perm, func(a, b int) bool {
-			return keysLess(op.keys, kv[perm[a]*k:], kv[perm[b]*k:])
-		})
-		return
+		return sortDecoratedPerm(op.ctx, op.keys, op.kvBuf, perm)
 	}
 	rows := op.rows
 	sort.SliceStable(perm, func(a, b int) bool {
 		return rowCompareForKeys(rows[perm[a]], rows[perm[b]], op.keys) < 0
 	})
+	return nil
 }
 
 // selectBest is PostgreSQL's make_bounded_heap without the heapify: it orders
@@ -483,10 +507,12 @@ func (op *Top) sortArrivalPerm(perm []int) {
 // The entries are built directly from the permutation rather than by permuting
 // the rows first, which is why each one's arrival ordinal is simply the index
 // the permutation names.
-func (op *Top) selectBest() {
+func (op *Top) selectBest() error {
 	k := len(op.keys)
 	perm := op.takePerm(len(op.rows))
-	op.sortArrivalPerm(perm)
+	if err := op.sortArrivalPerm(perm); err != nil {
+		return err
+	}
 
 	ents := op.h.entries[:0]
 	if cap(ents) < op.n {
@@ -502,7 +528,7 @@ func (op *Top) selectBest() {
 		if op.h.decorated {
 			e.kv = op.kvBuf[i*k : (i+1)*k : (i+1)*k]
 		}
-		e.bytes = op.budget.sizeOf(e.row)
+		e.bytes = op.budget.sizeOf(e.row) + op.budget.keyBytes(op.keys, e.kv)
 		op.budget.retain(e.bytes)
 		ents = append(ents, e)
 	}
@@ -521,6 +547,7 @@ func (op *Top) selectBest() {
 	clear(op.rows)
 	op.rows = op.rows[:0]
 	op.permBuf = perm[:0]
+	return nil
 }
 
 // emitFromEntries moves the retained entries' rows into the emission buffer and
@@ -542,7 +569,13 @@ func (op *Top) selectBest() {
 //
 // The emission buffer already has capacity for at least the threshold, hence for
 // n, so nothing here allocates.
-func (op *Top) emitFromEntries(ordered bool) {
+//
+// The only error is that of the context, which ends the sort when a list or a map is among
+// the keys.
+func (op *Top) emitFromEntries(ordered bool) error {
+	if err := op.h.work.Err(); err != nil {
+		return err // the admission of the last rows means nothing
+	}
 	ents := op.h.entries
 	op.rows = op.rows[:0]
 
@@ -555,7 +588,7 @@ func (op *Top) emitFromEntries(ordered bool) {
 		if op.h.decorated {
 			sort.Slice(perm, func(a, b int) bool {
 				ea, eb := &ents[perm[a]], &ents[perm[b]]
-				if c := keysCompare(op.keys, ea.kv, eb.kv); c != 0 {
+				if c := op.h.compare(ea.kv, eb.kv); c != 0 {
 					return c < 0
 				}
 				return ea.seq < eb.seq
@@ -568,6 +601,9 @@ func (op *Top) emitFromEntries(ordered bool) {
 				}
 				return ea.seq < eb.seq
 			})
+		}
+		if err := op.h.work.Err(); err != nil {
+			return err
 		}
 		for _, i := range perm {
 			op.rows = append(op.rows, ents[i].row)
@@ -583,15 +619,18 @@ func (op *Top) emitFromEntries(ordered bool) {
 	op.h.entries = ents[:0]
 	clear(op.kvBuf)
 	op.kvBuf = op.kvBuf[:0]
+	return nil
 }
 
 // orderArrivalsAndTruncate finishes a run that never crossed the threshold: the
 // rows are still in arrival order, so they are ordered exactly as [Sort] orders
 // them and then cut to the bound.
-func (op *Top) orderArrivalsAndTruncate() {
+func (op *Top) orderArrivalsAndTruncate() error {
 	if len(op.rows) > 1 {
 		perm := op.takePerm(len(op.rows))
-		op.sortArrivalPerm(perm)
+		if err := op.sortArrivalPerm(perm); err != nil {
+			return err
+		}
 		permuteRows(op.rows, perm)
 		op.permBuf = perm[:0]
 	}
@@ -602,10 +641,11 @@ func (op *Top) orderArrivalsAndTruncate() {
 	op.kvBuf = op.kvBuf[:0]
 
 	if len(op.rows) <= op.n {
-		return
+		return nil
 	}
 	clear(op.rows[op.n:]) // do not pin the rows past the bound
 	op.rows = op.rows[:op.n]
+	return nil
 }
 
 // replaceWorst overwrites the heap root with the candidate row and restores the
@@ -621,7 +661,7 @@ func (op *Top) replaceWorst(row Row, scratch []expr.Value, seq int) error {
 	// order, 860 when it opposes it — at most 0.05% of the query's allocs/op.
 	cp := make(Row, len(row))
 	copy(cp, row)
-	size := op.budget.sizeOf(cp)
+	size := op.budget.sizeOf(cp) + op.budget.keyBytes(op.keys, scratch)
 	e := &op.h.entries[0]
 	op.budget.release(e.bytes)
 	if op.budget.retain(size) {
@@ -681,6 +721,29 @@ type topHeap struct {
 	// from [sortseam.KeyDecorationDisabled] and never written afterwards, so a
 	// half-decorated heap is not representable.
 	decorated bool
+	// work ends the comparisons with the context. It is nil until a list or a map is
+	// among the keys ([Top.boundCompares]): two scalars compare in a fixed time.
+	work *expr.Work
+}
+
+// compare is [keysCompare], ended by the context when a list or a map is among the keys.
+// The result means nothing once h.work has stopped.
+func (h *topHeap) compare(a, b []expr.Value) int {
+	if h.work == nil {
+		return keysCompare(h.keys, a, b)
+	}
+	for j := range h.keys {
+		if h.work.Stopped(1) {
+			return 0
+		}
+		if c := expr.CompareWork(h.work, a[j], b[j]); c != 0 {
+			if !h.keys[j].Ascending {
+				return -c
+			}
+			return c
+		}
+	}
+	return 0
 }
 
 // worse reports whether entry a sorts AFTER entry b under (keys, arrival
@@ -690,7 +753,7 @@ type topHeap struct {
 func (h *topHeap) worse(a, b int) bool {
 	ea, eb := &h.entries[a], &h.entries[b]
 	if h.decorated {
-		if c := keysCompare(h.keys, ea.kv, eb.kv); c != 0 {
+		if c := h.compare(ea.kv, eb.kv); c != 0 {
 			return c > 0
 		}
 	} else {
@@ -710,7 +773,7 @@ func (h *topHeap) betterThanWorst(row Row, scratch []expr.Value) bool {
 		return false
 	}
 	if h.decorated {
-		return keysCompare(h.keys, scratch, h.entries[0].kv) < 0
+		return h.compare(scratch, h.entries[0].kv) < 0
 	}
 	return rowCompareForKeys(row, h.entries[0].row, h.keys) < 0
 }
@@ -758,7 +821,7 @@ func (h *topHeap) siftDown(i, n int) {
 // [Sort.rowLess].
 func rowCompareForKeys(a, b Row, keys []SortKey) int {
 	for _, key := range keys {
-		c := expr.Compare(sortKeyValue(key, a), sortKeyValue(key, b))
+		c := compareKey(key, a, b)
 		if !key.Ascending {
 			c = -c
 		}

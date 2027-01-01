@@ -26,7 +26,7 @@ package exec
 //   - Handle-exact. When both CSRs carry handles, match the reverse slot to the
 //     forward slot whose stable handle is identical. csr.BuildReverse keeps one
 //     handle per logical edge across both directions, so this recovers the exact
-//     instance and is delete-stable. Mirrors [Expand.lookupFwdEdgePosByHandle].
+//     instance and is delete-stable. Mirrors [Expand.lookupFwdEdgePos].
 //
 //   - Positional-ordinal (fallback when either CSR lacks handles — a pre-handle
 //     snapshot). The k-th reverse (fwdSrc->revUID) slot pairs with the k-th
@@ -47,7 +47,7 @@ package exec
 // an edge the filter may exclude. That is precisely the hazard rmp #2220 hit and
 // #2236 had to remove before a typed two-sided search could be admitted.
 //
-// [fwdToRevByTranspose] pairs the slots with no unresolvable case at all. Every
+// [projectFwdToRevByTranspose] pairs the slots with no unresolvable case at all. Every
 // reverse CSR this module builds comes from [csr.CSR.BuildReverse], a
 // counting-sort transpose that scatters forward slots into destination buckets in
 // (u ascending, then u's own slot order); REPLAYING that scatter reproduces the
@@ -55,7 +55,7 @@ package exec
 // [NewRelTypeColumnFor] projects the forward type column along it to obtain a
 // reverse type column — an admission answer that is exact for every slot, or
 // absent, never permissive (rmp #2251). It used to build a reverse-position bitset
-// per query instead ([revTypeAdmitSet], retired with the position-keyed filter map
+// per query instead (retired with the position-keyed filter map
 // it was derived from), which cost O(V+E) once per query AND once per
 // relationship-type set; the column is a function of the CSR pair alone and is
 // built once for all of them.
@@ -102,7 +102,7 @@ const unresolvedFwdPos = ^uint64(0)
 // This is the per-slot scan, unchanged since rmp #1692. The transpose replay the
 // file comment describes is NOT wired in here: measurement put it only 1.19×
 // ahead while allocating twice the bytes, so it earns its place on exactness
-// alone and is used only by [revTypeAdmitSet], where exactness is what matters.
+// alone and is used only by [transposeRevCodes], where exactness is what matters.
 func buildRevToFwd(
 	fwdVerts []uint64, fwdEdges []graph.NodeID, fwdHandles []uint64,
 	revVerts []uint64, revEdges []graph.NodeID, revHandles []uint64,

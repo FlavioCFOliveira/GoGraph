@@ -104,8 +104,10 @@ type ChunkProducer interface {
 	// NewOutputChunk returns a Chunk sized for this operator's output columns.
 	NewOutputChunk(capacity int) *Chunk
 	// FillChunk appends up to maxRows more output rows into dst (column-major) and
-	// returns the number of complete rows appended (0 at end-of-stream). dst must
-	// have been obtained from NewOutputChunk on the same operator.
+	// returns the number of complete rows appended (0 at end-of-stream). Fewer than
+	// maxRows are the end too, unless [Chunk.TakePartial] says that dst was large
+	// enough before. dst must have been obtained from NewOutputChunk on the same
+	// operator.
 	FillChunk(dst *Chunk, maxRows int) (int, error)
 }
 
@@ -129,6 +131,9 @@ type NodeIDColumnProducer interface {
 // prefers the columnar drain when this returns true; otherwise it drains
 // row-at-a-time via [ResultSet.Next].
 func (rs *ResultSet) ColumnarProducer() (ChunkProducer, bool) {
+	if rs.err != nil {
+		return nil, false // Init failed: the plan has no rows, and Err says why
+	}
 	cp, ok := rs.drive.(ChunkProducer)
 	return cp, ok
 }
@@ -163,7 +168,16 @@ func Run(ctx context.Context, plan Operator, cols []string) *ResultSet {
 		rs.closed = true
 		return rs
 	}
-	if err := plan.Init(ctx); err != nil {
+	initialised := false
+	defer func() {
+		if !initialised { // Init panicked: close what it opened, and keep its panic
+			defer func() { _ = recover() }()
+			_ = plan.Close()
+		}
+	}()
+	err := plan.Init(ctx)
+	initialised = true
+	if err != nil {
 		// A partially-initialised plan may already hold resources: a child
 		// operator whose own Init succeeded (e.g. ParallelScanProject, which
 		// has registered with the governor and spawned workers) must still receive Close,
@@ -187,16 +201,12 @@ func Run(ctx context.Context, plan Operator, cols []string) *ResultSet {
 }
 
 // Next advances to the next result row. It returns true when a row is
-// available (accessible via [Record]), and false at end-of-stream or on error.
+// available (accessible via [Record]), and false at end-of-stream or on error. The plan
+// looks at the context for each row.
 func (rs *ResultSet) Next() bool {
 	if rs.closed || rs.err != nil {
 		return false
 	}
-	if err := rs.ctx.Err(); err != nil {
-		rs.err = err
-		return false
-	}
-
 	// Receive the row directly into the reused rs.curRow field rather than a
 	// fresh local: a local `var row Row` whose address is passed to the
 	// interface method rs.drive.Next escapes to the heap, costing one slice-header
@@ -211,6 +221,7 @@ func (rs *ResultSet) Next() bool {
 		return false
 	}
 	if !ok {
+		rs.err = rs.ctx.Err() // a failed read must not pass for the end of the rows
 		return false
 	}
 
@@ -266,7 +277,7 @@ func (rs *ResultSet) fillCurrent() {
 // map to the caller, installing a fresh map for subsequent Next calls. Unlike
 // [ResultSet.Record] — whose result is reused on the next Next — the map
 // returned here is safe to retain. The materialisation path uses this to drain
-// rows under the transaction-visibility barrier without the extra per-row copy
+// rows without the extra per-row copy
 // that re-hashing every column into a new map would cost. Must only be called
 // after a successful Next.
 func (rs *ResultSet) TakeRecord() Record {
@@ -295,5 +306,11 @@ func (rs *ResultSet) Close() error {
 		return nil
 	}
 	rs.closed = true
-	return rs.plan.Close()
+	// A caller may hold a closed ResultSet for long, and its last row; the plan may run again
+	// for another. So this one forgets the plan, and the plan forgets the row.
+	plan := rs.plan
+	rs.plan, rs.drive, rs.ctx = nil, nil, nil
+	err := plan.Close()
+	giveRowOf(plan)
+	return err
 }

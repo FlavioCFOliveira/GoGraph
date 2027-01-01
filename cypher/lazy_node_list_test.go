@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -89,7 +90,7 @@ func lazyListRun(t *testing.T, e *Engine, q string, params map[string]expr.Value
 // node's property map.
 func lazyListEngines(t *testing.T) (lazy, whole *Engine) {
 	t.Helper()
-	g := lazyListGraph(t)
+	g := lazyListGraph(t, lazyListFew)
 	lazy, whole = NewEngine(g), NewEngine(g)
 	whole.disableLazyNodeListsForTest = true
 	for _, e := range []*Engine{lazy, whole} {
@@ -171,6 +172,7 @@ var lazyListEquivalence = []struct{ kind, q string }{
 // returns the same rendered rows, or the same error, with lazy lists as with
 // whole nodes, and no row holds a lazy value.
 func TestLazyNodeList_SameAsWholeNodes(t *testing.T) {
+	t.Parallel()
 	lazy, whole := lazyListEngines(t)
 	params := map[string]expr.Value{"k": expr.StringValue("price")}
 	for _, tc := range lazyListEquivalence {
@@ -195,6 +197,7 @@ func TestLazyNodeList_SameAsWholeNodes(t *testing.T) {
 // TestLazyNodeList_StreamedResolves checks a streamed Result resolves its rows
 // before the caller reads them, by every accessor.
 func TestLazyNodeList_StreamedResolves(t *testing.T) {
+	t.Parallel()
 	lazy, whole := lazyListEngines(t)
 	q := lazyListPrefix + `RETURN d.key AS k, cs, {n: cs[0], l: [cs]} AS m ORDER BY k`
 	want := lazyListRun(t, whole, q, nil)
@@ -232,12 +235,13 @@ func TestLazyNodeList_StreamedResolves(t *testing.T) {
 // observed exactly as with whole nodes — a writing statement builds no lazy
 // node, so the list holds what collect(n) built before the write.
 func TestLazyNodeList_WriteStatementUnchanged(t *testing.T) {
+	t.Parallel()
 	q := lazyListPrefix + `UNWIND cs AS x SET x.price = x.price + 1000
 WITH d, cs, collect(x.price) AS after
 RETURN d.key AS k, reduce(t = 0.0, y IN cs | t + y.price) AS before, after[0] AS a0, cs[0] AS c0 ORDER BY k`
 	var outs [2][]string
 	for i, disable := range []bool{false, true} {
-		e := NewEngine(lazyListGraph(t))
+		e := NewEngine(lazyListGraph(t, lazyListFew))
 		e.disableLazyNodeListsForTest = disable
 		res, err := e.RunInTx(context.Background(), q, nil)
 		if err != nil {
@@ -256,6 +260,14 @@ RETURN d.key AS k, reduce(t = 0.0, y IN cs | t + y.price) AS before, after[0] AS
 		}
 		_ = res.Close()
 	}
+	// The two engines run over twin graphs, and the paged engine assigns node
+	// ids in no fixed order (FINDING 5763): compare the rows without node ids.
+	nodeID := regexp.MustCompile(`N\(\d+`)
+	for i := range outs {
+		for j := range outs[i] {
+			outs[i][j] = nodeID.ReplaceAllString(outs[i][j], "N(")
+		}
+	}
 	if len(outs[1]) == 0 || !slices.Equal(outs[0], outs[1]) {
 		t.Fatalf("write statement:\n lazy %v\nwhole %v", outs[0], outs[1])
 	}
@@ -266,6 +278,7 @@ RETURN d.key AS k, reduce(t = 0.0, y IN cs | t + y.price) AS before, after[0] AS
 // observes the pre-write contracts in a collected list, through reduce() and
 // whole in its result, exactly as the whole-node engine does.
 func TestLazyNodeList_ResolvesAtSnapshot(t *testing.T) {
+	t.Parallel()
 	lazy, whole := lazyListEngines(t)
 	ctx := context.Background()
 	q := lazyListPrefix + `RETURN d.key AS k, reduce(t = 0.0, x IN cs | t + x.price) AS s, cs[0] AS c0 ORDER BY k`

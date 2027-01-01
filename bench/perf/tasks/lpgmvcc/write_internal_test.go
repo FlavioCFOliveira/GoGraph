@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/script"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -36,14 +37,14 @@ func TestWriteClassifiesConflicts(t *testing.T) {
 		t.Fatalf("hot keys: %v, want a serialization conflict", hot)
 	}
 	dis := s.write(context.Background(), s.g.NewSession(), keysDisjoint, false, set)
-	if dis == nil || errors.Is(dis, mvcc.ErrSerializationConflict) || errors.Is(dis, lpg.ErrDirectWriteConflict) {
+	if dis == nil || errors.Is(dis, mvcc.ErrSerializationConflict) {
 		t.Fatalf("disjoint keys: %v, want an error matching no expected conflict", dis)
 	}
 	s.g.EndVersionedTx(peer)
 	if got := s.aborts.Load(); got != 2 {
 		t.Fatalf("accounted %d aborts, want 2", got)
 	}
-	if got := s.g.MVCCStats().Write.Aborts - s.base.Aborts; got != 2 {
+	if got := fixture.PagedOf(s.g).WriteCounts().Aborts - s.base.Aborts; got != 2 {
 		t.Fatalf("engine aborted %d, want 2", got)
 	}
 }
@@ -143,14 +144,14 @@ func TestPropGetIsASnapshotRead(t *testing.T) {
 	if err := s.g.Writer(peer).SetNodeProperty(s.keys[0], propV, lpg.Int64Value(-7)); err != nil {
 		t.Fatal(err)
 	}
-	before := s.g.MVCCStats().Write
+	before := fixture.PagedOf(s.g).WriteCounts()
 	snap, err := s.g.NewSession().BeginReadCtx(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	v, ok := s.g.GetNodePropertyAsOf(s.keys[0], propV, snap)
 	s.g.EndRead(snap)
-	after := s.g.MVCCStats().Write
+	after := fixture.PagedOf(s.g).WriteCounts()
 	s.g.EndVersionedTx(peer)
 	if x, _ := v.Int64(); !ok || x != 0 {
 		t.Fatalf("read %v (%v), want the committed 0", v, ok)

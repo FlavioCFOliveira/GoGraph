@@ -9,6 +9,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -20,10 +21,11 @@ import (
 func plantedLPA(t *testing.T) (*csr.CSR[struct{}], []int) {
 	t.Helper()
 	g, err := shapegen.PlantedPartition(4, 32, 50, 2, 20261207).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("PlantedPartition Build: %v", err)
 	}
-	a := g.AdjList()
+	a := lpgtest.Project(t, g)
 	n := int(a.Order())
 	gt := make([]int, n)
 	var arcs [][2]int

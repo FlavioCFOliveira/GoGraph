@@ -25,9 +25,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // profileWriteFixture seeds eng with four :Person nodes (age 20..23) on a
@@ -48,7 +46,7 @@ func profileWriteFixture(t *testing.T, eng *cypher.Engine) {
 
 func newProfileWriteEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	t.Cleanup(func() { _ = eng.Close() })
 	profileWriteFixture(t, eng)
 	return eng
@@ -167,7 +165,7 @@ var profileWriteCases = []struct {
 }{
 	{"CREATE node", "CREATE (n:Q {name: 'new', age: 99}) RETURN n.name AS name", "CreateNode"},
 	{"CREATE relationship", "MATCH (a:Person {age: 20}), (b:Person {age: 23}) CREATE (a)-[:LIKES {w: 1}]->(b)", "CreateRelationship"},
-	{"SET property and label", "MATCH (n:Person) WHERE n.age >= 21 SET n.w = n.age * 2, n:Tagged RETURN count(*) AS c", "SetProperty"},
+	{"SET property and label", "MATCH (n:Person) WHERE n.age >= 21 SET n.w = n.age * 2, n:Tagged RETURN count(*) AS c", "SetProperty+SetLabels"},
 	{"REMOVE property", "MATCH (n:Person) WHERE n.age < 22 REMOVE n.age", "RemoveProperty"},
 	{"REMOVE label", "MATCH (n:Person {age: 23}) REMOVE n:Person", "RemoveLabels"},
 	// DELETE of a relationship and of a node are both built as the DeleteNode
@@ -175,8 +173,8 @@ var profileWriteCases = []struct {
 	{"DELETE relationship", "MATCH (:Person {age: 20})-[r:KNOWS]->() DELETE r", "DeleteNode"},
 	{"DELETE node", "MATCH (n:Person {age: 23})<-[r:KNOWS]-() DELETE r, n", "DeleteNode"},
 	{"DETACH DELETE", "MATCH (n:Person {age: 21}) DETACH DELETE n", "DetachDelete"},
-	{"MERGE creating", "MERGE (n:Person {age: 50}) ON CREATE SET n.created = true RETURN n.age AS age", "Merge"},
-	{"MERGE matching", "MERGE (n:Person {age: 20}) ON MATCH SET n.matched = true", "Merge"},
+	{"MERGE creating", "MERGE (n:Person {age: 50}) ON CREATE SET n.created = true RETURN n.age AS age", "MergeActions"},
+	{"MERGE matching", "MERGE (n:Person {age: 20}) ON MATCH SET n.matched = true", "MergeActions"},
 	{"MERGE relationship", "MATCH (a:Person {age: 20}), (b:Person {age: 22}) MERGE (a)-[r:KNOWS2]->(b) RETURN type(r) AS t", "MergeRelationship"},
 }
 
@@ -185,6 +183,7 @@ var profileWriteCases = []struct {
 // writes exactly once, returns a measured tree, and reports the write counters
 // of the unprefixed statement.
 func TestProfileWrite_PrefixAppliesWritesOnceWithEqualCounters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, tc := range profileWriteCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -267,6 +266,7 @@ func TestProfileWrite_PrefixAppliesWritesOnceWithEqualCounters(t *testing.T) {
 // a surface that never writes — refuses a writing PROFILE with exactly the error
 // it gives the unprefixed statement, and applies nothing.
 func TestProfileWrite_RunRefusesLikeTheUnprefixedStatement(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng := newProfileWriteEngine(t)
 	before := writeFingerprint(t, eng)
@@ -304,6 +304,7 @@ func TestProfileWrite_RunRefusesLikeTheUnprefixedStatement(t *testing.T) {
 // the transaction it is executed in: rolled back, it leaves nothing; committed,
 // it leaves its writes exactly once.
 func TestProfileWrite_InsideAnExplicitTransaction(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng := newProfileWriteEngine(t)
 	countQ := func() string {
@@ -352,8 +353,9 @@ func pwMustRun(t *testing.T, eng *cypher.Engine, q string) *cypher.Result {
 // exactly once, and a profiled write that fails mid-pipeline — after applying
 // some rows — is rolled back in memory and absent from the log.
 func TestProfileWrite_IsDurableAndAtomicOnTheWAL(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	eng, g, w, dir := walEngineWithGraph(t)
+	eng, g, st := walEngineWithGraph(t)
 	profileWriteFixture(t, eng)
 
 	r, err := eng.RunInTx(ctx, "PROFILE CREATE (:Q {name: 'durable'})", nil)
@@ -383,16 +385,10 @@ func TestProfileWrite_IsDurableAndAtomicOnTheWAL(t *testing.T) {
 		t.Errorf("a failed profiled SET left %s nodes with x in memory, want 0", got[0])
 	}
 
-	if err := w.Close(); err != nil {
-		t.Fatalf("wal.Close: %v", err)
-	}
-	res, err := recovery.Open[string, float64](dir, recOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	rg := res.Graph
+	st.Reopen()
+	rg := st.Graph()
 	var qNodes, withX int
-	rg.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, rg, func(_ graph.NodeID, key string) bool {
 		if v, ok := rg.GetNodeProperty(key, "name"); ok && func() bool { s, _ := v.String(); return s == "durable" }() {
 			qNodes++
 		}

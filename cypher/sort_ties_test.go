@@ -23,14 +23,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newTiesGraph creates the three-node graph described in the file header.
 func newTiesGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -118,6 +118,7 @@ func collectTiesRows(t *testing.T, res *cypher.Result) []tiesRow {
 // sorts charlie first (lowest age), then alice before bob (tied age, but
 // alice has a higher score and the secondary sort is DESC).
 func TestSortTies_AgeThenScoreDesc(t *testing.T) {
+	t.Parallel()
 	g := newTiesGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -148,6 +149,7 @@ func TestSortTies_AgeThenScoreDesc(t *testing.T) {
 // ORDER BY n.age ASC, n.score ASC — both keys ascending.
 // charlie (25,95), then bob (30,80) before alice (30,90).
 func TestSortTies_AgeThenScoreAsc(t *testing.T) {
+	t.Parallel()
 	g := newTiesGraph(t)
 	eng := cypher.NewEngine(g)
 

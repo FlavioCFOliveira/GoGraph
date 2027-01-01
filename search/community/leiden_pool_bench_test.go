@@ -22,7 +22,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -41,10 +41,11 @@ func BenchmarkLeiden_PlantedRepeated(b *testing.B) {
 	)
 	g, err := shapegen.PlantedPartition(k, blockSize, pIn, pOut, seed).
 		Build(adjlist.Config{})
+	lpgtest.Own(b, g)
 	if err != nil {
 		b.Fatalf("PlantedPartition Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(b, g).BuildSymmetric()
 
 	b.ReportAllocs()
 	b.ResetTimer()

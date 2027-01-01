@@ -53,7 +53,7 @@ func (s *recordingSub) observed() []graph.NodeID {
 	return append([]graph.NodeID(nil), s.seen...)
 }
 
-// fanOutBarrier stands in for [lpg.Graph.ApplyAtomically]. It counts its
+// fanOutBarrier stands in for the deleted lpg.Graph.ApplyAtomically. It counts its
 // invocations, tracks whether it is currently held, and — the point of the
 // harness — delivers one change to every registered subscriber AFTER each
 // invocation returns, which is where a concurrent writer's batch can run.

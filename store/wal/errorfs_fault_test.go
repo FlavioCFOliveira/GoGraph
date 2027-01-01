@@ -340,7 +340,7 @@ func TestWALErrorFS_ControlWriteFaults(t *testing.T) {
 			fs.Arm(tc.rule(walPath))
 			// Redo position 0 keeps every frame retained, so the log must still
 			// hold every acknowledged commit whatever control file survives.
-			if err := w.MarkCheckpoint(0); !errors.Is(err, testfs.ErrInjected) {
+			if err := w.MarkCheckpoint(0, 0); !errors.Is(err, testfs.ErrInjected) {
 				t.Fatalf("MarkCheckpoint = %v, want the injected error", err)
 			}
 			if len(fs.Injected()) != 1 {

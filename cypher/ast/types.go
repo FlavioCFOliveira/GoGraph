@@ -12,7 +12,10 @@
 // treated as immutable. Concurrent reads are safe without external locking.
 package ast
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // Position carries the source location of an AST node.
 // Fields are populated by the parser (task 208); zero values are acceptable
@@ -125,36 +128,58 @@ type Projection struct {
 // String returns the Cypher representation of the projection body (without the
 // leading RETURN / WITH keyword).
 func (p *Projection) String() string {
-	if p.All {
-		return "*"
-	}
-	out := ""
+	return p.text((*ProjectionItem).String, (*SortItem).String, Expression.String)
+}
+
+// text writes p with item, key and bound for its parts, into one buffer: joined one by one, the
+// items took time with the square of their number (rmp #4131).
+func (p *Projection) text(item func(*ProjectionItem) string, key func(*SortItem) string, bound func(Expression) string) string {
+	var b strings.Builder
 	if p.Distinct {
-		out += "DISTINCT "
+		b.WriteString("DISTINCT ")
 	}
-	for i, item := range p.Items {
-		if i > 0 {
-			out += ", "
-		}
-		out += item.String()
+	if p.All {
+		b.WriteByte('*')
 	}
-	if len(p.OrderBy) > 0 {
-		out += " ORDER BY "
-		for i, s := range p.OrderBy {
-			if i > 0 {
-				out += ", "
-			}
-			out += s.String()
+	for i, it := range p.Items {
+		if i > 0 || p.All {
+			b.WriteString(", ")
 		}
+		b.WriteString(item(it))
+	}
+	for i, s := range p.OrderBy {
+		if i == 0 {
+			b.WriteString(" ORDER BY ")
+		} else {
+			b.WriteString(", ")
+		}
+		b.WriteString(key(s))
 	}
 	if p.Skip != nil {
-		out += " SKIP " + p.Skip.String()
+		b.WriteString(" SKIP ")
+		b.WriteString(bound(p.Skip))
 	}
 	if p.Limit != nil {
-		out += " LIMIT " + p.Limit.String()
+		b.WriteString(" LIMIT ")
+		b.WriteString(bound(p.Limit))
 	}
-	return out
+	return b.String()
 }
+
+// withLabels returns target followed by a colon and name(l) for each label l, written into one
+// buffer.
+func withLabels(target string, labels []string, name func(string) string) string {
+	var b strings.Builder
+	b.WriteString(target)
+	for _, l := range labels {
+		b.WriteByte(':')
+		b.WriteString(name(l))
+	}
+	return b.String()
+}
+
+// asWritten returns name: the String methods quote none.
+func asWritten(name string) string { return name }
 
 // SetItem represents one assignment in a SET clause: variable.property = expr
 // or label assignment patterns.
@@ -170,11 +195,7 @@ type SetItem struct {
 // String returns the Cypher representation of a SET assignment.
 func (s *SetItem) String() string {
 	if len(s.Labels) > 0 {
-		out := s.Target.String()
-		for _, l := range s.Labels {
-			out += ":" + l
-		}
-		return out
+		return withLabels(s.Target.String(), s.Labels, asWritten)
 	}
 	return s.Target.String() + " " + s.Operator + " " + s.Value.String()
 }
@@ -190,11 +211,7 @@ type RemoveItem struct {
 // String returns the Cypher representation of a REMOVE item.
 func (r *RemoveItem) String() string {
 	if len(r.Labels) > 0 {
-		out := r.Target.String()
-		for _, l := range r.Labels {
-			out += ":" + l
-		}
-		return out
+		return withLabels(r.Target.String(), r.Labels, asWritten)
 	}
 	return r.Target.String()
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -17,10 +18,11 @@ import (
 func buildLargePowerLaw(t testing.TB, n int) *csr.CSR[int64] {
 	t.Helper()
 	g, err := shapegen.BarabasiAlbert(n, 4, 99).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("BarabasiAlbert.Build: %v", err)
 	}
-	return csr.BuildFromAdjList(g.AdjList())
+	return lpgtest.CSR(t, g)
 }
 
 // TestPageRank_ParallelBitIdentical proves that the parallel pull-
@@ -108,10 +110,11 @@ func TestPageRank_ParallelCancellation(t *testing.T) {
 // win.
 func BenchmarkPageRank_PowerLaw50K(b *testing.B) {
 	g, err := shapegen.BarabasiAlbert(50000, 8, 7).Build(adjlist.Config{})
+	lpgtest.Own(b, g)
 	if err != nil {
 		b.Fatalf("BarabasiAlbert.Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := lpgtest.CSR(b, g)
 	opts := PageRankOptions{Damping: 0.85, MaxIterations: 30, Tolerance: 1e-6}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -128,10 +131,11 @@ func BenchmarkPageRank_PowerLaw50K(b *testing.B) {
 // one-shot PageRank (which rebuilds the reverse structure every call).
 func BenchmarkPageRanker_PowerLaw50K_Repeated(b *testing.B) {
 	g, err := shapegen.BarabasiAlbert(50000, 8, 7).Build(adjlist.Config{})
+	lpgtest.Own(b, g)
 	if err != nil {
 		b.Fatalf("BarabasiAlbert.Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := lpgtest.CSR(b, g)
 	opts := PageRankOptions{Damping: 0.85, MaxIterations: 30, Tolerance: 1e-6}
 	pr := NewPageRanker(c)
 	// Warm the lazy reverse-CSR cache so b.N measures the steady state.

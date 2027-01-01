@@ -6,8 +6,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCollectActualRows_HeaderMustMatchExactly is the runner self-test for
@@ -16,7 +15,7 @@ import (
 // the openCypher TCK reference harness requires (it compares headers as
 // ordered lists). An unaliased column carries its source spelling exactly.
 func TestCollectActualRows_HeaderMustMatchExactly(t *testing.T) {
-	eng := cypher.NewEngineWithOptions(lpg.New[string, float64](adjlist.Config{}), tckEngineOptions())
+	eng := cypher.NewEngineWithOptions(lpgtest.StringFloat64(t), tckEngineOptions())
 	cases := []struct {
 		name     string
 		query    string

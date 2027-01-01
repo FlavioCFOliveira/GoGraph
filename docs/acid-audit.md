@@ -1,5 +1,7 @@
 # ACID Compliance Audit
 
+> **Historical (rmp task 3495, 2026-12-16).** This audit covers the in-memory engine and the snapshot + WAL store, which sprint 382 removed (D642). It is not an assessment of the paged engine. The paged engine's commit, durability and recovery are [`persistence.md`](persistence.md) §5–§7; its isolation is [`isolation-design.md`](isolation-design.md).
+
 Status: **complete** — all five gaps (F1–F5) are fixed, committed, and
 verified; the module is ACID compliant across its full extent (the in-memory
 engine, the store/txn transactional layer, the Cypher query engine, and the

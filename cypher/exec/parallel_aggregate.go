@@ -78,7 +78,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // ParallelCountScan is a Volcano leaf operator that computes a group-by-less
@@ -97,8 +97,10 @@ type ParallelCountScan struct {
 	initErr error              // error captured during Init (e.g. cancellation)
 	gov     *ParallelGovernor  // adaptive worker-budget governor (nil = unbounded)
 	cancel  context.CancelFunc // cancels the worker context
+	trap    *panicTrap         // of the workers of this run; set by Init
 
 	partials []int64 // one private counter per worker; read only after wg.Wait
+	errs     []error // one private error per range worker; read only after wg.Wait
 
 	// storageReads accumulates the node references the workers consumed, for
 	// [ParallelCountScan.storageAccesses] (rmp #2762). It is the ONE piece of
@@ -135,16 +137,17 @@ func NewParallelCountScan(g nodeWalker, morselSize int, gov *ParallelGovernor) *
 
 // Init collects all node IDs, partitions them into morsels, and launches worker
 // goroutines that each accumulate a private count. The combine is deferred to
-// the first Next call so every worker is joined on the Next goroutine, inside
-// the engine's visibility barrier.
+// the first Next call so every worker is joined on the Next goroutine.
 func (op *ParallelCountScan) Init(ctx context.Context) error {
 	op.ctx = ctx
+	op.trap = new(panicTrap)
 	// A re-Init drops the previous buffer rather than pooling it: workers of
 	// the previous run may not have been joined yet.
 	op.idBuf = nil
 	op.joined = false
 	op.done = false
 	op.total = 0
+	op.errs = nil
 	if op.serial != nil {
 		_ = op.serial.Close()
 		op.serial = nil
@@ -163,9 +166,20 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 	// A budget of one worker, known before the walk, runs the source's serial
 	// plan and collects nothing (rmp #2125); see [serialPlanner].
 	if op.gov.budget(0) == 1 {
-		if done, err := op.runSerialPlan(ctx, true); done {
+		if done, err := op.runSerialPlan(ctx); done {
 			return err
 		}
+	}
+
+	// A source scanned by id ranges collects nothing: each worker counts the
+	// ranges it takes (task 3451).
+	rm, rerr := rangeMorselsOf(ctx, op.g, op.morselSize)
+	if rerr != nil {
+		op.initErr = fmt.Errorf("exec: ParallelCountScan init: %w", rerr)
+		return op.initErr
+	}
+	if rm != nil {
+		return op.startRanged(ctx, rm)
 	}
 
 	// Collect all NodeIDs on the calling goroutine (same pattern as
@@ -178,7 +192,7 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 	if abandoned {
 		// Peers registered during the walk and the budget fell to one: run the
 		// serial plan rather than finish collecting (rmp #2125).
-		_, err := op.runSerialPlan(ctx, true)
+		_, err := op.runSerialPlan(ctx)
 		return err
 	}
 	op.idBuf = buf
@@ -195,12 +209,10 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 	// concurrent scans don't each spawn GOMAXPROCS workers. The leaf registered at
 	// the top of Init; the budget reads the in-flight count as it stands now.
 	nWorkers := op.gov.budget(len(morsels))
-	metrics.IncCounter(metricParallelCountEngage, 1)
 	if nWorkers == 1 {
-		metrics.IncCounter(metricParallelCountSerial, 1)
 		// Concurrent leaves registered during the walk: the serial plan still
 		// beats a lone worker, the walk notwithstanding.
-		if done, err := op.runSerialPlan(ctx, false); done {
+		if done, err := op.runSerialPlan(ctx); done {
 			return err
 		}
 	}
@@ -213,20 +225,79 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 	}
 	close(workCh)
 
-	wCtx, cancel := context.WithCancel(ctx)
+	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
+	trap := newPanicTrap(cancel)
+	op.trap = trap
 	op.partials = make([]int64, nWorkers)
 	op.wg.Add(nWorkers)
 
 	for i := range nWorkers {
 		go func() {
 			defer op.wg.Done()
-			pprof.Do(wCtx, pprof.Labels("component", "cypher-parallel-count-scan", "worker", fmt.Sprintf("%d", i)), func(ctx context.Context) {
+			trap.run(wCtx, pprof.Labels("component", "cypher-parallel-count-scan", "worker", fmt.Sprintf("%d", i)), func(ctx context.Context) {
 				op.partials[i] = op.countWorker(ctx, workCh)
 			})
 		}()
 	}
 	return nil
+}
+
+// startRanged counts a source scanned by id ranges (task 3451): the governor
+// budget is sized by the range count; at a budget of one the serial plan runs
+// when the source offers one, and otherwise every worker — one at least —
+// counts the ranges it takes, each with its own cursor, collecting no id.
+func (op *ParallelCountScan) startRanged(ctx context.Context, rm *nodeRangeMorsels) error {
+	if rm.n == 0 {
+		return nil // nothing to scan: the single row carries a count of zero
+	}
+	nWorkers := op.gov.budget(rm.count())
+	if nWorkers == 1 {
+		if done, err := op.runSerialPlan(ctx); done {
+			return err
+		}
+	}
+	wCtx, cancel := readfail.WithCancel(ctx)
+	op.cancel = cancel
+	trap := newPanicTrap(cancel)
+	op.trap = trap
+	op.partials = make([]int64, nWorkers)
+	op.errs = make([]error, nWorkers)
+	op.wg.Add(nWorkers)
+	for i := range nWorkers {
+		go func() {
+			defer op.wg.Done()
+			trap.run(wCtx, pprof.Labels("component", "cypher-parallel-count-scan", "worker", fmt.Sprintf("%d", i), "mode", "ranges"), func(ctx context.Context) {
+				op.partials[i], op.errs[i] = op.countRanges(ctx, rm)
+			})
+		}()
+	}
+	return nil
+}
+
+// countRanges counts the nodes of the ranges this worker takes. Like
+// [ParallelCountScan.countWorker] it touches op.storageReads once per range,
+// never once per node.
+func (op *ParallelCountScan) countRanges(ctx context.Context, rm *nodeRangeMorsels) (int64, error) {
+	var n int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return n, err
+		}
+		i := rm.next.Add(1) - 1
+		if i >= rm.n {
+			return n, nil
+		}
+		from, to := rm.bounds(i)
+		read, err := rm.r.countRange(ctx, from, to)
+		n += read
+		if read > 0 {
+			op.storageReads.Add(read)
+		}
+		if err != nil {
+			return n, err
+		}
+	}
 }
 
 // countWorker dequeues morsels and returns the count of NodeIDs processed until
@@ -298,19 +369,14 @@ func (op *ParallelCountScan) countWorker(ctx context.Context, workCh <-chan []gr
 func (op *ParallelCountScan) storageAccesses() int64 { return op.storageReads.Load() }
 
 // runSerialPlan switches the leaf to its source's serial plan when the source
-// offers one ([serialPlanner]), reporting whether it did. count records the
-// engagement metrics, which the post-walk caller has already recorded. A build or
-// Init error is the leaf's Init error.
-func (op *ParallelCountScan) runSerialPlan(ctx context.Context, count bool) (bool, error) {
+// offers one ([serialPlanner]), reporting whether it did. A build or Init error
+// is the leaf's Init error.
+func (op *ParallelCountScan) runSerialPlan(ctx context.Context) (bool, error) {
 	plan, ok, err := startSerialPlan(ctx, op.g)
 	if !ok {
 		return false, nil
 	}
 	op.serial = plan
-	if count {
-		metrics.IncCounter(metricParallelCountEngage, 1)
-		metrics.IncCounter(metricParallelCountSerial, 1)
-	}
 	if err != nil {
 		op.initErr = err
 	}
@@ -336,7 +402,18 @@ func (op *ParallelCountScan) Next(out *Row) (bool, error) {
 
 	if !op.joined {
 		op.wg.Wait() // happens-before: every worker has returned and written its partial
+		op.trap.rethrow()
+		// A worker that saw the end of the context stopped with a part of its count.
+		if err := op.ctx.Err(); err != nil {
+			return false, err
+		}
 		op.joined = true
+		for _, err := range op.errs {
+			if err != nil {
+				op.initErr = err
+				return false, err
+			}
+		}
 		var total int64
 		for _, p := range op.partials {
 			total += p // int64 addition: associative, partition-invariant for count

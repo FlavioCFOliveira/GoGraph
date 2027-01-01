@@ -18,13 +18,12 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func newWriteMapRelEngine(b *testing.B) *cypher.Engine {
 	b.Helper()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(b))
 	runWriteMapRel(b, eng, `UNWIND range(1, 256) AS i CREATE (:A {id: i})-[:T {p: i}]->(:B {id: i})`)
 	runWriteMapRel(b, eng, `CREATE (:X {id: 1})`)
 	return eng

@@ -2,6 +2,8 @@ package portalbase
 
 import (
 	"archive/zip"
+	"bufio"
+	"compress/flate"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -51,7 +53,20 @@ func openXLSX(name string) (*xlsxBook, error) {
 		_ = zr.Close() // already failing
 		return nil, fmt.Errorf("%w: %s: %w", ErrXLSX, name, err)
 	}
+	bufferInflate(&zr.Reader) // for the two large parts, not for those of resolve
 	return b, nil
+}
+
+// zipReadBytes is the size of one read of a compressed source.
+const zipReadBytes = 1 << 20
+
+// bufferInflate makes the entries of zr opened from now on read the archive in blocks of
+// zipReadBytes. archive/zip reads 4 KiB at a time, which took most of the time of the
+// decoding (rmp #3587). A buffer on what an entry returns does not change these reads.
+func bufferInflate(zr *zip.Reader) {
+	zr.RegisterDecompressor(zip.Deflate, func(r io.Reader) io.ReadCloser {
+		return flate.NewReader(bufio.NewReaderSize(r, zipReadBytes))
+	})
 }
 
 func (b *xlsxBook) Close() error { return b.zr.Close() }

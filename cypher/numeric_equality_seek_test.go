@@ -34,8 +34,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // seedNumericSeekGraph builds the fixture. The label population must clear
@@ -49,7 +48,7 @@ import (
 //   - 2^53, 2^53+1 and 2^53+2, which all collide in float64 space
 func seedNumericSeekGraph(t *testing.T, withIndex bool) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	run := func(q string) {
@@ -179,6 +178,7 @@ var numericSeekCases = []struct {
 // TestNumericEqualitySeek_DifferentialAgainstScan is the acceptance test for
 // #2169: identical results from the seek and the scan plan, on identical data.
 func TestNumericEqualitySeek_DifferentialAgainstScan(t *testing.T) {
+	t.Parallel()
 	indexed := seedNumericSeekGraph(t, true)
 	plain := seedNumericSeekGraph(t, false)
 
@@ -203,6 +203,7 @@ func TestNumericEqualitySeek_DifferentialAgainstScan(t *testing.T) {
 // the differential above is not vacuous — the two arms really do plan
 // differently.
 func TestNumericEqualitySeek_PlanUsesIndex(t *testing.T) {
+	t.Parallel()
 	indexed := seedNumericSeekGraph(t, true)
 	plain := seedNumericSeekGraph(t, false)
 
@@ -234,6 +235,7 @@ func TestNumericEqualitySeek_PlanUsesIndex(t *testing.T) {
 // TestNumericEqualitySeek_ParameterisedSeek covers the $param operand form,
 // which is the shape a driver actually sends.
 func TestNumericEqualitySeek_ParameterisedSeek(t *testing.T) {
+	t.Parallel()
 	indexed := seedNumericSeekGraph(t, true)
 	plain := seedNumericSeekGraph(t, false)
 

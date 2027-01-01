@@ -31,8 +31,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runTerminalErr runs q and returns the terminal error, whether it surfaces at
@@ -76,7 +75,7 @@ func TestSec_Cypher_Range_MultiColumnRejectedButSingleFits(t *testing.T) {
 	// estimateValueSize(range(1,N)) = 16*(N+1). N=100000 -> ~1.6 MB per column.
 	// Budget between one (1.6 MB) and two (3.2 MB) columns.
 	const budget = 2_400_000
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultBytes: budget})
 
 	// Positive: a single column fits under the budget and returns its row.

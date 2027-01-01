@@ -31,7 +31,7 @@ func TestExplicitTx_Exec_RuntimeError_Returned(t *testing.T) {
 
 	// Install a validator that rejects the first write of property "x" so the
 	// SET statement fails at runtime (the engine applies mutations eagerly, so
-	// the validator fires during the pipeline iteration inside execUnderBarrier).
+	// the validator fires during the pipeline iteration inside the statement).
 	g.SetValidator(&nthSetRejector{key: "x", rejN: 1})
 	_, execErr := tx.Exec("MATCH (n:Item) SET n.x = 1 RETURN n", nil)
 	g.SetValidator(nil)
@@ -115,7 +115,7 @@ func TestExplicitTx_Exec_RuntimeError_TxRollbackUnwindsAll(t *testing.T) {
 	}
 
 	// Only the seeded Seed node should remain; the Tmp node must be gone.
-	if n := liveNodeCount(g); n != 1 {
+	if n := liveNodeCount(t, g); n != 1 {
 		t.Errorf("post-rollback live node count = %d, want 1 (only seed survives)", n)
 	}
 }

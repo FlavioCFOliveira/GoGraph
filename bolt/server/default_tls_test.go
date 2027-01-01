@@ -63,7 +63,7 @@ func TestDefaultTLSConfig_FreshPerCall(t *testing.T) {
 	}
 
 	// Mutate a's scalar field and slice; b must be untouched.
-	a.MinVersion = tls.VersionTLS10
+	a.MinVersion = tls.VersionTLS10 //nolint:gosec // G402: no connection uses it
 	if b.MinVersion < tls.VersionTLS12 {
 		t.Errorf("mutating one config's MinVersion affected another: b.MinVersion = 0x%04x", b.MinVersion)
 	}

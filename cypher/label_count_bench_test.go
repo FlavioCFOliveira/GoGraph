@@ -25,15 +25,15 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // seedGraphLabeled inserts n bare nodes straight onto the graph, each carrying
 // the given label, so a labelled-count benchmark fixture builds quickly.
 func seedGraphLabeled(b *testing.B, n int, label string) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < n; i++ {
 		k := "n" + itoaBench(i)
 		if err := g.AddNode(k); err != nil {

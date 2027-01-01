@@ -32,12 +32,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j/config"
@@ -124,7 +124,7 @@ func TestNYBolt_ShortestPathCypher(t *testing.T) {
 func startNYBoltServer(t *testing.T) string {
 	t.Helper()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(t)
 	eng := cypher.NewEngine(g)
 	srv, err := server.NewServer(eng, server.Options{ConnTimeout: 10 * time.Second, Auth: server.NoAuthHandler{}})
 	if err != nil {

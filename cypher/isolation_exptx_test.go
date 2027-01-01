@@ -33,9 +33,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // countTxNodes runs MATCH (n:Tx) RETURN count(n) AS c via Engine.Run and
@@ -125,7 +124,7 @@ func TestExplicitTx_Isolation_ReadCommitted(t *testing.T) {
 	t.Run("reader_does_not_block_and_sees_no_uncommitted_work", func(t *testing.T) {
 		t.Parallel()
 
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng := cypher.NewEngine(g)
 
 		// Pre-condition: empty graph.
@@ -198,7 +197,7 @@ func TestExplicitTx_Isolation_ReadCommitted(t *testing.T) {
 	t.Run("reader_sees_zero_after_rollback", func(t *testing.T) {
 		t.Parallel()
 
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng := cypher.NewEngine(g)
 
 		tx, err := eng.BeginTx(context.Background())
@@ -237,7 +236,7 @@ func TestExplicitTx_Isolation_ReadCommitted(t *testing.T) {
 			if rr.err != nil {
 				t.Fatalf("concurrent Engine.Run: %v", rr.err)
 			}
-			// After rollback the undo log removes the write; reader must see 0.
+			// After rollback the write was never published; reader must see 0.
 			if rr.count != 0 {
 				t.Errorf("reader observed %d nodes after Rollback; want 0", rr.count)
 			}
@@ -254,7 +253,7 @@ func TestExplicitTx_Isolation_ReadCommitted(t *testing.T) {
 		// count (e.g. exactly 1 node when 2 are committed atomically). Valid
 		// observations are 0 (before Commit) or 2 (after Commit).
 
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng := cypher.NewEngine(g)
 
 		var (
@@ -332,6 +331,7 @@ func TestExplicitTx_Isolation_ReadCommitted(t *testing.T) {
 // transaction terminated. The create,delete,create shape is covered too: the
 // still-uncommitted resurrected node must be equally invisible.
 func TestExplicitTx_InTxCreateThenDeleteInvisibleToConcurrentReader(t *testing.T) {
+	t.Parallel()
 	countAll := func(t *testing.T, eng *cypher.Engine) int64 {
 		t.Helper()
 		res, err := eng.Run(context.Background(), `MATCH (n) RETURN count(n) AS c`, nil)
@@ -385,7 +385,7 @@ func TestExplicitTx_InTxCreateThenDeleteInvisibleToConcurrentReader(t *testing.T
 		}, true, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			eng := cypher.NewEngine(g)
 
 			tx, err := eng.BeginTx(context.Background())
@@ -432,7 +432,7 @@ func TestExplicitTx_InTxCreateThenDeleteInvisibleToConcurrentReader(t *testing.T
 // node (the aborted birth+death life-record pair was tombstoned and then
 // revived by the abort reclaim, and the revive won).
 func TestExplicitTx_ConflictedRollbackLeavesNoPhantom(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -512,7 +512,7 @@ func TestExplicitTx_ConflictedRollbackLeavesNoPhantom(t *testing.T) {
 func TestExplicitTx_DeleteVsPendingWriteConflicts(t *testing.T) {
 	newEng := func(t *testing.T) *cypher.Engine {
 		t.Helper()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng := cypher.NewEngine(g)
 		if _, err := eng.RunInTxAny(context.Background(), `CREATE (:P {name:'victim', v:1})`, nil); err != nil {
 			t.Fatalf("seed: %v", err)
@@ -623,9 +623,10 @@ func TestExplicitTx_DeleteVsPendingWriteConflicts(t *testing.T) {
 // direction — the graph is directed) must be refused. The broken build let an
 // edge commit onto a concurrently deleted endpoint.
 func TestExplicitTx_EdgeVsPendingNodeDelete(t *testing.T) {
+	t.Parallel()
 	seed := func(t *testing.T) *cypher.Engine {
 		t.Helper()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng := cypher.NewEngine(g)
 		if _, err := eng.RunInTxAny(context.Background(),
 			`CREATE (:P {name:'a'}), (:P {name:'b'})`, nil); err != nil {
@@ -708,7 +709,7 @@ func TestExplicitTx_EdgeVsPendingNodeDelete(t *testing.T) {
 // broken build the CREATE's mapper intern survived with no life record, so the
 // slot read as a permanently visible unnamed node.
 func TestExplicitTx_DoomedCreateLeavesNoOrphanSlot(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	if _, err := eng.RunInTxAny(ctx, `CREATE (:P {name:'target', v:1})`, nil); err != nil {
@@ -777,9 +778,10 @@ func TestExplicitTx_DoomedCreateLeavesNoOrphanSlot(t *testing.T) {
 // relationship permanent: count 2 where 1 is right. The relationship-property
 // write now claims a, so T2 is refused and the arc never leaves T1.
 func TestExplicitTx_StackedRelationshipWriteCannotCommitARolledBackRelationship(t *testing.T) {
+	t.Parallel()
 	for _, doomed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("doomed=%v", doomed), func(t *testing.T) {
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			t.Cleanup(func() { _ = g.Close() })
 			eng := cypher.NewEngine(g)
 			ctx := context.Background()
@@ -819,7 +821,6 @@ func TestExplicitTx_StackedRelationshipWriteCannotCommitARolledBackRelationship(
 			}
 			_ = t1.Rollback()
 			_ = t2.Commit()
-			g.ReclaimNow()
 			r, err := eng.RunAny(ctx, "MATCH (:N {id:'a'})-[r:R]->(m) RETURN count(r) AS n, collect(m.id) AS ids", nil)
 			if err != nil {
 				t.Fatal(err)

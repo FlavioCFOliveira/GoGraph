@@ -6,7 +6,8 @@ package exec
 // on subsequent Next calls. The eager drain in Init guarantees write-side
 // operators run to completion even when a downstream short-circuit operator
 // (LIMIT 0 in particular) would otherwise return false before pulling its
-// child.
+// child. An error of the drain reaches the caller through Next, Close or the next
+// Init, whichever comes first.
 //
 // # Memory cap
 //
@@ -22,7 +23,6 @@ package exec
 import (
 	"context"
 	"errors"
-	"fmt"
 )
 
 // DefaultMaxEagerRows is the default upper bound on rows that Eager holds in
@@ -52,6 +52,27 @@ type Eager struct {
 	rows    []Row
 	maxRows int
 	emitIdx int
+
+	// drainErr is the error the child returned while Init drained it,
+	// returned unchanged by the first Next (rmp #3738): an Eager the planner
+	// inserts for clause isolation must be transparent, so a child's error
+	// reaches the caller through the same call (Next), with the same text and
+	// identity, as it does when the plan has no Eager. An operator above that
+	// never calls Next — LIMIT 0 — gets it from Close or from the next Init
+	// instead (rmp #3927): the writes below have run, and a statement that lost
+	// their error would commit a part of them.
+	drainErr error
+	// errGiven is set once an operator above has been given drainErr.
+	errGiven bool
+}
+
+// pendingErr returns the error of the drain when no operator above has been given it.
+func (op *Eager) pendingErr() error {
+	if op.errGiven {
+		return nil
+	}
+	op.errGiven = true
+	return op.drainErr
 }
 
 // WithByteBudget bounds the estimated retained size of the buffered rows by
@@ -82,11 +103,16 @@ func NewEager(child Operator, maxRows int) *Eager {
 //
 // The drain is bounded by maxRows ([ErrEagerMemoryExceeded] when exceeded) and
 // honours context cancellation: a cancelled or expired ctx aborts the drain
-// promptly rather than buffering the entire child first.
+// promptly rather than buffering the entire child first. An error of the run before
+// it that nothing has read, in the body of a CALL { … }, is returned at once.
 func (op *Eager) Init(ctx context.Context) error {
+	if err := op.pendingErr(); err != nil {
+		return err
+	}
 	op.ctx = ctx
 	op.rows = nil
 	op.emitIdx = 0
+	op.drainErr, op.errGiven = nil, false
 	op.budget.begin(ctx, memEagerEntry)
 	if err := op.child.Init(ctx); err != nil {
 		return err
@@ -103,7 +129,10 @@ func (op *Eager) Init(ctx context.Context) error {
 
 		ok, err := op.child.Next(&row)
 		if err != nil {
-			return fmt.Errorf("exec: Eager: drain child: %w", err)
+			// Held for Next, unwrapped; the buffered rows are never emitted.
+			op.drainErr = err
+			op.rows = nil
+			return nil //nolint:nilerr // held in drainErr and returned unchanged by the first Next, as without an Eager
 		}
 		if !ok {
 			break
@@ -134,6 +163,10 @@ func (op *Eager) Init(ctx context.Context) error {
 
 // Next emits the next buffered row.
 func (op *Eager) Next(out *Row) (bool, error) {
+	if op.drainErr != nil {
+		op.errGiven = true
+		return false, op.drainErr
+	}
 	if err := op.ctx.Err(); err != nil {
 		return false, err
 	}
@@ -145,9 +178,14 @@ func (op *Eager) Next(out *Row) (bool, error) {
 	return true, nil
 }
 
-// Close releases the buffer and closes the child.
+// Close releases the buffer and closes the child. It returns the error of the drain when
+// no Next has returned it.
 func (op *Eager) Close() error {
 	op.rows = nil
 	op.budget.end()
-	return op.child.Close()
+	err := op.pendingErr()
+	if cerr := op.child.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }

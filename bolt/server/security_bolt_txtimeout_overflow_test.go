@@ -61,8 +61,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // overflowTestTxTimeout is the server-side total transaction bound these gates
@@ -83,7 +82,7 @@ const overflowTestTxTimeout = 30 * time.Second
 // and returns the session for inspection.
 func beginWithTxTimeout(t *testing.T, ms int64) *Session {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	sess := newSession(eng, NoAuthHandler{}, "")
 	sess.setDefaultTxTimeout(overflowTestTxTimeout) // operator-configured bound; no MaxStatementTimeout
@@ -161,7 +160,7 @@ func TestSec_TxTimeoutOverflow_ReaperBypassed(t *testing.T) {
 // today and must keep passing after the fix. It demonstrates that the gap is
 // specific to the default configuration that relies on DefaultTxTimeout alone.
 func TestSec_TxTimeoutOverflow_CaughtWhenMaxStmtTimeoutSet(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	sess := newSession(eng, NoAuthHandler{}, "")
 	sess.setDefaultTxTimeout(overflowTestTxTimeout)

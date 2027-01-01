@@ -37,8 +37,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ipDrivers bind the outer variables every value expression reads: p a list, m
@@ -94,9 +93,9 @@ var ipListValues = []string{
 
 var ipParams = map[string]expr.Value{"pk": expr.StringValue("a")}
 
-func ipEngine(t *testing.T, indexed bool) *cypher.Engine {
+func ipEngine(t testing.TB, indexed bool) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{
 		`CREATE (:O {p: ['a', 'b'], u: 'A', i0: 0, n: 1})`,
@@ -123,7 +122,7 @@ func ipEngine(t *testing.T, indexed bool) *cypher.Engine {
 	return eng
 }
 
-func ipExec(t *testing.T, eng *cypher.Engine, q string) {
+func ipExec(t testing.TB, eng *cypher.Engine, q string) {
 	t.Helper()
 	res, err := eng.RunInTx(context.Background(), q, nil)
 	if err != nil {
@@ -140,7 +139,7 @@ func ipExec(t *testing.T, eng *cypher.Engine, q string) {
 }
 
 // ipRows runs query and returns its column c, rendered and sorted.
-func ipRows(t *testing.T, eng *cypher.Engine, query, c string) []string {
+func ipRows(t testing.TB, eng *cypher.Engine, query, c string) []string {
 	t.Helper()
 	res, err := eng.Run(context.Background(), query, ipParams)
 	if err != nil {

@@ -118,6 +118,7 @@ func TestExplicitTx_ConflictSurfacesAtTheConflictingStatement(t *testing.T) {
 // Without this, an implementation that reported a conflict for every concurrent
 // pair would pass the test above.
 func TestExplicitTx_DisjointTransactionsBothCommit(t *testing.T) {
+	t.Parallel()
 	eng, _ := storelessEngineWithGraph(t)
 	ctx := context.Background()
 
@@ -165,7 +166,7 @@ func TestExplicitTx_DisjointTransactionsBothCommit(t *testing.T) {
 }
 
 // TestExplicitTx_PhysicalUndoIsSoundUnderConcurrency verifies the reasoning that
-// lets Rollback keep the PHYSICAL undo log now that two transactions can be open at
+// lets Rollback keep PHYSICAL undo (undo records) now that two transactions can be open at
 // once — rather than assuming it, which is what rmp #2305 asked for.
 //
 // # The reasoning, and why it needs checking
@@ -189,6 +190,7 @@ func TestExplicitTx_DisjointTransactionsBothCommit(t *testing.T) {
 // would be impossible if A's rollback had left the object in a state B's conflict
 // check misread, and which proves A's refusal of B was not permanent.
 func TestExplicitTx_PhysicalUndoIsSoundUnderConcurrency(t *testing.T) {
+	t.Parallel()
 	eng, _ := storelessEngineWithGraph(t)
 	ctx := context.Background()
 

@@ -243,12 +243,12 @@ type VarLengthExpand struct {
 	//
 	// For PARALLEL edges (a multigraph dst->src pair), the mapping is keyed
 	// on the stable per-edge handle when both CSRs carry handles
-	// ([csr.BuildReverse] keeps one handle per logical edge across both
+	// ([csr.CSR.BuildReverse] keeps one handle per logical edge across both
 	// directions), so the k-th reverse slot pairs with the forward slot of
 	// the SAME physical edge — delete-stable and instance-exact. Without
 	// handles it falls back to a positional-ordinal pairing (the n-th
 	// reverse dst->src slot pairs with the n-th forward src->dst... actually
-	// dst->src slot). The handle path mirrors [Expand.lookupFwdEdgePosByHandle]
+	// dst->src slot). The handle path mirrors [Expand.lookupFwdEdgePos]
 	// (the single-hop #1634 fix); the ordinal fallback mirrors its pre-#1634
 	// behaviour for handle-less snapshots.
 	revToFwd []uint64
@@ -639,11 +639,11 @@ func (op *VarLengthExpand) Next(out *Row) (bool, error) {
 }
 
 // appendExcludedFromValue extracts edge identifiers from v and appends
-// each to ids. Handles the three shapes a relationship-bearing
-// row column can carry: IntegerValue (raw edge position from Expand),
-// RelationshipValue (canonical projection form), and ListValue (the
-// alternating-flat representation a sibling VLE emits for the path's
-// edges). For the flat list the edge positions are the FORWARD positions
+// each to ids. Handles the shapes a relationship-bearing row column can
+// carry, the ones [relColHolds] tests: IntegerValue (raw edge position from
+// Expand), a relationship value (canonical projection form), and ListValue —
+// the relationship values of a projected list, or the alternating-flat
+// representation a sibling VLE emits for the path's edges. For the flat list the edge positions are the FORWARD positions
 // at the first slot of each hop triple (stride [VLEHopStride]); keying the
 // exclusion on the forward position is strictly stronger for the
 // no-repeated-relationships rule, because it rejects the same physical edge
@@ -655,7 +655,20 @@ func appendExcludedFromValue(ids []uint64, v expr.Value) []uint64 {
 		return append(ids, uint64(t))
 	case expr.RelationshipValue:
 		return append(ids, t.ID)
+	case *expr.LazyRelationshipValue:
+		return append(ids, t.ID())
 	case expr.ListValue:
+		if len(t) > 0 {
+			if _, relList := t[0].(expr.RelationshipValue); relList {
+				// A projected list: one value per relationship, no node cells.
+				for _, item := range t {
+					if rv, ok := item.(expr.RelationshipValue); ok {
+						ids = append(ids, rv.ID)
+					}
+				}
+				return ids
+			}
+		}
 		// VLE flat encoding:
 		// [srcNode, fwdPos0, dstNode0, dir0, fwdPos1, dstNode1, dir1, …].
 		// The forward edge position is at index 1+VLEHopStride*h.
@@ -697,9 +710,9 @@ func (op *VarLengthExpand) seedQueue(srcID uint64) error {
 // or to invoke runBFS again to consume the next level.
 //
 // Read/write separation. The current frontier (`op.queue`) is iterated in this
-// call while new extensions are appended to `op.nextQueue`. At the end of the
+// call while new extensions are appended to a second slice. At the end of the
 // call the two slices are swapped, so on the next call `op.queue` carries the
-// new frontier and `op.nextQueue` is reset to length 0 for the level that
+// new frontier and the second slice is reset to length 0 for the level that
 // follows. This split is mandatory: writing into the same backing array that
 // drives the loop would cause already-staged items to be silently overwritten
 // by appends from later iterations (slice-aliasing hazard).

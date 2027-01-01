@@ -1,6 +1,6 @@
 // Package wire is the benchmark task family of the Bolt stack: PackStream
 // value encoding and decoding, Bolt chunked framing, and full server round
-// trips over the in-memory transport (internal/sim) and real loopback TCP.
+// trips over real loopback TCP.
 //
 // Responsibility: task types over bolt/packstream, bolt/proto and
 // bolt/server. Every task verifies its own output outside the timed region:
@@ -16,19 +16,16 @@
 //
 // Concurrency: task instances are per worker (perf.Task) and own their
 // buffers and connections. The BoltServer state is safe for concurrent use:
-// transports start once under its mutex. Each BoltRoundTrip execution
+// the transport starts once under its mutex. Each BoltRoundTrip execution
 // connects in Setup and releases in Teardown, so Do is exactly one RUN + PULL
-// exchange on an established connection:
-//
-//   - sim: Setup dials a fresh in-memory connection and completes the Bolt
-//     handshake and HELLO; Teardown closes it.
-//   - tcp: Setup takes a dedicated neo4j-go-driver/v5 driver whose pool holds
-//     exactly one connection, already accepted, handshaken and verified, and
-//     opens a session on it; Do borrows that idle connection. Teardown closes
-//     the session and returns the driver to the server's free list, so a
-//     driver is never shared by two executions at once. The driver pool
-//     connects lazily on the first Run, which is why the connection is
-//     established in Setup (VerifyConnectivity) rather than left to Do.
+// exchange on an established connection: Setup takes a dedicated
+// neo4j-go-driver/v5 driver whose pool holds exactly one connection, already
+// accepted, handshaken and verified, and opens a session on it; Do borrows
+// that idle connection. Teardown closes the session and returns the driver to
+// the server's free list, so a driver is never shared by two executions at
+// once. The driver pool connects lazily on the first Run, which is why the
+// connection is established in Setup (VerifyConnectivity) rather than left to
+// Do.
 //
 // Close must run alone.
 package wire
@@ -52,31 +49,26 @@ import (
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j/config"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
-	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
 )
 
 // ErrMismatch is wrapped by every failed verification.
 var ErrMismatch = errors.New("wire: verification failed")
 
-// Transports of BoltRoundTrip.
-const (
-	TransportSim = "sim"
-	TransportTCP = "tcp"
-)
+// TransportTCP is BoltRoundTrip's transport: loopback TCP.
+const TransportTCP = "tcp"
 
 // DefaultQuery is BoltRoundTrip's query: scalar columns only, so rows compare
 // exactly between the engine and every Bolt client.
 const DefaultQuery = "MATCH (n:N) WHERE n.v < 64 RETURN n.v AS v, n.name AS name, n.v * 0.5 AS half"
 
-// maxConns bounds the connections of both servers (sim and tcp). It is four
+// maxConns bounds the connections of the tcp server. It is four
 // times the published top level (1 024 workers): a closed connection's slot is
 // freed only when the server's connection goroutine observes the close, so a
 // worker's next handshake can arrive while its previous slot is still held, and
@@ -545,11 +537,6 @@ func checkMessages(got, want [][]byte) error {
 	return nil
 }
 
-// startSim starts the in-memory Bolt server, its connection cap at maxConns.
-func startSim(eng *cypher.Engine) (*sim.SimServer, error) {
-	return sim.NewSimServer(eng, clock.Real(), sim.WithLogger(sim.DiscardLogger()), sim.WithMaxConnections(maxConns))
-}
-
 // countingListener counts the connections its listener accepts.
 type countingListener struct {
 	net.Listener
@@ -671,22 +658,26 @@ func (t *tcpServer) close() error {
 }
 
 // BoltServer is the state of an in-memory graph of nodes (:N {v, name})
-// served over Bolt: the cypher.Engine, and the transports started on first
+// served over Bolt: the cypher.Engine, and the transport started on first
 // use.
 //
 // Concurrency: see the package documentation.
 type BoltServer struct {
 	eng    *cypher.Engine
 	mu     sync.Mutex
-	sim    *sim.SimServer
 	tcp    *tcpServer
 	expect map[string]Rows
 	closed bool
 }
 
-// NewBoltServer builds the graph and the engine; no transport is started.
+// NewBoltServer builds the graph, on the paged engine's in-memory mode
+// (fixture.NewStringGraph), and the engine; no transport is started. Close
+// closes the engine and with it the graph.
 func NewBoltServer(nodes int) (*BoltServer, error) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g, err := fixture.NewStringGraph(context.Background())
+	if err != nil {
+		return nil, err
+	}
 	for i := range nodes {
 		id := "n" + strconv.Itoa(i)
 		err := g.AddNode(id)
@@ -700,7 +691,7 @@ func NewBoltServer(nodes int) (*BoltServer, error) {
 			err = g.SetNodeProperty(id, "name", lpg.StringValue(id))
 		}
 		if err != nil {
-			return nil, err
+			return nil, errors.Join(err, g.Close())
 		}
 	}
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: 1_000_000})
@@ -714,32 +705,18 @@ func (s *BoltServer) start(ctx context.Context, rc *perf.RunContext, transport s
 	if s.closed {
 		return errors.New("wire: BoltServer is closed")
 	}
-	switch transport {
-	case TransportSim:
-		if s.sim != nil {
-			return nil
-		}
-		srv, err := startSim(s.eng)
-		if err != nil {
-			return err
-		}
-		s.sim = srv
-	case TransportTCP:
-		if s.tcp != nil {
-			return nil
-		}
-		t, err := startTCP(ctx, s.eng)
-		if err != nil {
-			return err
-		}
-		s.tcp = t
-	default:
-		return fmt.Errorf("wire: transport %q is neither %s nor %s", transport, TransportSim, TransportTCP)
+	if transport != TransportTCP {
+		return fmt.Errorf("wire: transport %q is not %s", transport, TransportTCP)
 	}
-	return rc.Annotate("wire.transport."+transport, "bolt/server on "+map[string]string{
-		TransportSim: "internal/sim SimListener (in-memory)",
-		TransportTCP: "127.0.0.1 TCP, neo4j-go-driver/v5 client: one dedicated single-connection driver per execution, connected and verified in Setup, telemetry off",
-	}[transport])
+	if s.tcp != nil {
+		return nil
+	}
+	t, err := startTCP(ctx, s.eng)
+	if err != nil {
+		return err
+	}
+	s.tcp = t
+	return rc.Annotate("wire.transport."+transport, "bolt/server on 127.0.0.1 TCP, neo4j-go-driver/v5 client: one dedicated single-connection driver per execution, connected and verified in Setup, telemetry off")
 }
 
 // Expected returns the rows cypher.Engine.Run returns for query, computed
@@ -784,36 +761,25 @@ func (s *BoltServer) Close() error {
 		errs = append(errs, s.tcp.close())
 		s.tcp = nil
 	}
-	if s.sim != nil {
-		errs = append(errs, s.sim.Close())
-		s.sim = nil
+	if s.eng != nil {
+		errs = append(errs, s.eng.Close())
+		s.eng = nil
 	}
 	return errors.Join(errs...)
 }
 
-// conn is one execution's client: a sim WireClient, or a session on a
-// dedicated driver borrowed from the tcp free list.
+// conn is one execution's client: a session on a dedicated driver borrowed
+// from the tcp free list.
 type conn struct {
-	sim  *sim.WireClient
 	sess neo4j.SessionWithContext
 	drv  neo4j.DriverWithContext
 	tcp  *tcpServer
 }
 
-func (s *BoltServer) open(ctx context.Context, transport string) (conn, error) {
+func (s *BoltServer) open(ctx context.Context) (conn, error) {
 	s.mu.Lock()
-	srv, t := s.sim, s.tcp
+	t := s.tcp
 	s.mu.Unlock()
-	if transport == TransportSim {
-		c, err := srv.Dial()
-		if err != nil {
-			return conn{}, err
-		}
-		if err := c.Connect(ctx); err != nil {
-			return conn{}, errors.Join(err, c.Close())
-		}
-		return conn{sim: c}, nil
-	}
 	d, err := t.acquire(ctx)
 	if err != nil {
 		return conn{}, err
@@ -822,9 +788,6 @@ func (s *BoltServer) open(ctx context.Context, transport string) (conn, error) {
 }
 
 func (c conn) close(ctx context.Context) error {
-	if c.sim != nil {
-		return c.sim.Close()
-	}
 	if c.sess != nil {
 		err := c.sess.Close(ctx)
 		if err == nil {
@@ -837,26 +800,6 @@ func (c conn) close(ctx context.Context) error {
 
 // roundTrip runs query and appends every row's values to rows.
 func (c conn) roundTrip(ctx context.Context, query string, rows [][]any) ([][]any, error) {
-	if c.sim != nil {
-		resp, err := c.sim.Run(query, nil)
-		if err != nil {
-			return rows, err
-		}
-		if f, ok := resp.(*proto.Failure); ok {
-			return rows, fmt.Errorf("wire: RUN failed: %s: %s", f.Code, f.Message)
-		}
-		recs, term, err := c.sim.PullAll()
-		if err != nil {
-			return rows, err
-		}
-		if f, ok := term.(*proto.Failure); ok {
-			return rows, fmt.Errorf("wire: PULL failed: %s: %s", f.Code, f.Message)
-		}
-		for _, r := range recs {
-			rows = append(rows, r.Data)
-		}
-		return rows, nil
-	}
 	res, err := c.sess.Run(ctx, query, nil)
 	if err != nil {
 		return rows, err
@@ -1089,7 +1032,7 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 		reg.Register(&perf.TaskType{
 			Name: "BoltRoundTrip", Unit: "row", Packages: []string{"bolt/server", "bolt/proto", "bolt/packstream"},
 			Params: []perf.ParamSpec{
-				{Name: "transport", Kind: perf.KindString, Default: TransportSim, Doc: "sim (in-memory SimListener) or tcp (127.0.0.1, neo4j-go-driver/v5); both connect in Setup"},
+				{Name: "transport", Kind: perf.KindString, Default: TransportTCP, Doc: "tcp (127.0.0.1, neo4j-go-driver/v5); connects in Setup"},
 				{Name: "query", Kind: perf.KindString, Default: DefaultQuery, Doc: "read query with scalar columns"},
 			},
 			New: func(p perf.Params) (perf.Task, error) {
@@ -1098,8 +1041,8 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 				if err := errors.Join(err1, err2); err != nil {
 					return nil, err
 				}
-				if transport != TransportSim && transport != TransportTCP {
-					return nil, fmt.Errorf("wire: transport %q is neither %s nor %s", transport, TransportSim, TransportTCP)
+				if transport != TransportTCP {
+					return nil, fmt.Errorf("wire: transport %q is not %s", transport, TransportTCP)
 				}
 				var (
 					s    *BoltServer
@@ -1120,7 +1063,7 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 						if want, err = s.Expected(ctx, query); err != nil {
 							return err
 						}
-						c, err = s.open(ctx, transport)
+						c, err = s.open(ctx)
 						return err
 					},
 					do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {

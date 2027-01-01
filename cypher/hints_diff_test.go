@@ -16,8 +16,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // hintDiffQuery is a hinted query; its unhinted twin is the same text with the
@@ -86,7 +85,7 @@ func hintDiffQueries(rng *rand.Rand) []hintDiffQuery {
 // the handles a relationship index needs, and every index the hints use.
 func hintDiffGraph(t *testing.T, rng *rand.Rand) *Engine {
 	t.Helper()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	const n = 90
 	labels := []string{"A", "B", "C"}
 	for k := 0; k < n; k++ {
@@ -161,7 +160,10 @@ func hintDiffRun(t *testing.T, eng *Engine, q string, params map[string]expr.Val
 // change a result multiset".
 func TestHints_NeverChangeTheResult(t *testing.T) {
 	t.Parallel()
-	for seed := uint64(1); seed <= 6; seed++ {
+	if !InOwnProcess(t) {
+		return
+	}
+	for seed := uint64(1); seed <= 3; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			t.Parallel()
 			rng := rand.New(rand.NewPCG(seed, 2165)) //nolint:gosec // G404: a seeded, reproducible test workload

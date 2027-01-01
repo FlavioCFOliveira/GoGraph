@@ -3,16 +3,16 @@
 //
 // # Why this exists alongside bench/contention
 //
-// Every committed Bolt workload in bench/contention runs over [sim.SimListener],
-// an in-memory net.Conn pair. That is the right instrument for lock attribution
+// The Bolt workloads of bench/contention ran over the in-memory net.Conn pair
+// of the former deterministic simulator (removed in rmp #3723). That is the right instrument for lock attribution
 // — it is the genuine server code with the kernel taken out of the picture — but
 // it makes three costs of the real server invisible or wrong:
 //
 //   - conn.SetWriteDeadline is called before EVERY response message, including
 //     every RECORD row (bolt/server/serve.go:1409, reached per record through the
 //     streaming sink at serve.go:1035). On a *net.TCPConn that reaches the
-//     runtime netpoller; on a SimConn it takes a mutex and broadcasts a condvar
-//     (internal/sim/simconn.go:193). Neither is the other.
+//     runtime netpoller; on that in-memory pipe it took a mutex and broadcast a
+//     condvar. Neither is the other.
 //   - the chunked writer's flush policy (sendResponse, serve.go:1510) decides how
 //     many write(2) syscalls a K-row result costs. Over a pipe there is no
 //     syscall to count.
@@ -45,12 +45,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j/config"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics/prometheus"
@@ -100,7 +101,7 @@ func newRig(tb testing.TB, opts rigOptions) *rig {
 		metrics.SetBackend(prometheus.New())
 	}
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(tb)
 	for i := range opts.seedNodes {
 		id := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(id); err != nil {

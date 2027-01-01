@@ -45,8 +45,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // existsWriteBaseSID is the first sid handed to the fixture's :P nodes. The
@@ -60,7 +59,7 @@ const existsWriteBaseSID = 100000
 // fixture itself can never be the source of a missing property or a stray edge.
 func newExistsWriteFixture(t *testing.T, n int) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := cypher.NewEngine(g)
 	for i := range n {
 		q := fmt.Sprintf(`CREATE (:P {sid:%d})`, existsWriteBaseSID+i)
@@ -157,6 +156,7 @@ func sidRows(sids ...int64) []string {
 // correlated) and the sid VALUE (the binding really survived the write). A
 // build that regresses either one fails here.
 func TestExistsAfterWriteMinimalCorrelation(t *testing.T) {
+	t.Parallel()
 	e := newExistsWriteFixture(t, 2)
 	setup := []string{
 		// Only the FIRST node gets a :Z self-edge, so a correlated EXISTS is
@@ -234,6 +234,7 @@ func TestExistsAfterWriteMinimalCorrelation(t *testing.T) {
 // Each expectation below is derived from a control in this same test, never
 // from "what the code used to do".
 func TestExistsCorrelationScopeBoundaries(t *testing.T) {
+	t.Parallel()
 	// Two :P nodes; only the first carries a :Z self-edge. Any predicate that
 	// is genuinely correlated on the outer node is therefore SELECTIVE (1 row),
 	// and any predicate that is uncorrelated is not (2 rows). That asymmetry is
@@ -416,6 +417,7 @@ type existsWriteVariant struct {
 // created, and V19b runs the identical predicate with no write clause. Together
 // they establish that "2" is the right answer for V19 and V19c empirically.
 func TestExistsAfterWriteMatrix(t *testing.T) {
+	t.Parallel()
 	const n = 4
 	all4 := sidRows(existsWriteBaseSID, existsWriteBaseSID+1, existsWriteBaseSID+2, existsWriteBaseSID+3)
 	// all4ExistsTrue is all4 for the one variant that PROJECTS the subquery

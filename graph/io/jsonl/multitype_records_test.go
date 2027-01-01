@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestJSONL_MultiTypeRecords exercises the full WriteWithProps/ReadWithProps
@@ -16,7 +16,7 @@ func TestJSONL_MultiTypeRecords(t *testing.T) {
 	t.Parallel()
 
 	// Build the source graph.
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 
 	for _, node := range []string{"alice", "bob", "carol"} {
 		if err := g.AddNode(node); err != nil {
@@ -65,7 +65,8 @@ func TestJSONL_MultiTypeRecords(t *testing.T) {
 	}
 
 	// Read back.
-	g2, rows, err := jsonl.ReadWithProps(strings.NewReader(buf.String()), adjlist.Config{})
+	g2, rows, err := jsonl.ReadWithProps(strings.NewReader(buf.String()), lpg.Config{})
+	lpgtest.Own(t, g2)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v", err)
 	}
@@ -74,9 +75,9 @@ func TestJSONL_MultiTypeRecords(t *testing.T) {
 	}
 
 	// Verify topology.
-	a := g2.AdjList()
+	a := lpgtest.Project(t, g2)
 	for _, node := range []string{"alice", "bob", "carol"} {
-		if _, ok := a.Mapper().Lookup(node); !ok {
+		if _, ok := a.Lookup(node); !ok {
 			t.Errorf("node %q missing after roundtrip", node)
 		}
 	}

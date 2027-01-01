@@ -1,0 +1,1 @@
+{"schema":1,"family":"wcc","name":"empty-15","seed":"BB615245E656C654","generator_sha256":"62ca027bd11156ac4890fc1ce448f4abd7a0f7a7cb7d9d23122eee91ba089fe4","networkx":"3.2.1","scipy":"1.13.1","numpy":"2.0.2","graph":{"domain":"empty","n":0,"arcs":[],"source":0,"target":0},"params":{},"values":{"components":[]}}

@@ -1,5 +1,14 @@
 # Keeping a transaction's WAL frames contiguous under concurrent appenders
 
+> **Current state (sprint 382, 2026-12-16).** This document describes the WAL
+> frames of the in-memory engine's durable store (`store/txn` frames replayed by
+> the old `store/recovery`), deleted with that engine in `821f116a`; the
+> identifiers and `file:line` anchors below name deleted code. The paged engine
+> logs one WAL v5 record per page change (`store/wal`, storage format §14), and
+> recovery (`store/recovery.RecoverPaged`) redoes the records the data files
+> lack and rolls back the transactions that never committed through their undo
+> chains, so it does not require a transaction's records to be contiguous.
+
 **rmp #2302 (MVCC A5) · sprint 334 · 2026-08-03**
 
 Audit: [`audit-mvcc-sole-cc-2026-08-02.md`](audit-mvcc-sole-cc-2026-08-02.md), finding **E5** —

@@ -16,13 +16,13 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestResolveMaxResultBytes_Policy pins the zero/sentinel/positive mapping that
 // resolveMaxResultBytes implements, mirroring resolveMaxResultRows.
 func TestResolveMaxResultBytes_Policy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		in   int64
@@ -47,7 +47,8 @@ func TestResolveMaxResultBytes_Policy(t *testing.T) {
 // result under the row cap cannot materialise unbounded bytes. Pre-fix the field
 // did not exist / was 0 (unlimited); post-fix it equals DefaultMaxResultBytes.
 func TestNewEngine_DefaultByteBudgetIsFinite(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 
 	eng := NewEngine(g)
 	if eng.maxResultBytes == 0 {
@@ -62,7 +63,8 @@ func TestNewEngine_DefaultByteBudgetIsFinite(t *testing.T) {
 // TestNewEngineWithOptions_ByteBudgetWiring covers the public knob's effect on
 // the internal field for each interpreted band, including the unlimited opt-out.
 func TestNewEngineWithOptions_ByteBudgetWiring(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 
 	cases := []struct {
 		name string
@@ -88,6 +90,7 @@ func TestNewEngineWithOptions_ByteBudgetWiring(t *testing.T) {
 // their elements' sizes. The exact figures are not a contract (the budget is
 // coarse), but the relationships below are: bigger payload ⇒ bigger estimate.
 func TestEstimateValueSize_Coarse(t *testing.T) {
+	t.Parallel()
 	scalar := estimateValueSize(expr.IntegerValue(42))
 	if scalar != perValueOverhead {
 		t.Fatalf("scalar estimate = %d, want perValueOverhead (%d)", scalar, perValueOverhead)
@@ -95,8 +98,8 @@ func TestEstimateValueSize_Coarse(t *testing.T) {
 
 	short := estimateValueSize(expr.StringValue("abc"))
 	long := estimateValueSize(expr.StringValue("abcdefghij"))
-	if short != perValueOverhead+3 {
-		t.Fatalf("short string estimate = %d, want %d", short, perValueOverhead+3)
+	if want := int64(16 + 16 + 8); short != want { // the slot, the box, the bytes rounded up
+		t.Fatalf("short string estimate = %d, want %d", short, want)
 	}
 	if long <= short {
 		t.Fatalf("string estimate not monotone: long %d <= short %d", long, short)
@@ -106,7 +109,7 @@ func TestEstimateValueSize_Coarse(t *testing.T) {
 	list := estimateValueSize(expr.ListValue{
 		expr.IntegerValue(1), expr.IntegerValue(2), expr.IntegerValue(3),
 	})
-	if want := perValueOverhead + 3*perValueOverhead; list != want {
+	if want := perValueOverhead + memListHeaderBytes + 3*perValueOverhead; list != want {
 		t.Fatalf("list estimate = %d, want %d", list, want)
 	}
 
@@ -125,14 +128,14 @@ func TestEstimateValueSize_Coarse(t *testing.T) {
 // TestEstimateValueSize_NilAndNull verifies the defensive paths: a nil property
 // map and the NULL singleton both estimate without panicking.
 func TestEstimateValueSize_NilAndNull(t *testing.T) {
+	t.Parallel()
 	if got := estimateValueSize(expr.Null); got != perValueOverhead {
 		t.Fatalf("null estimate = %d, want perValueOverhead (%d)", got, perValueOverhead)
 	}
-	// A node whose Properties map is nil ranges zero times — no panic, just the
-	// node overhead plus the (empty) map overhead.
+	// A node whose Properties map is nil is a slot and a box.
 	n := expr.NodeValue{ID: 7} // Properties is the nil MapValue
-	if got := estimateValueSize(n); got != 2*perValueOverhead {
-		t.Fatalf("nil-property node estimate = %d, want %d", got, 2*perValueOverhead)
+	if got := estimateValueSize(n); got != perValueOverhead+48 {
+		t.Fatalf("nil-property node estimate = %d, want %d", got, perValueOverhead+48)
 	}
 	// A value that is not an expr.Value at all falls into the default branch.
 	if got := estimateValueSize("a bare Go string, not an expr.Value"); got != perValueOverhead {

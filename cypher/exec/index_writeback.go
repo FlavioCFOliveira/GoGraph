@@ -87,8 +87,8 @@ func (b *IndexBuffer) Len() int { return len(b.changes) }
 // The slice aliases the buffer's own backing array — usually [IndexBuffer.inline],
 // which is part of the buffer itself — so a caller must neither write through it
 // nor retain it past the next Enqueue, which may reallocate. It is a plain slice
-// rather than a copy or an iterator because the one caller is the planner
-// (cypher.newPendingIndexDelta), which reads it once per statement and keeps
+// rather than a copy or an iterator because the caller it was written for is the
+// planner, which reads it once per statement and keeps
 // nothing.
 //
 // It exists so the planner can ask which (label, property) pairs the enclosing

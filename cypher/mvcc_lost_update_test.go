@@ -42,14 +42,13 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // lostUpdateFixture seeds one :Ctr node with count 0.
 func lostUpdateFixture(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	res, err := eng.RunAny(context.Background(), `CREATE (:Ctr {id:'c', n:0})`, nil)
 	if err != nil {
@@ -93,6 +92,7 @@ const (
 // exactly N*M. Anything less is an update that a successful statement failed to
 // apply.
 func TestLostUpdate_ConcurrentIncrementsAreAllApplied(t *testing.T) {
+	t.Parallel()
 	eng := lostUpdateFixture(t)
 	ctx := context.Background()
 
@@ -161,6 +161,7 @@ func TestLostUpdate_ConcurrentIncrementsAreAllApplied(t *testing.T) {
 // update, mechanically. Against the unfixed code 400 successes produced only ~200
 // distinct values, with one value written by five different statements.
 func TestLostUpdate_NoTwoStatementsWriteTheSameValue(t *testing.T) {
+	t.Parallel()
 	eng := lostUpdateFixture(t)
 	ctx := context.Background()
 

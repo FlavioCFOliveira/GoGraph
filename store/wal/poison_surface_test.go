@@ -36,7 +36,7 @@ package wal_test
 // assertions exist to catch. The class is checked separately, once, in the
 // helper.
 //
-// This complements internal/sim's checkWALLifecycle (rmp #2472), which pins the
+// This complemented the checkWALLifecycle of the former deterministic simulator (removed in rmp #3723) (rmp #2472), which pinned the
 // same two surprises from the simulator side under a ONE-SHOT disk fault — so
 // it observes only the transient regime — and does not reach AppendCtx, Sync,
 // SyncCtx, Truncate or DurableOffset.
@@ -263,7 +263,7 @@ func TestWriter_PoisonedStateSurface(t *testing.T) {
 	t.Run("checkpoint_side_ignores_the_poison", func(t *testing.T) {
 		t.Parallel()
 		p := newPoisonedWriter(t, false)
-		if err := p.w.MarkCheckpoint(p.durable); !errors.Is(err, wal.ErrSegmentsUnsupported) {
+		if err := p.w.MarkCheckpoint(p.durable, p.durable); !errors.Is(err, wal.ErrSegmentsUnsupported) {
 			t.Errorf("MarkCheckpoint on a poisoned single-file writer returned %v; expected wal.ErrSegmentsUnsupported", err)
 		}
 		if _, err := p.w.ReclaimSegments(); !errors.Is(err, wal.ErrSegmentsUnsupported) {

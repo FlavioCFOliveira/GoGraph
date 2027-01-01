@@ -64,38 +64,6 @@ func TestHorizon_ZeroStartTimestampIsNotFree(t *testing.T) {
 	}
 }
 
-// TestHorizon_ExhaustionSuspendsReclamation pins the degradation. More
-// concurrent readers than slots must stop reclamation, not corrupt it.
-func TestHorizon_ExhaustionSuspendsReclamation(t *testing.T) {
-	var h Horizon
-	slots := make([]int, 0, horizonSlots+4)
-	for i := 0; i < horizonSlots; i++ {
-		slots = append(slots, h.Enter(uint64(100+i)))
-	}
-	if h.Unregistered() != 0 {
-		t.Fatalf("%d readers were unregistered while slots remained", h.Unregistered())
-	}
-	over := h.Enter(500)
-	if over != unregistered {
-		t.Fatalf("the %dth reader got slot %d, want unregistered: slots must be EXCLUSIVE, "+
-			"because a shared slot lets the first leaver release the watermark on the "+
-			"other's behalf", horizonSlots+1, over)
-	}
-	if got := h.Oldest(9999); got != 0 {
-		t.Fatalf("Oldest = %d with an unregistered reader active, want 0 — reclaim nothing", got)
-	}
-	h.Leave(over)
-	if got := h.Oldest(9999); got != 100 {
-		t.Fatalf("Oldest = %d after the unregistered reader left, want 100", got)
-	}
-	for _, s := range slots {
-		h.Leave(s)
-	}
-	if got := h.Oldest(9999); got != 9999 {
-		t.Fatalf("Oldest = %d with every reader gone, want the fallback", got)
-	}
-}
-
 // TestHorizon_NeverNewerThanAnyActiveReader is the property test, and the one
 // that catches the shared-slot bug an earlier draft of Horizon had.
 //

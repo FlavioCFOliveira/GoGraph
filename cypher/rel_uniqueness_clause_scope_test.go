@@ -21,15 +21,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // requireRelUniquenessError asserts the query is refused with a
 // KindRelationshipUniqueness scope error at the expected 1-based column.
 func requireRelUniquenessError(t *testing.T, query string, wantCol uint32) {
 	t.Helper()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	err := runQuery(t, eng, query)
 	if err == nil {
 		t.Fatalf("query was ACCEPTED; want a relationship-uniqueness error:\n  %s", query)
@@ -109,7 +108,7 @@ func TestRelUniqueness_AcceptedShapes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 			if err := runQuery(t, eng, tc.query); err != nil {
 				t.Fatalf("query was REFUSED; the clause-scoped check over-rejects:\n  %s\n  %v", tc.query, err)
 			}

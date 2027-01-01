@@ -34,9 +34,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/fuzzconsume"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // fzBindDepthLimit mirrors cypher's unexported maxParamBindDepth: a node of the
@@ -61,6 +60,12 @@ type fzNode struct {
 }
 
 func fzLeaf(v any) fzNode { return fzNode{typed: v, boxed: v} }
+
+// fzUnsigned is the leaf v, an unsigned integer of the value u: an INTEGER holds no
+// value above math.MaxInt64 (rmp #4000).
+func fzUnsigned(v any, u uint64) fzNode {
+	return fzNode{typed: v, boxed: v, unsupported: u > math.MaxInt64}
+}
 
 // fzGen draws one parameter tree from c. depth is the generator's own recursion
 // depth, used only to bound it.
@@ -251,7 +256,8 @@ func fzLeafOf(c *fuzzconsume.Consumer, k int) fzNode {
 	case 5:
 		switch c.Intn(5) {
 		case 0:
-			return fzLeaf(uint(c.Uint64()))
+			u := uint(c.Uint64())
+			return fzUnsigned(u, uint64(u))
 		case 1:
 			return fzLeaf(c.Byte())
 		case 2:
@@ -259,7 +265,8 @@ func fzLeafOf(c *fuzzconsume.Consumer, k int) fzNode {
 		case 3:
 			return fzLeaf(c.Uint32())
 		default:
-			return fzLeaf(c.Uint64())
+			u := c.Uint64()
+			return fzUnsigned(u, u)
 		}
 	case 6:
 		return fzLeaf(c.Float64())
@@ -579,7 +586,7 @@ func FuzzParams(f *testing.F) {
 	// target exercises the engine even when the corpus directory is absent.
 	f.Add([]byte{11, 3, 2, 0, 0, 0, 0, 0, 0, 0, 1, 8, 2, 'h', 'i', 9, 0x07, 0xea, 6, 14, 10, 11, 12, 0, 0, 0, 0, 0})
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(f)
 	eng := cypher.NewEngine(g)
 	f.Cleanup(func() { _ = eng.Close() }) // in-memory graph: Close releases nothing durable
 

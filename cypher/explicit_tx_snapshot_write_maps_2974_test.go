@@ -18,6 +18,8 @@ package cypher_test
 
 import (
 	"context"
+	"errors"
+	"strconv"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -60,9 +62,12 @@ func TestExplicitTxSnapshotInWriteMaps_2974(t *testing.T) {
 			stored: "MATCH (:A)-[r:R]->(:B) RETURN r.date AS d",
 		},
 		{
+			// The relationship hangs off a bound node the peer did not write:
+			// one the peer did write is refused (D19), see
+			// TestExplicitTxWriteToPeerCommittedNode_2974.
 			name:   "CREATE relationship map from a bound node",
-			write:  "MATCH (c:Control) CREATE (c)-[r:R {date: c.date}]->(:B) RETURN r.date AS d",
-			stored: "MATCH (:Control)-[r:R]->(:B) RETURN r.date AS d",
+			write:  "MATCH (c:Control), (a:Anchor) CREATE (a)-[r:R {date: c.date}]->(:B) RETURN r.date AS d",
+			stored: "MATCH (:Anchor)-[r:R]->(:B) RETURN r.date AS d",
 		},
 		{
 			name:   "MERGE node map",
@@ -71,8 +76,8 @@ func TestExplicitTxSnapshotInWriteMaps_2974(t *testing.T) {
 		},
 		{
 			name:   "MERGE relationship map",
-			write:  "MATCH (c:Control) MERGE (c)-[r:MR {date: c.date}]->(:T) RETURN r.date AS d",
-			stored: "MATCH (:Control)-[r:MR]->(:T) RETURN r.date AS d",
+			write:  "MATCH (c:Control), (a:Anchor) MERGE (a)-[r:MR {date: c.date}]->(:T) RETURN r.date AS d",
+			stored: "MATCH (:Anchor)-[r:MR]->(:T) RETURN r.date AS d",
 		},
 		{
 			name:   "MERGE ON CREATE SET",
@@ -116,13 +121,81 @@ func TestExplicitTxSnapshotInWriteMaps_2974(t *testing.T) {
 	}
 }
 
+// TestExplicitTxWriteToPeerCommittedNode_2974 pins the paged engine's rule
+// for a relationship written onto the node a peer committed after BEGIN. The
+// node record holds its inline adjacency, so the node is the unit of conflict
+// and the first writer wins (D19, docs/isolation-design.md §7.1–7.2): the
+// transaction cannot read the peer's version, so it must not overwrite it, and
+// the write is refused with a serialization conflict. Without the peer, the
+// same write after the transaction's own SET of that node succeeds: a
+// transaction never conflicts with its own writes.
+func TestExplicitTxWriteToPeerCommittedNode_2974(t *testing.T) {
+	t.Parallel()
+	writes := []string{
+		"MATCH (c:Control) CREATE (c)-[r:R {date: c.date}]->(:B) RETURN r.date AS d",
+		"MATCH (c:Control) MERGE (c)-[r:MR {date: c.date}]->(:T) RETURN r.date AS d",
+	}
+	for engName, mk := range enginesB2() {
+		for i, write := range writes {
+			t.Run(engName+"/peer/"+strconv.Itoa(i), func(t *testing.T) {
+				t.Parallel()
+				e := mk(t).eng
+				ctx := context.Background()
+				if _, err := e.RunAny(ctx, "CREATE (:Control {date: 1})", nil); err != nil {
+					t.Fatalf("fixture: %v", err)
+				}
+				tx, err := e.BeginTx(ctx)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				defer func() { _ = tx.Rollback() }() // teardown only
+				if _, err := e.RunAny(ctx, "MATCH (c:Control) SET c.date = 2", nil); err != nil {
+					t.Fatalf("peer autocommit: %v", err)
+				}
+				res, err := tx.Exec(write, nil)
+				if err == nil {
+					for res.Next() {
+					}
+					err = res.Err()
+					_ = res.Close() // the drain error above is the verdict
+				}
+				if !errors.Is(err, cypher.ErrSerializationConflict) {
+					t.Fatalf("%s after a peer commit on c: err %v, want ErrSerializationConflict", write, err)
+				}
+			})
+			t.Run(engName+"/own/"+strconv.Itoa(i), func(t *testing.T) {
+				t.Parallel()
+				e := mk(t).eng
+				ctx := context.Background()
+				if _, err := e.RunAny(ctx, "CREATE (:Control {date: 1})", nil); err != nil {
+					t.Fatalf("fixture: %v", err)
+				}
+				tx, err := e.BeginTx(ctx)
+				if err != nil {
+					t.Fatalf("BeginTx: %v", err)
+				}
+				defer func() { _ = tx.Rollback() }() // teardown only
+				if got := single2974(t, tx, "MATCH (c:Control) SET c.date = 3 RETURN c.date AS d"); got != "3" {
+					t.Fatalf("own SET returned %s, want 3", got)
+				}
+				if got := single2974(t, tx, write); got != "3" {
+					t.Fatalf("%s after the transaction's own SET returned %s, want 3", write, got)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatalf("Commit: %v", err)
+				}
+			})
+		}
+	}
+}
+
 // run2974Case runs one shape: fixture, BEGIN, a concurrent autocommit that
 // moves both source values from 1 to 2, then the statement under test inside
 // the transaction.
 func run2974Case(t *testing.T, e *cypher.Engine, fixture, write, stored string) {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := e.RunAny(ctx, "CREATE (:Control {date: 1}), (:S)-[:E {date: 1}]->(:Y)", nil); err != nil {
+	if _, err := e.RunAny(ctx, "CREATE (:Control {date: 1}), (:S)-[:E {date: 1}]->(:Y), (:Anchor)", nil); err != nil {
 		t.Fatalf("fixture: %v", err)
 	}
 	if fixture != "" {

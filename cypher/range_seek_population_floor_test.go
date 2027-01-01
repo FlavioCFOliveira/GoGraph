@@ -50,8 +50,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -75,14 +74,14 @@ const (
 // Cypher CREATE INDEX over (n:Account).id.
 //
 // The id is an INTEGER deliberately. A Cypher CREATE INDEX builds a
-// STRING-keyed hash index and tryNewHashSeek declines a non-string seek against
+// STRING-keyed hash index and the previous engine's planner declined a non-string seek against
 // it, so an integer key cannot reach the hash path at all and the RANGE path is
 // the only index access available — which is precisely the path the floor
 // governed. A string-keyed fixture would seek through the hash path at every
 // population and would therefore pass this test without exercising it.
 func seedRSF(t *testing.T, population int) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	ctx := context.Background()
 	if _, err := eng.RunInTx(ctx, "CREATE INDEX acct_id FOR (n:Account) ON (n.id)", nil); err != nil {
@@ -172,6 +171,7 @@ func TestEqualityLookupWorkIsIndependentOfLabelPopulation(t *testing.T) {
 // the fixture that exposed it, so a future rise past 256 cannot silently
 // reintroduce the cliff while the test above still passes on a bigger fixture.
 func TestRangeSeekFloorIsBelowTheReproductionPopulation(t *testing.T) {
+	t.Parallel()
 	if rangeSeekMinLabelPopulation > rsfSmall {
 		t.Fatalf("rangeSeekMinLabelPopulation is %d, above the %d-node fixture this defect was "+
 			"reproduced on; the gate above would then pass by scanning both arms",
@@ -186,6 +186,7 @@ func TestRangeSeekFloorIsBelowTheReproductionPopulation(t *testing.T) {
 // imposed on the parallel-scan gate. A build that deleted the floor would pass
 // every assertion above and lose that property silently.
 func TestRangeSeekFloorStillExists(t *testing.T) {
+	t.Parallel()
 	if rangeSeekMinLabelPopulation <= 1 {
 		t.Errorf("rangeSeekMinLabelPopulation is %d, i.e. no floor at all. Below the floor no "+
 			"count can change the verdict, which is why rangeSeekBudget refuses to take one; "+

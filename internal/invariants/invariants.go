@@ -10,42 +10,38 @@
 //
 // # Concurrency
 //
-// These helpers are NOT safe for concurrent use with mutations on the
-// same graph. They are intended for use after a graph is fully
-// constructed and before it is modified again.
+// The helpers may run concurrently with each other on the same graph. Each
+// one reads a graph at one committed state per read (the shape helpers pin
+// one snapshot per graph); a concurrent mutation makes the asserted state the
+// one committed when the read started.
 package invariants
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 )
 
-// graphView is the minimal interface invariant helpers operate on.
-// *lpg.Graph[N,W] satisfies it via AdjList().
-type graphView[N comparable, W any] interface {
-	AdjList() *adjlist.AdjList[N, W]
-}
-
 // AssertConnected fails t when the underlying undirected view of g
 // has more than one weakly connected component. On failure the
-// message states the number of components found.
+// message states the number of components found. g is read at its newest
+// committed state through its CSR projection ([lpgtest.CSR]).
 //
 // An empty graph (Order = 0) is considered vacuously connected.
-func AssertConnected[N comparable, W any](t testing.TB, g graphView[N, W]) {
+func AssertConnected[N comparable, W any](t testing.TB, g *lpg.Graph[N, W]) {
 	t.Helper()
-	adj := g.AdjList()
-	if adj.Order() == 0 {
+	c := lpgtest.CSR(t, g)
+	if c.Order() == 0 {
 		return
 	}
-	c := csr.BuildFromAdjList(adj)
 	_, k, err := search.WCC(c)
 	if err != nil {
 		t.Errorf("invariants.AssertConnected: WCC failed: %v", err)
@@ -59,23 +55,26 @@ func AssertConnected[N comparable, W any](t testing.TB, g graphView[N, W]) {
 // AssertDAG fails t when g contains a directed cycle (i.e. when any
 // strongly connected component has size > 1, or a single-node SCC
 // carries a self-loop). On failure it prints the first offending SCC
-// (up to 5 nodes) as a counter-example.
-func AssertDAG[N comparable, W any](t testing.TB, g graphView[N, W]) {
+// (up to 5 nodes) as a counter-example. g is read at its newest committed
+// state through its CSR projection ([lpgtest.Project]).
+func AssertDAG[N comparable, W any](t testing.TB, g *lpg.Graph[N, W]) {
 	t.Helper()
-	adj := g.AdjList()
-	c := csr.BuildFromAdjList(adj)
-	sccs := search.TarjanSCC(c)
-	m := adj.Mapper()
-
-	for _, scc := range sccs {
+	p := lpgtest.Project(t, g)
+	c := p.CSR
+	key := func(id graph.NodeID) any {
+		if n, ok := p.Resolve(id); ok {
+			return n
+		}
+		return id
+	}
+	for _, scc := range search.TarjanSCC(c) {
 		if len(scc) == 1 {
 			// A single-node SCC is a DAG violation only if a self-loop
 			// exists (u → u).
 			id := scc[0]
-			n, _ := m.Resolve(id)
-			for nb := range adj.Neighbours(n) {
-				if nb == n {
-					t.Errorf("invariants.AssertDAG: self-loop on node %v (NodeID %d)", n, id)
+			for nb := range c.NeighboursByID(id) {
+				if nb == id {
+					t.Errorf("invariants.AssertDAG: self-loop on node %v (NodeID %d)", key(id), id)
 					return
 				}
 			}
@@ -88,8 +87,7 @@ func AssertDAG[N comparable, W any](t testing.TB, g graphView[N, W]) {
 				labels = append(labels, "…")
 				break
 			}
-			n, _ := m.Resolve(id)
-			labels = append(labels, fmt.Sprintf("%v", n))
+			labels = append(labels, fmt.Sprintf("%v", key(id)))
 		}
 		t.Errorf("invariants.AssertDAG: directed cycle detected; SCC of size %d: [%s]",
 			len(scc), strings.Join(labels, ", "))
@@ -99,12 +97,14 @@ func AssertDAG[N comparable, W any](t testing.TB, g graphView[N, W]) {
 
 // AssertBipartite fails t when g is not 2-colourable. It performs a
 // BFS 2-colouring over the undirected view of g (ignoring edge
-// direction and weight). On failure the message identifies the
-// offending edge (u, v) where both endpoints received the same colour.
-func AssertBipartite[N comparable, W any](t testing.TB, g graphView[N, W]) {
+// direction and weight), read at g's newest committed state through the
+// symmetric CSR projection ([lpgtest.Project], csr.CSR.BuildSymmetric). On
+// failure the message identifies the offending edge (u, v) where both
+// endpoints received the same colour.
+func AssertBipartite[N comparable, W any](t testing.TB, g *lpg.Graph[N, W]) {
 	t.Helper()
-	adj := g.AdjList()
-	if adj.Order() == 0 {
+	p := lpgtest.Project(t, g)
+	if p.Len() == 0 {
 		return
 	}
 
@@ -116,25 +116,17 @@ func AssertBipartite[N comparable, W any](t testing.TB, g graphView[N, W]) {
 
 	// The undirected view: storage holds each edge once, in its own direction,
 	// so the 2-colouring walks the symmetric projection.
-	m := adj.Mapper()
-	c := csr.BuildSymmetricFromAdjList(adj)
-	maxID := uint64(m.MaxNodeID()) + 1
-	colour := make([]uint8, maxID)
+	c := p.CSR.BuildSymmetric()
+	colour := make([]uint8, uint64(c.MaxNodeID())+1)
 
-	var offendingU, offendingV N
-	found := false
-
-	m.Walk(func(id graph.NodeID, _ N) bool {
-		if found {
-			return false
-		}
-		if colour[id] != uncoloured {
+	p.Walk(func(seed graph.NodeID, _ N) bool {
+		if colour[seed] != uncoloured {
 			return true
 		}
 		// BFS from this seed.
-		colour[id] = colourA
-		queue := []graph.NodeID{id}
-		for len(queue) > 0 && !found {
+		colour[seed] = colourA
+		queue := []graph.NodeID{seed}
+		for len(queue) > 0 {
 			u := queue[0]
 			queue = queue[1:]
 			nextColour := colourB
@@ -142,23 +134,20 @@ func AssertBipartite[N comparable, W any](t testing.TB, g graphView[N, W]) {
 				nextColour = colourA
 			}
 			for vID := range c.NeighboursByID(u) {
-				if colour[vID] == uncoloured {
+				switch colour[vID] {
+				case uncoloured:
 					colour[vID] = nextColour
 					queue = append(queue, vID)
-				} else if colour[vID] == colour[u] {
-					offendingU, _ = m.Resolve(u)
-					offendingV, _ = m.Resolve(vID)
-					found = true
-					break
+				case colour[u]:
+					ku, _ := p.Resolve(u)
+					kv, _ := p.Resolve(vID)
+					t.Errorf("invariants.AssertBipartite: odd cycle; edge (%v → %v) has same colour", ku, kv)
+					return false
 				}
 			}
 		}
-		return !found
+		return true
 	})
-
-	if found {
-		t.Errorf("invariants.AssertBipartite: odd cycle; edge (%v → %v) has same colour", offendingU, offendingV)
-	}
 }
 
 // AssertDistanceBound fails t when any BFS hop-distance exceeds the
@@ -226,72 +215,124 @@ func toFloat64[W search.Weight](v W) float64 {
 // AssertShapeEqual fails t when graphs a and b do not have the same
 // Order (vertex count), Size (edge count), or edge set. On failure
 // the message identifies the first discrepancy found. Edge weights
-// are intentionally ignored; only topology is compared.
+// are intentionally ignored; only topology is compared. Each graph is read at
+// its newest committed state through one [graph.View]; nodes are matched by
+// user key.
 //
 // For multigraphs, per-(u,v) edge counts are compared so that
 // differing multiplicities (e.g. u→v×2 vs u→v×1) are detected even
 // when Order and Size are equal.
 func AssertShapeEqual[N comparable, W any](t testing.TB, a, b *lpg.Graph[N, W]) {
 	t.Helper()
-	aa, ba := a.AdjList(), b.AdjList()
-
-	if aa.Order() != ba.Order() {
-		t.Errorf("invariants.AssertShapeEqual: Order mismatch: a=%d b=%d",
-			aa.Order(), ba.Order())
+	ctx := context.Background()
+	va, err := a.View(ctx)
+	if err != nil {
+		t.Errorf("invariants.AssertShapeEqual: view of a: %v", err)
 		return
 	}
-	if aa.Size() != ba.Size() {
-		t.Errorf("invariants.AssertShapeEqual: Size mismatch: a=%d b=%d",
-			aa.Size(), ba.Size())
+	defer va.Close()
+	vb, err := b.View(ctx)
+	if err != nil {
+		t.Errorf("invariants.AssertShapeEqual: view of b: %v", err)
 		return
 	}
-
-	ma, mb := aa.Mapper(), ba.Mapper()
-
-	// edgeCounts builds a map from destination key N to the number of
-	// parallel edges from src (identified by NodeID) in adj.
-	edgeCounts := func(adj *adjlist.AdjList[N, W], srcID graph.NodeID) map[N]int {
-		nbs, _ := adj.LoadEntry(srcID)
-		if len(nbs) == 0 {
-			return nil
-		}
-		counts := make(map[N]int, len(nbs))
-		for _, dstID := range nbs {
-			dst, ok := adj.Mapper().Resolve(dstID)
-			if !ok {
-				continue
-			}
-			counts[dst]++
-		}
-		return counts
+	defer vb.Close()
+	if msg := shapeDiff(ctx, va, vb, "a", "b"); msg != "" {
+		t.Errorf("invariants.AssertShapeEqual: %s", msg)
 	}
+}
 
-	ma.Walk(func(idA graph.NodeID, n N) bool {
-		idB, ok := mb.Lookup(n)
-		if !ok {
-			t.Errorf("invariants.AssertShapeEqual: node %v present in a but missing from b", n)
-			return false
+// AssertViewShapeEqual fails t when the graph view v — typically a pinned
+// snapshot of a store-backed graph (graph.GraphV2.View) — does not have the
+// same Order, Size, node keys and per-(u,v) edge multiplicities as the oracle
+// graph a, read at its newest committed state. Edge weights are ignored, as
+// in [AssertShapeEqual]. A read error of v (v.Err) is a failure. v is read at
+// ctx; it is not closed.
+func AssertViewShapeEqual[N comparable, W any](ctx context.Context, t testing.TB, a *lpg.Graph[N, W], v graph.View[N, W]) {
+	t.Helper()
+	va, err := a.View(ctx)
+	if err != nil {
+		t.Errorf("invariants.AssertViewShapeEqual: view of the graph: %v", err)
+		return
+	}
+	defer va.Close()
+	if msg := shapeDiff(ctx, va, v, "graph", "view"); msg != "" {
+		t.Errorf("invariants.AssertViewShapeEqual: %s", msg)
+	}
+}
+
+// shapeDiff compares the topology of views a and b, named na and nb in the
+// message, and returns the first discrepancy, or "" when they agree.
+func shapeDiff[N comparable, W any](ctx context.Context, a, b graph.View[N, W], na, nb string) string {
+	oa, err := a.Order(ctx)
+	if err != nil {
+		return fmt.Sprintf("%s Order: %v", na, err)
+	}
+	ob, err := b.Order(ctx)
+	if err != nil {
+		return fmt.Sprintf("%s Order: %v", nb, err)
+	}
+	if oa != ob {
+		return fmt.Sprintf("Order mismatch: %s=%d %s=%d", na, oa, nb, ob)
+	}
+	sa, err := a.Size(ctx)
+	if err != nil {
+		return fmt.Sprintf("%s Size: %v", na, err)
+	}
+	sb, err := b.Size(ctx)
+	if err != nil {
+		return fmt.Sprintf("%s Size: %v", nb, err)
+	}
+	if sa != sb {
+		return fmt.Sprintf("Size mismatch: %s=%d %s=%d", na, sa, nb, sb)
+	}
+	inB := make(map[N]struct{}, ob)
+	for _, n := range b.Nodes(ctx) {
+		inB[n] = struct{}{}
+	}
+	if err := b.Err(); err != nil {
+		return fmt.Sprintf("%s nodes: %v", nb, err)
+	}
+	counts := func(v graph.View[N, W], n N) map[N]int {
+		c := map[N]int{}
+		for dst := range v.Neighbours(ctx, n) {
+			c[dst]++
 		}
-		ca := edgeCounts(aa, idA)
-		cb := edgeCounts(ba, idB)
-
-		for dst, countA := range ca {
-			if countB := cb[dst]; countA != countB {
-				t.Errorf("invariants.AssertShapeEqual: edge (%v → %v): count in a=%d, count in b=%d",
-					n, dst, countA, countB)
-				return false
+		return c
+	}
+	msg := ""
+	for _, n := range a.Nodes(ctx) {
+		if _, ok := inB[n]; !ok {
+			msg = fmt.Sprintf("node %v present in %s but missing from %s", n, na, nb)
+			break
+		}
+		ca, cb := counts(a, n), counts(b, n)
+		if err := errors.Join(a.Err(), b.Err()); err != nil {
+			return fmt.Sprintf("neighbours of %v: %v", n, err)
+		}
+		for dst, c := range ca {
+			if cb[dst] != c {
+				msg = fmt.Sprintf("edge (%v → %v): count in %s=%d, count in %s=%d", n, dst, na, c, nb, cb[dst])
+				break
 			}
 		}
-		for dst, countB := range cb {
+		if msg != "" {
+			break
+		}
+		for dst, c := range cb {
 			if ca[dst] == 0 {
-				t.Errorf("invariants.AssertShapeEqual: edge (%v → %v) present in b but missing from a",
-					n, dst)
-				return false
+				msg = fmt.Sprintf("edge (%v → %v) ×%d present in %s but missing from %s", n, dst, c, nb, na)
+				break
 			}
-			_ = countB
 		}
-		return true
-	})
+		if msg != "" {
+			break
+		}
+	}
+	if err := a.Err(); err != nil && msg == "" {
+		return fmt.Sprintf("%s nodes: %v", na, err)
+	}
+	return msg
 }
 
 // BuildBFSDepths runs BFS from src on c and returns a map from

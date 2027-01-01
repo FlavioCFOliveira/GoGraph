@@ -1,7 +1,7 @@
 package adjlist
 
 // handle_prefix_regression_test.go — regression coverage for the fast-path
-// handle-column growth bug in upsertEdgeLocked (graph/adjlist/adjlist.go).
+// handle-column growth bug of the adjacency list (graph/adjlist).
 //
 // A node that accrued several handle-less edges (AddEdge) left its handle
 // column nil/short while its neighbour backing array grew and retained spare
@@ -10,7 +10,7 @@ package adjlist
 // the fast path sized the new column from len(current.handles) instead of
 // oldLen, so growCap of the short length could be < newLen, panicking with
 // "makeslice: cap out of range". This was a hard data-compatibility break:
-// recovery (store/snapshot.ApplyCSRToGraph) re-inserts exactly this mix of
+// the recovery of that time re-inserted exactly this mix of
 // handle-bearing and handle-less parallel edges per node, so any graph written
 // before the regression could no longer be opened.
 //

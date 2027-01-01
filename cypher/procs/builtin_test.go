@@ -2,12 +2,15 @@ package procs_test
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/label"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // newManagerWithLabel creates an index.Manager with a single label index
@@ -315,13 +318,45 @@ func TestDbPropertyKeys_WithClosure(t *testing.T) {
 	}
 }
 
-func TestDbSchemaVisualization_Empty(t *testing.T) {
-	t.Parallel()
-	reg := procs.NewRegistry()
-	procs.RegisterBuiltins(reg, nil, procs.BuiltinSources{})
-	entry, _ := reg.Lookup([]string{"db", "schema"}, "visualization")
-	rows, err := entry.Impl(context.Background(), nil)
-	if err != nil || len(rows) != 0 {
-		t.Errorf("db.schema.visualization(): got rows=%v err=%v", rows, err)
+// TestDbSchemaVisualization pins the row the procedure builds from the schema graph of
+// its source (rmp #3271): one, also for an empty graph, with virtual entities whose ids no
+// stored entity has.
+func TestDbSchemaVisualization(t *testing.T) {
+	testfw.Begin(t)
+	failure := errors.New("source failed")
+	node := func(id int64, label string) expr.Value {
+		return expr.NodeValue{ID: uint64(id), Labels: []string{label}, Properties: expr.MapValue{"name": expr.StringValue(label)}}
+	}
+	rel := func(id, from, to int64, typ string) expr.Value {
+		return expr.RelationshipValue{ID: uint64(id), StartID: uint64(from), EndID: uint64(to), Type: typ, Properties: expr.MapValue{}}
+	}
+	type graph = func(context.Context) ([]string, [][3]string, error)
+	for _, tc := range []struct {
+		name  string
+		graph graph
+		want  [][]expr.Value
+		err   error
+	}{
+		{"no source", nil, nil, nil},
+		{"empty graph", func(context.Context) ([]string, [][3]string, error) { return nil, nil, nil },
+			[][]expr.Value{{expr.ListValue{}, expr.ListValue{}}}, nil},
+		{"two labels", func(context.Context) ([]string, [][3]string, error) {
+			return []string{"A", "B"}, [][3]string{{"A", "R", "B"}, {"B", "S", "B"}}, nil
+		}, [][]expr.Value{{
+			expr.ListValue{node(-1, "A"), node(-2, "B")},
+			expr.ListValue{rel(-1, -1, -2, "R"), rel(-2, -2, -2, "S")},
+		}}, nil},
+		{"failure", func(context.Context) ([]string, [][3]string, error) { return nil, nil, failure }, nil, failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testfw.Begin(t)
+			reg := procs.NewRegistry()
+			procs.RegisterBuiltins(reg, nil, procs.BuiltinSources{SchemaGraph: tc.graph})
+			entry, _ := reg.Lookup([]string{"db", "schema"}, "visualization")
+			rows, err := entry.Impl(t.Context(), nil)
+			if !errors.Is(err, tc.err) || !reflect.DeepEqual(rows, tc.want) {
+				t.Errorf("rows %v, %v, want %v, %v", rows, err, tc.want, tc.err)
+			}
+		})
 	}
 }

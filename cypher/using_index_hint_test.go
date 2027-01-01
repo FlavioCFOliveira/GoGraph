@@ -23,8 +23,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestUsingIndexHint_AutomaticSelectionWithHashIndex verifies that, in the
@@ -33,7 +32,7 @@ import (
 func TestUsingIndexHint_AutomaticSelectionWithHashIndex(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(50, true /* withIndex */)
+	_, eng := newPersonGraph(t, 50, true /* withIndex */)
 
 	plan, err := eng.Explain(`MATCH (n:Person {name: "Alice"}) RETURN n`, nil)
 	if err != nil {
@@ -49,7 +48,7 @@ func TestUsingIndexHint_AutomaticSelectionWithHashIndex(t *testing.T) {
 func TestUsingIndexHint_NoIndexFallsBackToScan(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(50, false /* withIndex */)
+	_, eng := newPersonGraph(t, 50, false /* withIndex */)
 
 	plan, err := eng.Explain(`MATCH (n:Person {name: "Alice"}) RETURN n`, nil)
 	if err != nil {
@@ -66,7 +65,7 @@ func TestUsingIndexHint_NoIndexFallsBackToScan(t *testing.T) {
 // declines it), a hash index on A.s and a btree relationship index on R.w.
 func hintFixture(t *testing.T, opts *cypher.EngineOptions) *cypher.Engine {
 	t.Helper()
-	eng := cypher.NewEngineWithOptions(lpg.New[string, float64](adjlist.Config{}), *opts)
+	eng := cypher.NewEngineWithOptions(lpgtest.StringFloat64(t), *opts)
 	for _, q := range []string{
 		"UNWIND range(0, 999) AS i CREATE (:A {p: i, s: 'x' + toString(i)})-[:R {w: i % 100}]->(:B {p: i % 10})-[:S]->(:C {q: i})",
 		"CREATE INDEX FOR (n:A) ON (n.p) OPTIONS {indexType: 'btree'}",
@@ -190,14 +189,15 @@ func TestUsingHints_InvalidHintIsAnError(t *testing.T) {
 	t.Parallel()
 	eng := hintFixture(t, &cypher.EngineOptions{})
 	for _, q := range []string{
-		"MATCH (a:A) USING INDEX z:A(p) WHERE a.p = 1 RETURN a",                        // not bound by the MATCH
-		"MATCH (a:A) WITH a MATCH (a)-->(b) USING INDEX a:A(p) WHERE a.p = 1 RETURN b", // bound earlier
-		"MATCH (a:A) USING INDEX a:B(p) WHERE a.p = 1 RETURN a",                        // label not on a
-		"MATCH (a:A) USING INDEX a:A(p) WHERE a.s = 'x' RETURN a",                      // property unused
-		"MATCH (a:A), (b:B) USING INDEX a:A(p) WHERE a.p = b.p RETURN a",               // two properties
-		"MATCH (a:A) USING INDEX SEEK a:A(p) WHERE a.p IS NOT NULL RETURN a",           // SEEK on a scan
-		"MATCH (a:A) USING INDEX a:A(p) USING SCAN a:A WHERE a.p = 1 RETURN a",         // two leaf hints
-		"MATCH (a:A)-[r:R]->(b) USING JOIN ON r RETURN a",                              // relationship join
+		"MATCH (a:A) USING INDEX z:A(p) WHERE a.p = 1 RETURN a",                                  // not bound by the MATCH
+		"MATCH (a:A) WITH a MATCH (a)-->(b) USING INDEX a:A(p) WHERE a.p = 1 RETURN b",           // bound earlier
+		"MATCH (a:A) WITH *, a AS c MATCH (c:A)-->(b) USING INDEX c:A(p) WHERE c.p = 1 RETURN b", // bound earlier, beside a star
+		"MATCH (a:A) USING INDEX a:B(p) WHERE a.p = 1 RETURN a",                                  // label not on a
+		"MATCH (a:A) USING INDEX a:A(p) WHERE a.s = 'x' RETURN a",                                // property unused
+		"MATCH (a:A), (b:B) USING INDEX a:A(p) WHERE a.p = b.p RETURN a",                         // two properties
+		"MATCH (a:A) USING INDEX SEEK a:A(p) WHERE a.p IS NOT NULL RETURN a",                     // SEEK on a scan
+		"MATCH (a:A) USING INDEX a:A(p) USING SCAN a:A WHERE a.p = 1 RETURN a",                   // two leaf hints
+		"MATCH (a:A)-[r:R]->(b) USING JOIN ON r RETURN a",                                        // relationship join
 	} {
 		_, _, err := hintRows(t, eng, q)
 		if !errors.Is(err, cypher.ErrInvalidHint) {
@@ -253,7 +253,7 @@ func TestUsingHints_UnfulfilledIsAWarningOrAnError(t *testing.T) {
 // usable as variables, labels, property keys and relationship types.
 func TestUsingHints_IdentifiersSurviveTokenisation(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	hintExec(t, eng, "CREATE (:Index {using: 1})-[:JOIN {seek: 2}]->(:Scan {index: 3})")
 	rows, _, err := hintRows(t, eng, "MATCH (index:Index)-[join:JOIN]->(scan:Scan) RETURN index.using, join.seek, scan.index")
 	if err != nil || len(rows) != 1 || rows[0] != "1|2|3|" {

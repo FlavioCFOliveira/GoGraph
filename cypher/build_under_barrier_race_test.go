@@ -24,18 +24,12 @@ package cypher_test
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // TestRun_ConcurrentReadWrite_NoBuildTear spawns relationship-MATCH readers
@@ -48,18 +42,7 @@ func TestRun_ConcurrentReadWrite_NoBuildTear(t *testing.T) {
 	testlayers.RequireSoak(t) // concurrency stress → soak layer (short-layer per-package budget, #1460)
 	t.Parallel()
 
-	w, err := wal.OpenWithSyncLatency(filepath.Join(t.TempDir(), "wal"), synclatency.ForTest(t))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	defer func() { _ = w.Close() }()
-
-	g := lpg.New[string, float64](adjlist.Config{})
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	eng := cypher.NewEngineWithStore(store)
+	_, eng := portIOpenTemp(t, synclatency.ForTest(t))
 	ctx := context.Background()
 
 	// Seed a single KNOWS relationship so the readers have at least one

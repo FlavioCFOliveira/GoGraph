@@ -4,7 +4,7 @@ package server
 // (#1502). The Bolt encode path is not part of the curated bench-history set,
 // so this benchmark isolates the chain that the seam fix targets: a real
 // `MATCH (n) RETURN n` query materialises NodeValues from storage through
-// cypher (upgradeNodeIDToValue → nodePropsToExprMap), the Bolt PULL path reads
+// cypher (upgradeNodeIDToValue), the Bolt PULL path reads
 // each row positionally via Result.ValueAt, and exprValueToPackstream encodes
 // every value into the wire map.
 //
@@ -22,8 +22,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildWholeNodeGraph builds a graph of n nodes, each carrying propsPerNode
@@ -31,7 +31,7 @@ import (
 // property-map + label materialisation per node.
 func buildWholeNodeGraph(tb testing.TB, n, propsPerNode int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {

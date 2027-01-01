@@ -8,6 +8,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // writeEvalScaffold is the write path's counterpart to the two evaluator fields
@@ -60,6 +61,10 @@ type writeEvalScaffold struct {
 	// so a subquery drive started from an expression honours the deadline of the
 	// query that started it rather than falling back to context.Background().
 	ctx context.Context //nolint:containedctx // per-statement build scope, mirrors buildOpts.queryCtx
+	// readCtx is the context the statement runs under ([endAtReadFailure]).
+	readCtx readfail.Statement
+	// bopts are the options of the build that this scaffold is bound to, nil before.
+	bopts *buildOpts
 }
 
 // init wires the scaffold for one writing statement against wv — that
@@ -88,6 +93,8 @@ func (sc *writeEvalScaffold) init(
 	// does not — the point of this whole type is that the two agree.
 	sc.subEval.adjacencyCountsDisabled = !e.adjacencyCountRewritesEnabled
 	sc.patEval.adjacencyCountsDisabled = !e.adjacencyCountRewritesEnabled
+	sc.subEval.stmtLimit, sc.subEval.stmtPool = e.maxStmtMemory, e.memPool
+	sc.subEval.maxRegexSize = e.maxRegexSize
 }
 
 // bindInto points bopts at this scaffold's evaluators and hands each of them the
@@ -104,9 +111,21 @@ func (sc *writeEvalScaffold) bindInto(bopts *buildOpts, params map[string]expr.V
 	if sc == nil {
 		return
 	}
+	sc.bopts = bopts
 	bopts.queryCtx = sc.ctx
 	bopts.subEval = &sc.subEval
 	bopts.patEval = &sc.patEval
 	sc.subEval.bind(params, bopts)
 	sc.patEval.bind(params, &sc.subEval)
+}
+
+// releaseReads gives back the nodes that the statement keeps. The last expression to read one
+// can stand in an updating clause, which has no operator that does it at its Close.
+func (sc *writeEvalScaffold) releaseReads() {
+	if sc.bopts == nil {
+		return
+	}
+	if reads, ok := sc.bopts.nodeResolver.(*nodeReads); ok {
+		reads.ReleaseReads()
+	}
 }

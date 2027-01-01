@@ -15,11 +15,11 @@ scale = tiny
 workers = sweep(w: 1, 8, 64, 256, 1024)
 ---
 ResetSystem(erase: true)
-CypherEngine(plancache: "cold", csrpaircache: "on")
+CypherEngine(plancache: "cold")
 CypherQueries(width: 1, reps: 1)
 { "Cold" { CypherQueryCold } : * }
 ResetSystem(erase: true)
-CypherEngine(plancache: "warm", csrpaircache: "on")
+CypherEngine(plancache: "warm")
 { "Level"
   CypherQueries
   { "Warm" [ { CypherQuery } : * ] : ${workers} }

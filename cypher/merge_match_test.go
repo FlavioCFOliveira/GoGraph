@@ -16,15 +16,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestMerge_TwiceIsIdempotent verifies that calling MERGE twice with the
 // same pattern leaves exactly one node in the graph.
 func TestMerge_TwiceIsIdempotent(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -39,7 +38,7 @@ func TestMerge_TwiceIsIdempotent(t *testing.T) {
 // assignment is applied.
 func TestMerge_OnMatchSet(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -60,7 +59,7 @@ func TestMerge_OnMatchSet(t *testing.T) {
 // via assertCount: the created node is visible after MERGE ON CREATE SET.
 func TestMerge_OnCreateSetProperty(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -75,7 +74,7 @@ func TestMerge_OnCreateSetProperty(t *testing.T) {
 // MERGE matches the entire pattern, not a primary-key subset.
 func TestMerge_PartialPropertyMatchCreatesNew(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

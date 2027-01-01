@@ -23,6 +23,7 @@ import (
 )
 
 func TestEngine_GlobalMemoryBudget_AggregateCeilingAndRelease(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes   = 5
 		blobLen = 4096      // per-row estimate ≈ 16 + 4096 ≈ 4.1 KiB
@@ -101,6 +102,7 @@ func TestEngine_GlobalMemoryBudget_AggregateCeilingAndRelease(t *testing.T) {
 // worth pinning, is the other direction: the finite default must be generous
 // enough that ordinary overlapping results are never refused.
 func TestEngine_GlobalMemoryBudget_DefaultAdmitsLegitimateOverlap(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes   = 5
 		blobLen = 4096

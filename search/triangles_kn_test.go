@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -27,11 +27,12 @@ func TestCountTriangles_Kn(t *testing.T) {
 			t.Parallel()
 
 			g, err := shapegen.Complete(n, false).Build(adjlist.Config{})
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			a := g.AdjList()
-			c := csr.BuildFromAdjList(a).BuildSymmetric()
+			a := lpgtest.Project(t, g)
+			c := a.CSR.BuildSymmetric()
 
 			total, perNode := CountTriangles(c)
 
@@ -43,7 +44,7 @@ func TestCountTriangles_Kn(t *testing.T) {
 
 			// Each vertex is in C(n-1, 2) = (n-1)*(n-2)/2 triangles.
 			wantPerNode := int64(n-1) * int64(n-2) / 2
-			m := a.Mapper()
+			m := a
 			for i := 0; i < n; i++ {
 				id, ok := m.Lookup(i)
 				if !ok {

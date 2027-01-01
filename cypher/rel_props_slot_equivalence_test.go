@@ -29,8 +29,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // slotEquivNodes is the node count: few nodes, so most pairs hold parallel
@@ -266,7 +265,7 @@ func TestRelPropsSlotEquivalence_3137(t *testing.T) {
 			eng  func(t *testing.T) *cypher.Engine
 		}{
 			{"memory", func(t *testing.T) *cypher.Engine {
-				eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+				eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 				for _, q := range queries {
 					mustRunWrite(t, eng, q)
 				}

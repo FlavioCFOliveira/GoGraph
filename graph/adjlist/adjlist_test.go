@@ -1,13 +1,10 @@
 package adjlist
 
 import (
-	"context"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"testing"
-
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 )
 
 func collectNeighbours[N comparable, W any](a *AdjList[N, W], src N) []N {
@@ -126,28 +123,6 @@ func TestAdjList_RemoveEdge_Unknown(t *testing.T) {
 	must(t).E(a.RemoveEdge("a", "a")) // never inserted self-loop
 	if !a.HasEdge("a", "b") {
 		t.Fatalf("unrelated RemoveEdge calls must not affect existing edges")
-	}
-}
-
-func TestAdjList_Compact(t *testing.T) {
-	t.Parallel()
-	a := New[string, int](Config{})
-	for i := 0; i < 8; i++ {
-		mustAddEdge(t, a, "a", "b", i)
-	}
-	mustAddEdge(t, a, "a", "c", 100)
-	for i := 0; i < 8; i++ { // every parallel a->b edge
-		must(t).E(a.RemoveEdge("a", "b"))
-	}
-	a.Compact(context.Background())
-	if a.HasEdge("a", "b") {
-		t.Fatalf("removed edge must remain removed after Compact")
-	}
-	if !a.HasEdge("a", "c") {
-		t.Fatalf("Compact removed an unrelated edge")
-	}
-	if got := a.Size(); got != 1 {
-		t.Fatalf("Size = %d, want 1", got)
 	}
 }
 
@@ -309,46 +284,6 @@ func BenchmarkAdjList_HasEdge_HotCache(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = a.HasEdge(probesS[i], probesD[i])
 	}
-}
-
-// BenchmarkAdjList_ExistenceCheck compares the two edge-existence checks on the
-// HotCache graph (rmp #2140): HasEdge, keyed by the caller's node keys, pays two
-// Mapper lookups before its scan; HasEdgeByID, keyed by NodeIDs, does not. Both
-// sub-benchmarks probe the same pairs, so `benchstat -col /api` isolates the
-// lookup preamble.
-func BenchmarkAdjList_ExistenceCheck(b *testing.B) {
-	a := New[uint32, struct{}](Config{})
-	const universe = 1 << 10 // 1024 nodes
-	const fill = 1 << 13     // 8192 edges (avg degree 8)
-	for i := 0; i < universe; i++ {
-		mustAddNode(b, a, uint32(i))
-	}
-	r := rand.New(rand.NewPCG(7, 1)) //nolint:gosec // deterministic benchmark RNG
-	for i := 0; i < fill; i++ {
-		mustAddEdge(b, a, uint32(r.IntN(universe)), uint32(r.IntN(universe)), struct{}{})
-	}
-	const probes = 1 << 12
-	keysS, keysD := make([]uint32, probes), make([]uint32, probes)
-	idsS, idsD := make([]graph.NodeID, probes), make([]graph.NodeID, probes)
-	for i := range probes {
-		keysS[i], keysD[i] = uint32(r.IntN(universe)), uint32(r.IntN(universe))
-		idsS[i], _ = a.Mapper().Lookup(keysS[i])
-		idsD[i], _ = a.Mapper().Lookup(keysD[i])
-	}
-	var sink bool
-	b.Run("api=HasEdge", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; b.Loop(); i++ {
-			sink = a.HasEdge(keysS[i&(probes-1)], keysD[i&(probes-1)])
-		}
-	})
-	b.Run("api=HasEdgeByID", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; b.Loop(); i++ {
-			sink = a.HasEdgeByID(idsS[i&(probes-1)], idsD[i&(probes-1)])
-		}
-	})
-	_ = sink
 }
 
 // BenchmarkAdjList_AddEdge_HotCache measures AddEdge throughput on a

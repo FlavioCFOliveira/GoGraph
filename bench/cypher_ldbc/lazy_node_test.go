@@ -18,9 +18,9 @@ import (
 	"log"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -35,11 +35,11 @@ var propBenchGraph *lpg.Graph[string, float64]
 // nodes, each labelled Person and carrying eight string/int properties. The
 // many-properties-per-node shape is what makes the eager full-property-map copy
 // expensive in the baseline, so the scalar-projection win is observable.
-func lazyPropGraph() *lpg.Graph[string, float64] {
+func lazyPropGraph(tb testing.TB) *lpg.Graph[string, float64] {
 	if propBenchGraph != nil {
 		return propBenchGraph
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.SharedStringGraph(tb) // cached across tests; closed by TestMain
 	for i := 0; i < propSeedSize; i++ {
 		key := fmt.Sprintf("p%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -64,7 +64,6 @@ func lazyPropGraph() *lpg.Graph[string, float64] {
 			}
 		}
 	}
-	g.SetIndexManager(index.NewManager())
 	propBenchGraph = g
 	return g
 }
@@ -73,7 +72,7 @@ func lazyPropGraph() *lpg.Graph[string, float64] {
 // fully draining every result so the projection/filter closures execute per row.
 func runLazyQuery(b *testing.B, query string) {
 	b.Helper()
-	g := lazyPropGraph()
+	g := lazyPropGraph(b)
 	engine := cypher.NewEngine(g)
 	ctx := context.Background()
 

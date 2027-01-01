@@ -32,9 +32,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/anomaly"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // accounts is the fixture size. Small on purpose: the point is contention, and
@@ -65,7 +64,7 @@ type bank struct {
 
 func newBank(tb testing.TB, rec *anomaly.Recorder, atomicRead bool) *bank {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	b := &bank{eng: cypher.NewEngine(g), rec: rec, atomicRead: atomicRead}
 	b.verSeq.Store(100)
 	for i := range accounts {
@@ -162,7 +161,7 @@ func (b *bank) transfer(ctx context.Context, sh *anomaly.Shard, i, j, amount int
 	id := anomaly.TxID(b.txSeq.Add(1))
 	if cerr := tx.Commit(); cerr != nil {
 		sh.Record(anomaly.Txn{ID: id, Start: start, Aborted: true, Ops: ops})
-		//nolint:nilerr // a refused commit is recorded as anomaly.Txn{Aborted:true}, which arms the G1a dirty-read check at internal/anomaly/dsg.go:157
+		//nolint:nilerr // a refused commit is recorded as anomaly.Txn{Aborted:true}, which arms the G1a dirty-read check of BuildDSG (internal/anomaly/dsg.go)
 		return nil // a refused write is the engine working, not a failure
 	}
 	sh.Record(anomaly.Txn{ID: id, Start: start, Commit: b.tick(), Ops: ops})
@@ -355,10 +354,8 @@ func TestDefectiveBuildIsDetectedAndNamed(t *testing.T) {
 		t.Fatal("the injected defect never manifested, so this negative control established nothing; " +
 			"it must not be read as evidence that the checker works")
 	}
-	// Truncation is NOT fatal here, and the asymmetry is the point: a bounded
-	// search cannot establish cleanliness, but every cycle it did report exists.
-	// This test expects violations, so it may trust them. The healthy and #2336
-	// tests conclude the opposite and therefore treat truncation as fatal.
+	// Truncation is NOT fatal: every cycle reported exists, and the verdict does
+	// not rest on the enumeration it bounds.
 	if rep.Truncated {
 		t.Logf("the cycle search was truncated; the violations below are still real, " +
 			"there are simply more of them than were enumerated")

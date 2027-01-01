@@ -69,9 +69,8 @@ type NodeByIndexSeek struct {
 	// pattern (n:Person) whose labels(n) was the EMPTY LIST — one row contradicting
 	// itself.
 	//
-	// The label scan has never had this problem: it resolves through
-	// LabelBitmapAsOf, which filters the over-reporting bitmap against the reader's
-	// snapshot. This predicate is how the seek path gets the same guarantee, and the
+	// The label scan has never had this problem: it resolves the label at the
+	// reader's snapshot. This predicate is how the seek path gets the same guarantee, and the
 	// planner DECLINES the rewrite altogether when it cannot supply one — an
 	// unverifiable rewrite must not become a silent wrong answer.
 	admit func(nodeID uint64) bool
@@ -127,7 +126,7 @@ func NewNodeByIndexSeekAtSnapshot(idx HashLookup, seekValue expr.Value, residual
 // inline idbuf, so a seek allocates nothing after the buffer is established.
 func (op *NodeByIndexSeek) Init(ctx context.Context) error {
 	op.ctx = ctx
-	ids, err := op.idx.LookupAppend(op.seek, op.idbuf[:0])
+	ids, err := lookupAppend(ctx, op.idx, op.seek, op.idbuf[:0])
 	if err != nil {
 		return err
 	}

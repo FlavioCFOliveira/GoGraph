@@ -52,6 +52,11 @@ func DefaultSpec() Spec {
 // Generate streams the RMAT edges into the supplied bulk.Loader.
 // Returns the number of vertices and edges produced.
 //
+// Generate stops at the first edge the loader refuses (for example
+// [bulk.ErrTooManyRows] when [bulk.Options.MaxRows] is below
+// EdgeFactor * 2^Scale) and returns that error wrapped; edges then
+// counts the edges the loader accepted before the refusal.
+//
 // The picker delegates to [shapegen.RMATPick] so this bench shares
 // its quadrant-split semantics with the catalogue generator. The
 // caller-supplied (A, B, C, D) are rounded to the nearest integer
@@ -62,7 +67,7 @@ func DefaultSpec() Spec {
 // the v1 API.
 //
 //nolint:gosec // G404: math/rand/v2 is the pinned PRNG for benchmark determinism.
-func Generate(spec Spec, loader *bulk.Loader) (vertices, edges uint64) {
+func Generate(spec Spec, loader *bulk.Loader) (vertices, edges uint64, err error) {
 	if spec.A == 0 && spec.B == 0 && spec.C == 0 && spec.D == 0 {
 		spec.A, spec.B, spec.C, spec.D = 0.57, 0.19, 0.19, 0.05
 	}
@@ -77,9 +82,11 @@ func Generate(spec Spec, loader *bulk.Loader) (vertices, edges uint64) {
 	r := rand.New(rand.NewPCG(spec.Seed, 0xA5A5A5A5A5A5A5A5))
 	for i := uint64(0); i < m; i++ {
 		src, dst := shapegen.RMATPick(r, n, a, ab, abc)
-		_ = loader.Add(bulk.Edge{Src: itoa(src), Dst: itoa(dst), Weight: 1})
+		if err := loader.Add(bulk.Edge{Src: itoa(src), Dst: itoa(dst), Weight: 1}); err != nil {
+			return n, i, fmt.Errorf("bench/rmat: add edge %d of %d: %w", i, m, err)
+		}
 	}
-	return n, m
+	return n, m, nil
 }
 
 // percentsFromSpec rounds (A, B, C, D) to integer percents in

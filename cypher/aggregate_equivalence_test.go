@@ -8,7 +8,7 @@ package cypher_test
 //   #1759  sum() over an empty / all-NULL input must return integer 0, not NULL.
 //
 // These drive the real aggregate path through Engine.Run (the bug lived in the
-// distinctAggregator wrapper and SumAgg.Result, not in the standalone DISTINCT
+// distinctAggregator wrapper and the Result of sum(), not in the standalone DISTINCT
 // operator that the cypher/exec unit tests exercise).
 //
 // Also gates the 2026-07-02 production-readiness audit finding F2:
@@ -24,13 +24,12 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func newAggEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	return cypher.NewEngine(g)
 }
 
@@ -219,12 +218,9 @@ func TestUnion_IntFloat_Equivalence(t *testing.T) {
 	}
 }
 
-// #1868 (F2 follow-up) — count(DISTINCT …) must collapse a NodeValue and an
-// IntegerValue carrying its raw ID into one equivalence class, exactly as
-// F2 fixed for Integer/Float. This is the audit's exact repro: `n` (a
-// NodeValue after WITH re-binds it) and `id(n)` (an IntegerValue) refer to
-// the same node, so NodeValue.Equal already treats them as equal — the bug
-// was EquivalentHash disagreeing and hiding that equality from DISTINCT.
+// A node and the integer equal to its id are values of different types, so they
+// are not equivalent (CIP2016-06-14) and count(DISTINCT …) keeps both (rmp #3783,
+// which reverses the reading of #1868).
 func TestAggDistinct_NodeInteger_Equivalence(t *testing.T) {
 	t.Parallel()
 	eng := newAggEngine(t)
@@ -234,8 +230,8 @@ func TestAggDistinct_NodeInteger_Equivalence(t *testing.T) {
 	if !ok {
 		t.Fatalf("c: want IntegerValue, got %T (%v)", row["c"], row["c"])
 	}
-	if int64(got) != 1 {
-		t.Errorf("count(DISTINCT n, id(n)) = %d, want 1 (n and id(n) refer to the same node)", int64(got))
+	if int64(got) != 2 {
+		t.Errorf("count(DISTINCT n, id(n)) = %d, want 2 (a node and an integer)", int64(got))
 	}
 }
 

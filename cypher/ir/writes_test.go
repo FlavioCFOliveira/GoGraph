@@ -186,9 +186,9 @@ func Test_Writes_Merge_BothActions(t *testing.T) {
 	}
 	plan := mustFromAST(t, q)
 
-	m, ok := plan.(*ir.Merge)
-	if !ok {
-		t.Fatalf("expected *ir.Merge, got %T", plan)
+	actions, m := mergeWithItems(t, plan)
+	if actions.OnCreate == nil || actions.OnMatch == nil {
+		t.Errorf("plans of the items: ON CREATE %v, ON MATCH %v, want both", actions.OnCreate, actions.OnMatch)
 	}
 	if len(m.OnCreate) != 1 {
 		t.Errorf("OnCreate = %v, want 1 item", m.OnCreate)
@@ -434,4 +434,18 @@ func Test_Writes_Merge_BoundVars(t *testing.T) {
 	if !containsAll(m.BoundVars, "n") {
 		t.Errorf("BoundVars = %v, want to contain n", m.BoundVars)
 	}
+}
+
+// mergeWithItems returns the MERGE of plan and the plan of its items above it.
+func mergeWithItems(t *testing.T, plan ir.LogicalPlan) (*ir.MergeActions, *ir.Merge) {
+	t.Helper()
+	actions, ok := plan.(*ir.MergeActions)
+	if !ok {
+		t.Fatalf("expected *ir.MergeActions, got %T", plan)
+	}
+	m, ok := actions.Merge.(*ir.Merge)
+	if !ok {
+		t.Fatalf("expected *ir.Merge below it, got %T", actions.Merge)
+	}
+	return actions, m
 }

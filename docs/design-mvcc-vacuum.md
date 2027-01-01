@@ -1,5 +1,7 @@
 # Design: the MVCC background vacuum
 
+> **Historical (rmp task 3495, 2026-12-16).** This document records the background vacuum of the in-memory engine (`graph/lpg/mvcc_vacuum.go`, `mvcc_gc.go`), which sprint 382 removed (D642). It does not describe the current code. The paged engine reclaims history by undo purge: [`storage-format-v1.md`](storage-format-v1.md) §15.6 and [`persistence.md`](persistence.md) §5.5.
+
 **Task rmp #2308 (MVCC C2)** · sprint 334 · audit finding E11 / §6.4 of
 [`audit-mvcc-sole-cc-2026-08-02.md`](audit-mvcc-sole-cc-2026-08-02.md) · 2026-08-04
 

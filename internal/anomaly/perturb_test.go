@@ -163,8 +163,8 @@ func TestClassifyTheStanding2336Sighting(t *testing.T) {
 	t.Logf("domain invariant (the pre-existing evidence): %d torn totals", b.torn.Load())
 	t.Logf("phenomenon checker (the new evidence): %s", oneLine(rep))
 
-	if rep.Truncated {
-		t.Fatalf("the cycle search was truncated, so this attempt is INCONCLUSIVE and must not be "+
+	if rep.Undecided {
+		t.Fatalf("the cycle search is undecided, so this attempt is INCONCLUSIVE and must not be "+
 			"recorded as a clean result:\n%s", rep)
 	}
 	if !rep.Clean() {
@@ -181,8 +181,8 @@ func TestClassifyTheStanding2336Sighting(t *testing.T) {
 
 // oneLine renders a report's verdict compactly for a log line.
 func oneLine(r *anomaly.Report) string {
-	if r.Truncated {
-		return "INCONCLUSIVE (cycle search truncated)"
+	if r.Undecided {
+		return "INCONCLUSIVE"
 	}
 	if len(r.Violations) == 0 {
 		if len(r.Permitted) > 0 {

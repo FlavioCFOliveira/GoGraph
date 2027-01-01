@@ -33,6 +33,29 @@ func TestCompare(t *testing.T) {
 	}
 }
 
+// TestSumOverflow: only the known difference in a sum of integers is left out.
+func TestSumOverflow(t *testing.T) {
+	t.Parallel()
+	const sum = "MATCH (n) RETURN sum(n.p) AS s"
+	ok := func(rows ...string) target.Outcome { return target.Outcome{Columns: []string{"s"}, Rows: rows} }
+	over := target.Outcome{Err: errors.New("eval: ArithmeticOverflow: sum() result exceeds Int64 range")}
+	for _, c := range []struct {
+		name, stmt string
+		ref, gg    target.Outcome
+		want       bool
+	}{
+		{"error of the sum", sum, ok("9.22337203685478e+18"), over, true},
+		{"exact integer", sum, ok("[9.22337203685477e+18]"), ok("[9223372036854774712]"), true},
+		{"another value", sum, ok("9.22337203685477e+18"), ok("9123372036854774712"), false},
+		{"another error", sum, ok("1"), target.Outcome{Err: errors.New("ArithmeticOverflow: integer overflow")}, false},
+		{"no sum", "RETURN 1 AS s", ok("1.0"), ok("1"), false},
+	} {
+		if got := sumOverflow(Compare(c.ref, c.gg), c.stmt, c.ref, c.gg); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 // ggRef makes a GoGraph adapter the reference, with an empty snapshot.
 type ggRef struct{ *target.GoGraph }
 
@@ -56,7 +79,14 @@ func campaign() Config {
 // execute statements and report no divergence. Not parallel: the generator's
 // configuration is a package variable.
 func TestRun_SelfComparisonAgrees(t *testing.T) {
-	ref, gg := target.NewGoGraph(), target.NewGoGraph()
+	ref, err := target.NewGoGraph()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gg, err := target.NewGoGraph()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer func() { _ = ref.Close(); _ = gg.Close() }()
 	rep, err := Run(context.Background(), campaign(), ggRef{ref}, gg)
 	if err != nil {

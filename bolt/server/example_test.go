@@ -12,7 +12,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
@@ -28,7 +28,17 @@ import (
 // asserts the deterministic query result rather than any wire-level output.
 func ExampleServer_Serve() {
 	// Engine over an empty in-memory labelled property graph.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("new graph:", err)
+		return
+	}
+	// The graph is closed last, after Serve has drained every connection.
+	defer func() {
+		if err := g.Close(); err != nil {
+			fmt.Println("close graph:", err)
+		}
+	}()
 	eng := cypher.NewEngine(g)
 
 	// The explicit NoAuthHandler{} value is the opt-in that lets this example

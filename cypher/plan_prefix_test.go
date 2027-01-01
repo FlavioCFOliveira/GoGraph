@@ -18,15 +18,15 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newPrefixGraph builds a small labelled graph: n0..n(count-1), each :Person
 // with an age property, joined in a chain by :KNOWS.
 func newPrefixGraph(t *testing.T, count int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range count {
 		key := fmt.Sprintf("p%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -41,11 +41,8 @@ func newPrefixGraph(t *testing.T, count int) *lpg.Graph[string, float64] {
 	}
 	for i := 1; i < count; i++ {
 		src, dst := fmt.Sprintf("p%d", i-1), fmt.Sprintf("p%d", i)
-		if err := g.AddEdge(src, dst, 1); err != nil {
+		if err := g.AddEdgeLabeled(src, dst, 1, "KNOWS"); err != nil {
 			t.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel(src, dst, "KNOWS"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g
@@ -352,7 +349,7 @@ func TestPlanPrefix_ProfileRefusesWritingStatement(t *testing.T) {
 	if tree == nil || tree.Name != "CreateNode" || tree.Rows != 1 || !tree.Profiled {
 		t.Errorf("want a measured CreateNode root with rows=1, got %+v", tree)
 	}
-	if c := g.LiveOrder(); c != 4 {
+	if c := lpgtest.Order(t, g); c != 4 {
 		t.Errorf("the profiled CREATE left %d nodes, want exactly 4 (3 seeded + 1)", c)
 	}
 }
@@ -365,7 +362,7 @@ func TestPlanPrefix_ProfileRefusesWritingStatement(t *testing.T) {
 func TestPlanPrefix_IdentifiersSurviveTokenisation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}

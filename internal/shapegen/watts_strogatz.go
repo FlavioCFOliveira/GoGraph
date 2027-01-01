@@ -82,7 +82,7 @@ import (
 // exact same semantics across families.
 type wattsStrogatzBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -95,7 +95,18 @@ func (s wattsStrogatzBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s wattsStrogatzBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return materialise(s.build, nil, cfg)
+}
+
+// buildWith is [wattsStrogatzBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s wattsStrogatzBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s wattsStrogatzBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // WattsStrogatz returns a Shape that builds a Watts-Strogatz
@@ -205,8 +216,11 @@ func WattsStrogatz(n, k, betaPercent int, seed uint64) Shape[int, int64] {
 			{Name: "k", Min: 2, Max: 50, Default: 4},
 			{Name: "beta", Min: 0, Max: 100, Default: 10},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildWattsStrogatz(g, n, k, betaPercent, seed)
 		},
 	}
@@ -234,7 +248,7 @@ func WattsStrogatz(n, k, betaPercent int, seed uint64) Shape[int, int64] {
 // pure function of the (n, k, betaPercent, seed) tuple.
 //
 //nolint:gosec // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see WattsStrogatz godoc.
-func buildWattsStrogatz(g *lpg.Graph[int, int64], n, k, betaPercent int, seed uint64) error {
+func buildWattsStrogatz(g *recorder[int, int64], n, k, betaPercent int, seed uint64) error {
 	err := addNodesRange(g, n)
 	// Per-node neighbour sets: neigh[v] is the set of current
 	// undirected neighbours of v. Edges are stored on both endpoints

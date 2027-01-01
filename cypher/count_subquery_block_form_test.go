@@ -65,8 +65,8 @@ func TestBlockFormNormalisation_ReachesTheAdjacencyRewrites(t *testing.T) {
 	// Pin the fixture with an enumerating form, so a wrong hand-computed value
 	// below is caught here as a broken assumption rather than blamed on the
 	// normalisation. n3's out-edges are n4 (:K), n5 (:M), n6 (:K); of those only
-	// n6 carries :Q.
-	if got := degreeRun(t, on, "MATCH (a:P {id: 3}) RETURN [(a)-[:K]->(b) | b.id]"); got[0] != "[4, 6]\x1f" {
+	// n6 carries :Q. The targets are sorted: adjacency order is unspecified.
+	if got := degreeRun(t, on, "MATCH (a:P {id: 3}) UNWIND [(a)-[:K]->(b) | b.id] AS i WITH i ORDER BY i RETURN collect(i)"); got[0] != "[4, 6]\x1f" {
 		t.Fatalf("fixture assumption broken: n3's :K targets are %v, want [4, 6]", got)
 	}
 	if got := degreeRun(t, on, "MATCH (a:P {id: 3}) RETURN [(a)-[:K]->(b:Q) | b.id]"); got[0] != "[6]\x1f" {

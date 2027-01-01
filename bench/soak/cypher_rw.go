@@ -24,9 +24,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // Flags defined here so main() can reference *flagCypherMode.
@@ -44,13 +44,18 @@ func runCypherRW(ctx context.Context, outDir string) {
 	log.Printf("cypher-rw: start readers=%d write-pct=%d sample-interval=%v duration=%v",
 		*flagConcurrent, *flagCypherWritePct, *flagSampleN, *flagDuration)
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g, err := fixture.NewStringGraph(ctx)
+	if err != nil {
+		log.Fatalf("cypher-rw: open paged graph: %v", err)
+	}
 	// Seed with a handful of nodes so the initial MATCH scan is non-trivial.
 	for i := range 32 {
 		if err := g.AddNode(fmt.Sprintf("seed_%d", i)); err != nil {
+			_ = g.Close() // log.Fatalf runs no deferred call; the store holds nothing durable
 			log.Fatalf("cypher-rw: seed AddNode: %v", err)
 		}
 	}
+	defer g.Close() //nolint:errcheck // soak exit path; the in-memory store holds nothing durable
 
 	eng := cypher.NewEngine(g)
 	var writeMu sync.Mutex // single-writer contract

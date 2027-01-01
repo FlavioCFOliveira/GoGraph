@@ -3,9 +3,10 @@ package portalbase
 import (
 	"context"
 	"fmt"
+	"slices"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
@@ -17,43 +18,66 @@ func (discardSink) node(string, string, []prop) error         { return nil }
 func (discardSink) setProps(string, []prop) error             { return nil }
 func (discardSink) edge(string, string, string, []prop) error { return nil }
 
-// bulkSink writes a load into a bulkimport.Builder: the bulk path, whose
-// graph is published as the store's snapshot in one atomic rename.
+// bulkSink collects a load as fixture records for the paged bulk builder
+// (fixture.Publish, store/bulk.Build): the bulk path, whose store is created
+// complete or not at all. A repeated node key merges into the first record
+// (labels and properties), as the load's setProps calls require.
 //
 // Not safe for concurrent use.
 type bulkSink struct {
-	b      *bulkimport.Builder[float64]
-	props  map[string]lpg.PropertyValue
-	labels [1]string
+	nodes []fixture.Node
+	edges []fixture.Edge
+	index map[string]int // node key -> position in nodes
 }
 
 func newBulkSink(expectNodes int) *bulkSink {
-	return &bulkSink{
-		// Portal BASE relationships carry no weight (rmp #3308).
-		b:     bulkimport.New[float64](bulkimport.Options{ExpectNodes: expectNodes, Weightless: true}),
-		props: make(map[string]lpg.PropertyValue, 48),
-	}
+	return &bulkSink{nodes: make([]fixture.Node, 0, expectNodes), index: make(map[string]int, expectNodes)}
 }
 
-func (s *bulkSink) fill(ps []prop) map[string]lpg.PropertyValue {
-	clear(s.props)
+// props copies ps into a new property map (the records outlive the call).
+func props(ps []prop) map[string]lpg.PropertyValue {
+	m := make(map[string]lpg.PropertyValue, len(ps))
 	for i := range ps {
-		s.props[ps[i].key] = ps[i].v.lpg()
+		m[ps[i].key] = ps[i].v.lpg()
 	}
-	return s.props
+	return m
+}
+
+// merge adds label (when not empty) and ps to node id, creating it when new.
+func (s *bulkSink) merge(id, label string, ps []prop) {
+	i, ok := s.index[id]
+	if !ok {
+		s.index[id] = len(s.nodes)
+		n := fixture.Node{Key: id, Properties: props(ps)}
+		if label != "" {
+			n.Labels = []string{label}
+		}
+		s.nodes = append(s.nodes, n)
+		return
+	}
+	n := &s.nodes[i]
+	if label != "" && !slices.Contains(n.Labels, label) {
+		n.Labels = append(n.Labels, label)
+	}
+	for j := range ps {
+		n.Properties[ps[j].key] = ps[j].v.lpg()
+	}
 }
 
 func (s *bulkSink) node(id, label string, ps []prop) error {
-	s.labels[0] = label
-	return s.b.AddNode(bulkimport.Node{Key: id, Labels: s.labels[:], Properties: s.fill(ps)})
+	s.merge(id, label, ps)
+	return nil
 }
 
 func (s *bulkSink) setProps(id string, ps []prop) error {
-	return s.b.AddNode(bulkimport.Node{Key: id, Properties: s.fill(ps)})
+	s.merge(id, "", ps)
+	return nil
 }
 
 func (s *bulkSink) edge(src, dst, typ string, ps []prop) error {
-	return s.b.AddEdge(bulkimport.Edge[float64]{Src: src, Dst: dst, Type: typ, Properties: s.fill(ps)})
+	// Portal BASE relationships carry no weight (rmp #3308): weight 0.
+	s.edges = append(s.edges, fixture.Edge{Src: src, Dst: dst, Type: typ, Properties: props(ps)})
+	return nil
 }
 
 // txnSink writes a load through the transactional write path of an opened
@@ -65,8 +89,8 @@ func (s *bulkSink) edge(src, dst, typ string, ps []prop) error {
 type txnSink struct {
 	ctx     context.Context //nolint:containedctx // the sink lives for one load call; ctx is that call's context
 	st      *txn.Store[string, float64]
-	g       *lpg.Graph[string, float64]
 	tx      *txn.Tx[string, float64]
+	handle  uint64 // last edge handle minted for an OpAddEdgeH
 	ops     int
 	batch   int
 	commits int64
@@ -77,7 +101,7 @@ func newTxnSink(ctx context.Context, st *txn.Store[string, float64], batch int) 
 	if err != nil {
 		return nil, err
 	}
-	return &txnSink{ctx: ctx, st: st, g: st.Graph(), tx: tx, batch: batch}, nil
+	return &txnSink{ctx: ctx, st: st, tx: tx, batch: batch}, nil
 }
 
 func (s *txnSink) maybeCommit() error {
@@ -136,7 +160,10 @@ func (s *txnSink) setProps(id string, ps []prop) error {
 }
 
 func (s *txnSink) edge(src, dst, typ string, ps []prop) error {
-	h := s.g.NextEdgeHandle()
+	// A handle names the relationship within the transaction's op buffer
+	// only (store/txn/pagedcommit): a sink-local counter keeps it unique.
+	s.handle++
+	h := s.handle
 	if err := s.tx.AddEdgeWithHandle(src, dst, 0, h); err != nil {
 		return err
 	}

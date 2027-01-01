@@ -25,8 +25,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // secBoltCappedSession builds an authenticated session over an engine capped at
@@ -36,7 +35,7 @@ import (
 // (mirroring e2e_result_cap_test.go) and needs no seeded data.
 func secBoltCappedSession(t *testing.T, maxRows int64) *Session {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: maxRows})
 
 	sess := newSession(eng, NoAuthHandler{}, "")

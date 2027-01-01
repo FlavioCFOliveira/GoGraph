@@ -63,7 +63,7 @@ import (
 // across families.
 type barabasiAlbertBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -76,7 +76,18 @@ func (s barabasiAlbertBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s barabasiAlbertBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return materialise(s.build, nil, cfg)
+}
+
+// buildWith is [barabasiAlbertBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s barabasiAlbertBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s barabasiAlbertBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // BarabasiAlbert returns a Shape that builds a Barabási-Albert
@@ -160,8 +171,11 @@ func BarabasiAlbert(n int, m0 int, seed uint64) Shape[int, int64] {
 			{Name: "n", Min: 2, Max: 100_000, Default: 50},
 			{Name: "m0", Min: 1, Max: 50, Default: 3},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildBarabasiAlbert(g, n, m0, seed)
 		},
 	}
@@ -186,7 +200,7 @@ func BarabasiAlbert(n int, m0 int, seed uint64) Shape[int, int64] {
 // any change to the rejection-set representation.
 //
 //nolint:gosec // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see BarabasiAlbert godoc.
-func buildBarabasiAlbert(g *lpg.Graph[int, int64], n, m0 int, seed uint64) error {
+func buildBarabasiAlbert(g *recorder[int, int64], n, m0 int, seed uint64) error {
 	err := addNodesRange(g, n)
 	// deg[v] is the current undirected degree of node v. The slice
 	// is sized to n so the cumulative-sum build at step i can stop
@@ -256,7 +270,7 @@ func buildBarabasiAlbert(g *lpg.Graph[int, int64], n, m0 int, seed uint64) error
 //
 // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see BarabasiAlbert godoc.
 func barabasiAlbertStep(
-	g *lpg.Graph[int, int64],
+	g *recorder[int, int64],
 	deg, cumDeg, targets []int,
 	chosen map[int]struct{},
 	i, m0 int,

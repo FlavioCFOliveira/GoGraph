@@ -11,8 +11,7 @@ package graphml_test
 // declarations (schema has no proportional graph output, so a <key/> flood is
 // the one element that could grow unbounded without a cap).
 //
-// These tests pin both defences: the <key> cap rejects a schema flood
-// deterministically, and a large <node>/<edge> flood streams into the graph
+// TestKeyFlood_4062 pins the <key> cap. These tests pin the rest: a large <node>/<edge> flood streams into the graph
 // with allocation bounded to O(output) rather than the old ~2x (DOM + graph).
 
 import (
@@ -25,34 +24,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
 )
 
-// TestSec_IO_GraphMLKeyFloodRejected builds a document declaring more than the
-// <key> cap (65536) and requires both readers to reject it with ErrTooManyKeys
-// before the old DOM would have retained one struct per <key>.
-func TestSec_IO_GraphMLKeyFloodRejected(t *testing.T) {
-	t.Parallel()
-	const keys = 70000 // > maxKeyDecls (1<<16 = 65536)
-	var b strings.Builder
-	b.WriteString(`<?xml version="1.0"?><graphml>`)
-	for i := 0; i < keys; i++ {
-		b.WriteString(`<key id="k`)
-		b.WriteString(strconv.Itoa(i))
-		b.WriteString(`" for="node" attr.name="a`)
-		b.WriteString(strconv.Itoa(i))
-		b.WriteString(`" attr.type="string"/>`)
-	}
-	b.WriteString(`<graph edgedefault="directed"></graph></graphml>`)
-	doc := b.String()
-
-	// Disable the byte cap (0) so the KEY cap — not ErrInputTooLarge — is the
-	// guard under test.
-	if _, _, err := graphml.ReadIntoCappedCtx(context.Background(), strings.NewReader(doc), 0); !errors.Is(err, graphml.ErrTooManyKeys) {
-		t.Fatalf("ReadInto key flood: err = %v, want ErrTooManyKeys", err)
-	}
-	if _, _, err := graphml.ReadWithPropsCappedCtx(context.Background(), strings.NewReader(doc), 0); !errors.Is(err, graphml.ErrTooManyKeys) {
-		t.Fatalf("ReadWithProps key flood: err = %v, want ErrTooManyKeys", err)
-	}
-}
-
 // TestSec_IO_GraphMLDataFloodRejected builds a single <node> (and a single
 // <edge>) carrying more than the per-element <data> cap (65536) and requires
 // the reader to reject it with ErrTooManyData. This is defence-in-depth
@@ -62,7 +33,7 @@ func TestSec_IO_GraphMLKeyFloodRejected(t *testing.T) {
 // the guard under test. #1887.
 func TestSec_IO_GraphMLDataFloodRejected(t *testing.T) {
 	t.Parallel()
-	const data = 70000 // > maxDataPerElement (1<<16 = 65536)
+	const data = 70000 // > 1<<16 = 65536, the limit of v0.19.0
 
 	buildFlood := func(elem string) string {
 		var b strings.Builder

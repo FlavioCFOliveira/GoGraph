@@ -4,8 +4,8 @@ package server_test
 // result-row cap to clients as a clean, typed FAILURE instead of materialising an
 // unbounded result set.
 //
-// The engine applies a finite MaxResultRows inside its visibility barrier during
-// materialisation (cypher.Engine.RunInTx → execUnderBarrier → Result.materialize),
+// The engine applies a finite MaxResultRows during
+// materialisation (cypher.Engine.RunInTx → Result.materialize),
 // so the cap trips and Result.Err() reports cypher.ErrResultRowsExceeded BEFORE
 // any surplus RECORD is chunked onto the wire. This test drives that path end to
 // end through the neo4j-go-driver and asserts:
@@ -28,8 +28,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j/config"
@@ -42,7 +41,7 @@ import (
 // Serve goroutine is registered via t.Cleanup.
 func startCappedServer(t *testing.T, maxRows int64) string {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: maxRows})
 	return startTestServerWithEngine(t, eng, server.Options{
 		ConnTimeout: 10 * time.Second,
@@ -158,7 +157,7 @@ func TestE2E_ResultRowCap_MappedFailure(t *testing.T) {
 // analogue of startCappedServer (#1328).
 func startByteCappedServer(t *testing.T, maxBytes int64) string {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultBytes: maxBytes})
 	return startTestServerWithEngine(t, eng, server.Options{
 		ConnTimeout: 10 * time.Second,

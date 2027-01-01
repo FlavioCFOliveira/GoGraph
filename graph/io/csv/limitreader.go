@@ -19,6 +19,7 @@ import "io"
 type limitReader struct {
 	r         io.Reader
 	remaining int64 // bytes still permitted before the cap is exceeded
+	exceeded  bool  // the cap was exceeded: every later Read fails without reading
 }
 
 // newLimitReader returns a [limitReader] permitting up to maxBytes bytes from r.
@@ -32,17 +33,25 @@ func newLimitReader(r io.Reader, maxBytes int64) *limitReader {
 // point alongside the error.
 //
 // When the final Read call arrives after the budget is exactly consumed,
-// the underlying reader is probed once: a clean EOF passes through as
-// (0, io.EOF), while any remaining data returns (0, ErrInputTooLarge).
+// the underlying reader is probed: a clean EOF, or a failure, passes through
+// with no bytes, while any remaining data returns (0, ErrInputTooLarge).
 func (l *limitReader) Read(p []byte) (int, error) {
 	if l.remaining <= 0 {
 		// Budget exhausted: probe one byte to distinguish "fits exactly"
 		// (io.EOF → pass through) from "exceeds cap" (ErrInputTooLarge).
+		if l.exceeded {
+			// Sticky: a caller that reads again after the refusal (bufio
+			// after a Peek) must not draw another byte (rmp #3656).
+			return 0, ErrInputTooLarge
+		}
 		var probe [1]byte
 		n, err := l.r.Read(probe[:])
-		if n == 0 && err == io.EOF {
-			return 0, io.EOF
+		if n == 0 {
+			// The end of the input, or a failure of the source, which says
+			// nothing of its size.
+			return 0, err
 		}
+		l.exceeded = true
 		return 0, ErrInputTooLarge
 	}
 	if int64(len(p)) > l.remaining {

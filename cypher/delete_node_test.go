@@ -14,15 +14,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestDelete_NodeGoneAfterDelete creates a :Target node, deletes it, then
 // confirms a subsequent MATCH returns zero rows.
 func TestDelete_NodeGoneAfterDelete(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	drainRunInTx(t, eng, `CREATE (n:Target)`)
@@ -49,7 +48,7 @@ func TestDelete_NodeGoneAfterDelete(t *testing.T) {
 // it, and verifies the properties are no longer accessible.
 func TestDelete_NodeWithPropertiesGone(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	drainRunInTx(t, eng, `CREATE (n:Rich {name: "data", score: 100})`)
@@ -70,7 +69,7 @@ func TestDelete_NodeWithPropertiesGone(t *testing.T) {
 // a shared label and deletes all three in a single MATCH … DELETE.
 func TestDelete_MultipleNodesOneTransaction(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	for range 3 {

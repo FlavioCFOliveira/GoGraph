@@ -43,19 +43,22 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/isolationtest"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // memEngine builds the store-less engine: MVCC concurrency control with no
 // durability cost mixed in, which is the wiring these scenarios are about.
 func memEngine() (*isolationtest.Engine, error) {
-	g := lpg.New[string, float64](adjlist.Config{})
-	return &isolationtest.Engine{
-		Eng:   cypher.NewEngine(g),
-		Close: func() error { return nil },
-	}, nil
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		return nil, err
+	}
+	eng := cypher.NewEngine(g)
+	return &isolationtest.Engine{Eng: eng, Close: eng.Close}, nil
 }
 
 func memRunner() *isolationtest.Runner {
@@ -350,7 +353,7 @@ func TestCommitOfPoisonedTxRollsItBack(t *testing.T) {
 	)
 	r := &isolationtest.Runner{
 		NewEngine: func() (*isolationtest.Engine, error) {
-			g = lpg.New[string, float64](adjlist.Config{})
+			g = lpgtest.StringFloat64(t)
 			eng := cypher.NewEngine(g)
 			return &isolationtest.Engine{Eng: eng, Close: eng.Close}, nil
 		},
@@ -370,7 +373,8 @@ func TestCommitOfPoisonedTxRollsItBack(t *testing.T) {
 				{Name: "s1e", Query: "MATCH (n:N {name:'x'}) RETURN n.v / 0 AS boom"},
 				{Name: "s1c", Ctl: isolationtest.Commit},
 				{Name: "s1st", Label: "<writers in flight>", Hook: func(context.Context) error {
-					writers = g.MVCCStats().Write.Writers
+					pg, _ := g.Backend().(*paged.Graph[string, float64])
+					writers = pg.WriteCounts().Writers
 					return nil
 				}},
 			}},

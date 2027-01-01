@@ -7,7 +7,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // ErrNegativeEdgeAPSP is returned by [DijkstraAPSP] when the input
@@ -449,4 +452,106 @@ func bellmanFordVirtualSource[W Weight](ctx context.Context, c *csr.CSR[W], h []
 		}
 	}
 	return nil
+}
+
+// DijkstraAPSPStore is [DijkstraAPSPCtx] over the outgoing projection of the
+// paged store, built from src through filter and run under the shared budget (D11a).
+// Weights are those src.Decode decodes; the matrix is queried with store node
+// ids.
+//
+// Working state reserved before the run: the live mask (n bytes), the
+// compact index (8n bytes), the distance and reachability matrices
+// (live² · (sizeof W + 1) bytes), which the returned [APSP] keeps, and the
+// scratch of one single-source Dijkstra run.
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [DijkstraAPSPCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func DijkstraAPSPStore[W Weight](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	budget *memtrack.Account) (*APSP[W], error) {
+	var out *APSP[W]
+	err := storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, live, e := storeproj.Dims(c)
+			apspState[W](ws, n, live)
+			dijkstraScratch(ws, 1, n, e, elemSize[W](), elemSize[dijkItem[W]]())
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = DijkstraAPSPCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// JohnsonAPSPStore is [JohnsonAPSPCtx] over the outgoing projection of the
+// paged store, built from src through filter and run under the shared budget (D11a).
+// Weights are those src.Decode decodes; the matrix is queried with store node
+// ids.
+//
+// Working state reserved before the run: that of [DijkstraAPSPStore], plus
+// the Johnson potentials (n · sizeof W bytes), the reweighted arcs
+// (sizeof W bytes per arc) and the Bellman–Ford queue, flags and relaxation
+// counters.
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [JohnsonAPSPCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func JohnsonAPSPStore[W Weight](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	budget *memtrack.Account) (*APSP[W], error) {
+	var out *APSP[W]
+	err := storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, live, e := storeproj.Dims(c)
+			johnsonState[W](ws, n, live, e, 1)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = JohnsonAPSPCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// apspState declares the state every all-pairs algorithm allocates: the live
+// mask, the compact index and the live × live distance and reachability
+// matrices.
+func apspState[W Weight](ws *storeproj.WorkingSet, n, live uint64) {
+	ws.Array(n, sizeBool+sizeInt)
+	ws.Matrix(live, live, elemSize[W]()+sizeBool)
+}
+
+// johnsonState declares the state of [JohnsonAPSPCtx] and
+// [JohnsonAPSPParallelCtx] with workers concurrent Dijkstra runs: the
+// all-pairs matrices, the potentials, the reweighted arcs, the Bellman–Ford
+// circular deque (a power of two of at most 2(n+1) slots), flags and
+// counters, the source list and the Dijkstra scratch of every worker.
+func johnsonState[W Weight](ws *storeproj.WorkingSet, n, live, e, workers uint64) {
+	wSize := elemSize[W]()
+	apspState[W](ws, n, live)
+	ws.Array(n, wSize+sizeBool+sizeInt4)
+	ws.Array(e, wSize)
+	ws.Array(2*(n+1), sizeInt)
+	ws.Array(live, sizeInt)
+	dijkstraScratch(ws, workers, n, e, wSize, elemSize[dijkItem[W]]())
 }

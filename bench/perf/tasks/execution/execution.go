@@ -45,7 +45,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/durability"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/query"
 )
 
@@ -230,17 +229,18 @@ type engineState struct {
 	writes   tally
 
 	fluentOnce sync.Once
-	fluent     *query.Engine[string, float64]
+	fluent     *query.StoreEngine[string, float64]
 
 	mu       sync.Mutex
 	expected map[string]golden      // FluentQuery: Cypher-equivalent results by shape
 	goldens  map[string]*goldenFile // golden files read, by path
 }
 
-func (s *engineState) fluentEngine() *query.Engine[string, float64] {
+// fluentEngine returns the fluent engine over the fixture's paged store
+// (query.StoreEngine: token-index seeds and kernel cursors at one snapshot).
+func (s *engineState) fluentEngine() *query.StoreEngine[string, float64] {
 	s.fluentOnce.Do(func() {
-		g := s.fix.Graph()
-		s.fluent = query.New(g, csr.BuildFromAdjList(g.AdjList()))
+		s.fluent = query.NewStore(fixture.PagedOf(s.fix.Graph()))
 	})
 	return s.fluent
 }

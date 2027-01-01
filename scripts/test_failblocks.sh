@@ -54,9 +54,9 @@ ok  	github.com/FlavioCFOliveira/GoGraph/graph/lpg	31.204s
           Seed:        12648430
           Violations (1):
             - [ACID_DURABILITY] tick=0 op="commit": acked commit missing after recovery
-        Reproduce with: go run ./cmd/sim 12648430
+        Reproduce with: GOGRAPH_TEST_SEED=12648430 go test ./internal/crashinject
 FAIL
-FAIL	github.com/FlavioCFOliveira/GoGraph/internal/sim	123.4s
+FAIL	github.com/FlavioCFOliveira/GoGraph/internal/crashinject	123.4s
 ==================
 WARNING: DATA RACE
 Write at 0x00c000123456 by goroutine 12:
@@ -100,13 +100,13 @@ check "new filter keeps the --- FAIL header" \
 check "new filter keeps the violated invariant" \
   "$(contains "$NEW" 'ACID_DURABILITY')"
 check "new filter keeps the reproduction seed" \
-  "$(contains "$NEW" 'Reproduce with: go run ./cmd/sim 12648430')"
+  "$(contains "$NEW" 'Reproduce with: GOGRAPH_TEST_SEED=12648430 go test ./internal/crashinject')"
 check "new filter keeps the race frames" \
   "$(contains "$NEW" 'setNodeLabelInfo')"
 check "new filter keeps the panic goroutine dump" \
   "$(contains "$NEW" 'goroutine 42')"
 check "new filter keeps the package verdicts" \
-  "$(contains "$NEW" 'FAIL	github.com/FlavioCFOliveira/GoGraph/internal/sim')"
+  "$(contains "$NEW" 'FAIL	github.com/FlavioCFOliveira/GoGraph/internal/crashinject')"
 check "new filter drops passing packages" \
   "$(lacks "$NEW" 'ok  	github.com/FlavioCFOliveira/GoGraph/graph/lpg')"
 

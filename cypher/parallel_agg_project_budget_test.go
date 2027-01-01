@@ -34,8 +34,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -43,12 +43,12 @@ const (
 	// graph and the morsel-parallel aggregate path engages.
 	parAggBudgetNodes = 60
 	// parAggBudgetListLen sizes the oversized property: estimateValueSize charges
-	// perValueOverhead (16) per value plus 16 per list element, so the estimate is
-	// 16 + 8000*16 = 128016 bytes — above parAggBudgetCeiling and therefore
+	// 40 bytes for a list plus 16 for each small integer in it, so the estimate is
+	// 40 + 8000*16 = 128040 bytes — above parAggBudgetCeiling and therefore
 	// refusable, while keeping the fixture's own footprint near 8 MB.
 	parAggBudgetListLen = 8000
 	// parAggBudgetEstimate is the estimateValueSize result for one `big` value.
-	parAggBudgetEstimate = 16 + parAggBudgetListLen*16
+	parAggBudgetEstimate = 40 + parAggBudgetListLen*16
 	// parAggBudgetCeiling is the engine-wide MaxResultBytes both arms are held to.
 	parAggBudgetCeiling = 100000
 )
@@ -58,7 +58,7 @@ const (
 // distinct first element so a grouping key over `big` opens one group per node.
 func parAggBudgetGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range parAggBudgetNodes {
 		k := fmt.Sprintf("p%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -87,7 +87,7 @@ func parAggBudgetGraph(t *testing.T) *lpg.Graph[string, float64] {
 
 // parAggEngaged reports whether q's physical plan on eng really is the
 // morsel-parallel aggregate scan, by name, from the plan the engine built for THIS
-// query. exec.RenderPlan labels each node with its concrete operator type, so the
+// query. exec.RenderPlanNode labels each node with its concrete operator type, so the
 // operator's own type name is the label to look for.
 func parAggEngaged(t *testing.T, eng *Engine, q string) (bool, string) {
 	t.Helper()

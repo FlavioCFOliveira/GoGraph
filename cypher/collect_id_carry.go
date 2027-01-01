@@ -352,13 +352,23 @@ func (w *idListWalk) note(v reflect.Value) {
 			w.unwound[lv.Name] = true
 		}
 	case irProjectionType:
-		// The WITH that ends an aggregation re-projects each aggregate output
-		// under its name, with the aggregate call as the item's expression; the
-		// projection reads the output column as it is.
+		// The projection above an aggregation reads each aggregate from its column,
+		// as it is, and gives it the same name.
 		pj, _ := v.Interface().(*ir.Projection)
-		for i := range pj.Items {
-			if f, ok := pj.Items[i].Expr.(*ast.FunctionInvocation); ok && len(f.Namespace) == 0 && strings.EqualFold(f.Name, "collect") {
-				w.safe[pj.Items[i].Name]++
+		if agg, ok := pj.Child.(*ir.EagerAggregation); ok {
+			outputs := make(map[string]struct{}, len(agg.Aggregates))
+			for i := range agg.Aggregates {
+				outputs[agg.Aggregates[i].OutputName] = struct{}{}
+			}
+			for i := range pj.Items {
+				it := &pj.Items[i]
+				v, isVar := it.Expr.(*ast.Variable)
+				if !isVar || v.Name != it.Name {
+					continue
+				}
+				if _, ok := outputs[v.Name]; ok {
+					w.safe[v.Name] += 2 // the alias and the reference
+				}
 			}
 		}
 	case irArgumentType:
@@ -368,7 +378,7 @@ func (w *idListWalk) note(v reflect.Value) {
 		}
 	case astFuncInvokeType:
 		f, _ := v.Interface().(*ast.FunctionInvocation)
-		if len(f.Namespace) == 0 && !f.Distinct && !f.CountStar && len(f.Args) == 1 && strings.EqualFold(f.Name, "size") {
+		if !f.Distinct && !f.CountStar && len(f.Args) == 1 && f.Builtin() == "size" {
 			if av, ok := f.Args[0].(*ast.Variable); ok {
 				w.safe[av.Name]++
 			}

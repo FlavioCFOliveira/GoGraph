@@ -1,5 +1,7 @@
 # Design spike: a per-node record against two sharded hash maps (rmp #2405)
 
+> **Historical (rmp task 3495, 2026-12-16).** This spike concerns the node representation of the in-memory engine, which sprint 382 removed (D642). It does not describe the current code. Nodes are now 128-byte records of nodes.bin: [`storage-format-v1.md`](storage-format-v1.md) §8.
+
 Status: **spike — recommendation for the user's decision.** No implementation task exists. This
 is an architecture change under CLAUDE.md's decision-autonomy rule.
 

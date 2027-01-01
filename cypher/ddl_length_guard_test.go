@@ -13,15 +13,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestDDL_OversizeQueryRejected verifies that an over-length DDL query is
 // rejected with a "query too large" error, matching the DML path's message.
 func TestDDL_OversizeQueryRejected(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -54,7 +53,7 @@ func TestDDL_OversizeQueryRejected(t *testing.T) {
 // INDEX is unaffected by the guard.
 func TestDDL_WithinLimitAccepted(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

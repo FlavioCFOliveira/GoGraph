@@ -12,8 +12,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -58,7 +58,8 @@ func countRows(t *testing.T, res *cypher.Result) int {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestAggregation_CountStar(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -95,7 +96,8 @@ func TestAggregation_CountStar(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestAggregation_CountStar_EmptyGraph(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(), "MATCH (n) RETURN count(*) AS cnt", nil)
@@ -127,7 +129,8 @@ func TestAggregation_CountStar_EmptyGraph(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestAggregation_CountN(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -160,6 +163,7 @@ func TestAggregation_CountN(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestAggregation_WithCountStar(t *testing.T) {
+	t.Parallel()
 	g := newNNodeGraph(t, 5)
 	eng := cypher.NewEngine(g)
 
@@ -190,6 +194,7 @@ func TestAggregation_WithCountStar(t *testing.T) {
 // values (not the raw node id) so that NULLs (missing properties) are skipped.
 // Matches openCypher TCK Aggregation1[1].
 func TestAggregation_CountProperty(t *testing.T) {
+	t.Parallel()
 	eng, _ := newAggGraph(t, []map[string]any{
 		{"name": "a", "num": int64(33)},
 		{"name": "a"}, // no num → count skips
@@ -219,6 +224,7 @@ func TestAggregation_CountProperty(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestAggregation_GroupByProperty(t *testing.T) {
+	t.Parallel()
 	eng, _ := newAggGraph(t, []map[string]any{
 		{"name": "a", "num": int64(33)},
 		{"name": "a"},
@@ -257,6 +263,7 @@ func TestAggregation_GroupByProperty(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestAggregation_AllScalarsByProperty(t *testing.T) {
+	t.Parallel()
 	eng, _ := newAggGraph(t, []map[string]any{
 		{"group": "g", "num": int64(2)},
 		{"group": "g", "num": int64(4)},
@@ -302,7 +309,8 @@ func TestAggregation_AllScalarsByProperty(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestAggregation_EmptyInputNeutralRow(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(),
@@ -343,6 +351,7 @@ func TestAggregation_EmptyInputNeutralRow(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestAggregation_StDevDetection(t *testing.T) {
+	t.Parallel()
 	eng, _ := newAggGraph(t, []map[string]any{
 		{"x": int64(2)},
 		{"x": int64(4)},
@@ -383,7 +392,7 @@ func TestAggregation_StDevDetection(t *testing.T) {
 // (so callers can run queries) and the graph (so callers can introspect).
 func newAggGraph(t *testing.T, props []map[string]any) (*cypher.Engine, *lpg.Graph[string, float64]) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	if len(props) == 0 {
 		return eng, g

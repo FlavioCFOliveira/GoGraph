@@ -72,18 +72,17 @@ import (
 var ownedTempPrefixes = []string{
 	// internal/crashinject — the helper binary cache (the #2527 leak itself).
 	"gograph-crashinject-",
+	// cypher/tck — the store template that every scenario copies (rmp #3923).
+	"tck-template-",
 	// cmd/crashinject-helper — only reachable when the harness passes no
 	// directory, which crashinject.Run never does; listed because the binary is
 	// runnable by hand.
 	"crashinject-",
-	// internal/sim — cross-release worktrees and image directories.
-	"gograph-xrelease-image-",
-	"gograph-xrelease-diff-",
-	"gograph-xrelease-",
+	// the former deterministic simulator (removed in rmp #3723) — retired scenario prefixes, kept per the rule above.
 	"sim-bulkimport-img-",
 	"sim-bulkimport-",
 	"sim-bulk-",
-	// internal/sim — the bulk-load-oracle scenario's real-filesystem arm (rmp
+	// The former simulator — the bulk-load-oracle scenario's real-filesystem arm (rmp
 	// #2488), which publishes through Finalise's own os-backed csrfile writer
 	// because that path binds the OS backend and no SimDisk can reach it.
 	//
@@ -97,11 +96,11 @@ var ownedTempPrefixes = []string{
 	// of another, as "sim-bulkimport-img-" is of "sim-bulkimport-".)
 	"sim-bulkoracle-",
 	"sim-extern-",
-	// internal/sim — the cert-rotation scenario's projection directory (rmp #2481).
+	// The former simulator — the cert-rotation scenario's projection directory (rmp #2481).
 	// CertReloader reads through os.Stat and tls.LoadX509KeyPair, so the images the
 	// SimDisk holds must be projected onto real files for it to read at all.
 	"sim-cert-rotation-",
-	// internal/sim — the ...Ctx cancellation battery's csrfile fixture (rmp #2489).
+	// The former simulator — the ...Ctx cancellation battery's csrfile fixture (rmp #2489).
 	// The search/extern rows need a real mmap-backed csrfile.Reader, which
 	// csrfile.Open binds to the OS backend, so no SimDisk can serve it.
 	//
@@ -111,6 +110,24 @@ var ownedTempPrefixes = []string{
 	// unlisted and its stranded directories would then be billed to the parent's
 	// bucket (rmp #2586).
 	"sim-ctxcancel-",
+	// The paged engine (sprint 382): the in-memory mode's private store
+	// directory (graph/lpg/paged OpenInMemory), the former simulator's
+	// store-creation staging directory (gograph-sim-paged-, retired), the shape
+	// recorder's store (internal/shapegen/recorder.go), the TCK world's store
+	// (cypher/tck/world_test.go), the isolation specs' store
+	// (internal/isolationtest/paged_specs_test.go), the bench fixture's
+	// bulk-built store (bench/perf/fixture/paged.go OpenRecords) and the
+	// page-cache benchmark's store (bench/perf/pagecache/pagecache_bench_test.go).
+	"gograph-mem-",
+	"gograph-sim-paged-",
+	"gograph-shape-",
+	"tck-paged-",
+	"isolation-paged-",
+	"fixture-records-",
+	"pagecache-bench-",
+	// internal/testfw — Env.TempDir, a per-test directory kept on failure
+	// (or with GOGRAPH_TEST_LEAVE_TEMP=1) for inspection.
+	"gograph-testfw-",
 	// examples/ — each example's throwaway store.
 	"gograph-ex04-",
 	"gograph-ex05-",
@@ -119,8 +136,8 @@ var ownedTempPrefixes = []string{
 	"gograph-ex18-",
 	"gograph-ex21-",
 	"gograph-ex35-",
-	// examples/27_concurrent_txn passes its prefix through openEngine, so the
-	// literal lives at the CALL sites; see indirectTempSites.
+	// examples/27_concurrent_txn (removed with every example in 678ffd0e)
+	// passed its prefix through openEngine.
 	"gograph-ex27-sweep-",
 	"gograph-ex27-",
 	"ex37-store-",
@@ -169,13 +186,7 @@ type indirectTempSite struct {
 // Every prefix listed must also appear in ownedTempPrefixes, which
 // TestOwnedTempPrefixes_CoverEveryTempRootedCallSite checks, so an indirect site
 // cannot be used to smuggle an unwatched prefix past the guard.
-var indirectTempSites = map[string]indirectTempSite{
-	// openEngine(ctx, prefix) takes the prefix as a parameter and is called
-	// twice, at main.go:303 with "gograph-ex27-" and at main.go:1423 with
-	// "gograph-ex27-sweep-". Both paths remove the directory through the
-	// cleanup func they return.
-	"examples/27_concurrent_txn/main.go": {sites: 1, prefixes: []string{"gograph-ex27-", "gograph-ex27-sweep-"}},
-}
+var indirectTempSites = map[string]indirectTempSite{}
 
 // ─── thresholds ──────────────────────────────────────────────────────────────
 
@@ -302,8 +313,8 @@ func tempFamilies() []tempFamily {
 
 // matchOwnedPrefix returns the LONGEST prefix in ownedTempPrefixes that name
 // starts with. Longest-match matters because the list contains nested prefixes
-// ("gograph-xrelease-" and "gograph-xrelease-image-"); without it the per-prefix
-// table would credit an image directory to the worktree site.
+// ("sim-bulkimport-" and "sim-bulkimport-img-"); without it the per-prefix
+// table would credit an image directory to the shorter prefix's site.
 func matchOwnedPrefix(name string) (string, bool) {
 	best := ""
 	for _, p := range ownedTempPrefixes {

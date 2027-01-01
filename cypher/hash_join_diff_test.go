@@ -19,8 +19,8 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // hjProp is one node's label + join-property assignment for the test graph
@@ -35,7 +35,7 @@ type hjProp struct {
 // join properties a.x / b.y. as and bs index by position.
 func buildHJTestGraph(t *testing.T, as, bs []hjProp) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i, p := range as {
 		k := fmt.Sprintf("a%d", i)
 		if err := g.AddNode(k); err != nil {

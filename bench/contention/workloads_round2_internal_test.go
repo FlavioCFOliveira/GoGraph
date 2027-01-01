@@ -50,52 +50,12 @@ func TestRound2WorkloadsDrive(t *testing.T) {
 		w   Workload
 		ops int
 	}{
-		{dstConcurrentWorkload(), 2},
-		{dstMVCCSessionsWorkload(), 2},
 		{generationWorkload(), 4096},
 		{indexManagerWorkload(), 4096},
 		{metricsWorkload(), 4096},
 	} {
 		t.Run(tc.w.Name, func(t *testing.T) { driveSmoke(t, tc.w, tc.ops) })
 	}
-}
-
-// diskSmokeOps is how many commits the controlled-pair check issues on each
-// arm.
-//
-// It is sized from the injector's own rate: at one fault in
-// [dstDiskFaultRate]'s 512 syncs the faulted arm poisons its writer within the
-// first few hundred commits, so a few thousand is ample for both directions of
-// the assertion. It is not sized to be representative of a measurement window;
-// this is a property check, not a measurement.
-const diskSmokeOps = 5000
-
-// TestDiskArmsAreAControlledPair proves the two simulated-disk arms differ in
-// exactly the way they claim to, in BOTH directions.
-//
-// Both arms deliberately swallow [sim.ErrSimFault] — an operation the simulated
-// disk refused is the injector working, not the module failing — so both report
-// zero errors in the sweep whether faults fired or not. Without this test the
-// faulted arm could stop faulting entirely (a changed seed, a WAL that stopped
-// syncing, an error no longer wrapped) and the inventory would go on citing
-// fault-injection coverage it no longer has; and the clean arm could start
-// faulting and quietly stop being a control.
-func TestDiskArmsAreAControlledPair(t *testing.T) {
-	clean, cleanFaults := dstDiskWorkloadWithFaultCount(dstDiskCleanName, 0)
-	driveSmoke(t, clean, diskSmokeOps)
-	if got := cleanFaults.Load(); got != 0 {
-		t.Errorf("%s: %d injected faults over %d commits; the control arm must not fault",
-			clean.Name, got, diskSmokeOps)
-	}
-
-	faulted, faults := dstDiskWorkloadWithFaultCount(dstDiskFaultName, dstDiskFaultRate)
-	driveSmoke(t, faulted, diskSmokeOps)
-	got := faults.Load()
-	if got == 0 {
-		t.Fatalf("%s: injected 0 faults over %d commits at rate %v; the arm is vacuous",
-			faulted.Name, diskSmokeOps, dstDiskFaultRate)
-	}
-	t.Logf("%s: %d of %d commits met an injected fault", faulted.Name, got, diskSmokeOps)
 }
 
 // TestCeilingArmsNameRealWorkloads is the check that keeps a ceiling ratio
@@ -109,12 +69,16 @@ func TestDiskArmsAreAControlledPair(t *testing.T) {
 // operations through each so a fixture that stopped constructing is caught here
 // rather than in the middle of a campaign.
 func TestCeilingArmsNameRealWorkloads(t *testing.T) {
+	// Two replicas: the smoke drive is a construction check on worker 0, and two
+	// still build the replica set rather than a single fixture.
+	clampCeilingReplicas(t, 2)
 	arms := ceilingArms()
 	if len(arms) == 0 {
 		t.Fatal("no ceiling arms registered")
 	}
 	for _, arm := range arms {
 		t.Run(arm.Name, func(t *testing.T) {
+			requireSoakForLargeFixture(t, arm.Name)
 			if arm.Surface == "unresolved ceiling arm" {
 				t.Fatalf("%s: names a workload that is not in the registry", arm.Name)
 			}
@@ -162,8 +126,7 @@ func TestCeilingArmsAreNotSwept(t *testing.T) {
 // It is the concurrent counterpart of [driveSmoke], and the distinction is not
 // cosmetic: [driveSmoke] drives a single goroutine, so it cannot reach any
 // property that only exists while several of the harness's workers share the
-// workload's fixture — which for dst-concurrent-bolt is the whole point of the
-// arm. It remains a smoke driver, not a measurement.
+// workload's fixture. It remains a smoke driver, not a measurement.
 func driveSmokeConcurrent(t *testing.T, w Workload, workers, opsPerWorker int) {
 	t.Helper()
 	fx, err := w.Setup(t.TempDir())
@@ -207,31 +170,4 @@ func driveSmokeConcurrent(t *testing.T, w Workload, workers, opsPerWorker int) {
 			t.Errorf("%s: worker %d: %v", w.Name, worker, err)
 		}
 	}
-}
-
-// dstConcurrentSmokeWorkers and dstConcurrentSmokeOps size the shared-fixture
-// smoke run.
-//
-// Sized to the base rate of the event, not for spectacle: the cross-talk this
-// test exists to catch appears from TWO simultaneous callers upward, so four
-// workers makes detection overwhelming while keeping the run near a tenth of a
-// second — one operation costs roughly 2.6 ms.
-const (
-	dstConcurrentSmokeWorkers = 4
-	dstConcurrentSmokeOps     = 4
-)
-
-// TestDstConcurrentBoltSharesOneServerCleanly drives dst-concurrent-bolt the way
-// the sweep drives it — several workers against ONE shared [sim.SimServer] — and
-// requires every operation to succeed.
-//
-// This is the arm-level regression gate for rmp #2728. That defect was invisible
-// to [TestRound2WorkloadsDrive] by construction: it issues its operations on one
-// goroutine, so the arm's defining property — the sharing — was never exercised
-// in the test layer at all, and a fixture that only misbehaves when two callers
-// overlap could not fail anything. The failure it now catches arrives through
-// the Bolt parameter matrix, which [dstConcurrentOp] began asserting once rmp
-// #2728 made the probe's fixture private and the oracle therefore sharable.
-func TestDstConcurrentBoltSharesOneServerCleanly(t *testing.T) {
-	driveSmokeConcurrent(t, dstConcurrentWorkload(), dstConcurrentSmokeWorkers, dstConcurrentSmokeOps)
 }

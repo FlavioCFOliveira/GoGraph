@@ -9,6 +9,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // readBuildScaffold is the set of per-execution objects [Engine.buildReadPhysical]
@@ -18,10 +19,9 @@ import (
 // # Why this exists
 //
 // The physical tree is rebuilt on every execution of a query, INCLUDING a
-// plan-cache hit, and that is not going to change: the tree binds this
-// execution's MVCC read view, this execution's parameters and this statement's
-// frozen now(), so a tree reused across executions would read at a stale instant
-// whose versions the reclamation horizon has already released. What CAN change is
+// plan-cache hit, unless the statement is one of those whose trees are kept
+// ([readTree]): the tree binds this execution's MVCC read view, this execution's
+// parameters and this statement's frozen now(). What can change for the others is
 // how much the rebuild allocates.
 //
 // The node walker, the label resolver, the build options and the label bitmap
@@ -33,8 +33,7 @@ import (
 //
 // The subquery and pattern evaluators share that lifetime too, but most
 // statements never call them, so they live in [readEvaluators] and are built on
-// first use (rmp #3100). Embedded, they made the scaffold 872 B, in the 896 B
-// size class; without them it is 632 B, in the 640 B class.
+// first use (rmp #3100).
 //
 // # Why merging them is safe
 //
@@ -53,21 +52,22 @@ import (
 // carries a subquery or pattern predicate, precisely so no two workers share
 // these evaluators (rmp #2257).
 //
-// It is deliberately NOT pooled. Everything in it stays reachable from the
-// operator tree for as long as the caller holds the [Result], and a [Result]'s
-// lifetime is the caller's — so returning a scaffold to a pool would hand live
-// state to the next query on any caller that closed twice or read after Close.
-// A wrong plan is worse than a slow one.
+// A scaffold is not pooled by itself: a [Result]'s lifetime is the caller's, and a
+// scaffold that a caller could still reach would hand live state to the next query.
+// Only the one of a kept tree is used again ([readTree]), after the tree has been
+// closed, the Result has let go of it, and everything of the execution is out of it.
 type readBuildScaffold struct {
+	// view is the execution's read view and stmtReg its function registry
+	// (rmp #3570): both live exactly as long as the build objects that point at
+	// them.
+	view    lpg.ReadView[string, float64]
+	stmtReg statementGraphAwareRegistry
+	// readCtx is the context the statement runs under ([endAtReadFailure]).
+	readCtx readfail.Statement
+
 	walker   lpgNodeWalker
 	labelSrc lpgLabelResolver
 	bopts    buildOpts
-	// memo is the label resolver's per-statement bitmap memo (rmp #3011), held
-	// here so it costs no allocation of its own. See [labelBitmapMemo].
-	memo labelBitmapMemo
-	// pairMemo is the statement's CSR pair memo (rmp #3291), held here so it
-	// costs no allocation of its own. See [csrPairMemo].
-	pairMemo csrPairMemo
 
 	// evals holds the subquery and pattern evaluators. It is nil until a row
 	// first evaluates an EXISTS/COUNT subquery, a pattern predicate or a pattern
@@ -83,13 +83,11 @@ type readBuildScaffold struct {
 //
 // # Why they are not embedded in the scaffold
 //
-// Together they are 264 of the scaffold's 872 bytes, and a statement that holds
-// no subquery, pattern predicate or pattern comprehension never calls either —
-// yet the scaffold is allocated on every execution, plan-cache hits included.
-// Embedded, they put the scaffold in the 896 B size class; held behind a pointer
-// that only such a statement fills, the scaffold fits the 640 B class and the
-// statements that need them pay one extra allocation of the size they used to
-// occupy inside it.
+// A statement that holds no subquery, pattern predicate or pattern comprehension
+// never calls either, yet the scaffold is allocated on every execution,
+// plan-cache hits included. Held behind a pointer that only such a statement
+// fills, they cost the other statements nothing, and the statements that need
+// them one extra allocation of the size they would occupy inside it.
 type readEvaluators struct {
 	subEval subqueryEvaluator
 	patEval patternEvaluator
@@ -113,24 +111,15 @@ func (sc *readBuildScaffold) init(
 	sc.labelSrc.g = rv
 	sc.labelSrc.eng = e
 	sc.labelSrc.ctx = ctx
-	// Only at a pinned snapshot does every resolution of a label describe the
-	// same instant; a present-time view (a rendering build) re-resolves.
-	if rv.Snapshot() != nil {
-		sc.labelSrc.memo = &sc.memo
-	}
 	sc.reg = queryReg
 	sc.bopts.subEval = (*scaffoldSubEval)(sc)
 	sc.bopts.patEval = (*scaffoldPatEval)(sc)
 	sc.bopts.queryCtx = ctx
 	sc.bopts.maxCollectItems = e.maxCollectItems
+	sc.bopts.procReg = e.procReg
 	// A read-only statement at a pinned snapshot observes one state throughout
 	// (rmp #2732); a present-time view (a rendering build) does not.
 	sc.bopts.pinnedRead = rv.Snapshot() != nil
-	// One instant for the whole statement, so the pair and column it resolves
-	// may be resolved once (rmp #3291); a present-time view re-resolves.
-	if rv.Snapshot() != nil {
-		sc.bopts.csrPairMemo = &sc.pairMemo
-	}
 	return &sc.walker, &sc.labelSrc, &sc.bopts
 }
 
@@ -168,11 +157,14 @@ func (sc *readBuildScaffold) evaluators() *readEvaluators {
 	disabled := !sc.labelSrc.eng.adjacencyCountRewritesEnabled
 	ev.subEval.adjacencyCountsDisabled = disabled
 	ev.patEval.adjacencyCountsDisabled = disabled
+	ev.subEval.stmtLimit, ev.subEval.stmtPool = sc.labelSrc.eng.maxStmtMemory, sc.labelSrc.eng.memPool
+	ev.subEval.maxRegexSize = sc.labelSrc.eng.maxRegexSize
 	ev.subEval.bind(sc.params, &sc.bopts)
 	ev.patEval.bind(sc.params, &ev.subEval)
 	// A pinned read-only statement observes one state throughout, so a pattern
 	// predicate's verdict may be reused across its rows (rmp #3344).
 	ev.patEval.memoVerdicts = sc.bopts.pinnedRead
+	ev.patEval.bound.scanned = sc.bopts.scannedNodes()
 	sc.evals = ev
 	return ev
 }

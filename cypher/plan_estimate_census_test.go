@@ -24,8 +24,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // censusShapesA and censusShapesC are the audit's recorded shape lists, in order.
@@ -70,7 +70,7 @@ var (
 // censusFixtureA is the audit's fixture A: 400 :A, 100 :B, 100 :L edges.
 func censusFixtureA(t *testing.T) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -105,7 +105,7 @@ func censusFixtureA(t *testing.T) *Engine {
 // censusFixtureC is the audit's fixture C: a 60-node :N chain over :NEXT.
 func censusFixtureC(t *testing.T) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 60; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -183,6 +183,7 @@ func censusRun(t *testing.T, e *Engine, q string, tally *censusTally) {
 
 // TestPlanEstimateCensus replays the audit's census and gates the columnar mapping.
 func TestPlanEstimateCensus(t *testing.T) {
+	t.Parallel()
 	tally := censusTally{unmappedBy: map[string]int{}}
 	for _, fx := range []struct {
 		build  func(*testing.T) *Engine

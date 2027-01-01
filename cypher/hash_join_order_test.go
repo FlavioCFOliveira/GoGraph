@@ -8,7 +8,7 @@ package cypher
 // [exec.HashJoin]'s own contract claims only MULTISET identity with the
 // nested-loop Cartesian product it replaces: "only emission ORDER differs, which
 // openCypher leaves unspecified absent ORDER BY". The planner therefore carried
-// an order-safety guard ([hashJoinOrderSafe]) that disabled the substitution for
+// an order-safety guard, since removed, that disabled the substitution for
 // the whole query whenever a bare LIMIT/SKIP or a collect() could observe the
 // order — and the write path refused the substitution outright, because `SET` is
 // last-write-wins and a reordering would change the final graph state.
@@ -38,9 +38,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // hashJoinOrderFixture seeds n :P nodes. Keys repeat heavily so buckets hold
@@ -51,8 +50,7 @@ import (
 // equal-valued rows in the same bucket.
 func hashJoinOrderFixture(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -81,11 +79,8 @@ func hashJoinOrderFixture(t *testing.T, n int) *lpg.Graph[string, float64] {
 	// row-mode operator.
 	for i := 0; i+1 < n; i += 3 {
 		src, dst := fmt.Sprintf("n%d", i), fmt.Sprintf("n%d", i+1)
-		if err := g.AddEdge(src, dst, 1); err != nil {
-			t.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel(src, dst, "K"); err != nil {
-			t.Fatal(err)
+		if err := g.AddEdgeLabeled(src, dst, 1, "K"); err != nil {
+			t.Fatalf("AddEdgeLabeled: %v", err)
 		}
 	}
 	return g
@@ -119,6 +114,10 @@ func hashJoinOrderRun(t *testing.T, eng *Engine, q string, params map[string]any
 // TestHashJoinOrder_SequenceMatchesNestedLoop is the order-preservation gate. Any
 // change that lets the operator pick its build side by cardinality fails here.
 func TestHashJoinOrder_SequenceMatchesNestedLoop(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	unwindRows := make([]any, 0, 40)
 	for i := 0; i < 40; i++ {
 		unwindRows = append(unwindRows, map[string]any{"a": int64(i % 13)})
@@ -223,10 +222,13 @@ func TestHashJoinOrder_SequenceMatchesNestedLoop(t *testing.T) {
 		},
 	}
 
+	// Both arms of every case read ONE graph: twin paged stores assign node ids in no
+	// fixed order, so a twin's scan order is not the other's.
+	g := hashJoinOrderFixture(t, 150)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			on := NewEngine(hashJoinOrderFixture(t, 150))
-			off := NewEngineWithOptions(hashJoinOrderFixture(t, 150), EngineOptions{DisableHashJoin: true})
+			on := NewEngine(g)
+			off := NewEngineWithOptions(g, EngineOptions{DisableHashJoin: true})
 
 			beforeAll := hashJoinBuildCount.Load()
 			beforeCol := hashJoinColumnarBuildCount.Load()

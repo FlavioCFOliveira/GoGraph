@@ -16,8 +16,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCreateIndex_AppearInManager verifies that a CREATE INDEX DDL statement
@@ -27,7 +26,7 @@ import (
 // manager key is "<name>_hash" when no OPTIONS are given.
 func TestCreateIndex_AppearInManager(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -37,10 +36,7 @@ func TestCreateIndex_AppearInManager(t *testing.T) {
 	}
 	drainResult(t, res)
 
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("IndexManager must be non-nil after NewEngine")
-	}
+	mgr := portICatalog(t, eng)
 
 	// The engine registers the index; at least one index must now exist.
 	names := mgr.ListIndexes()
@@ -69,7 +65,7 @@ func TestCreateIndex_AppearInManager(t *testing.T) {
 // fallback, concurrency) lives in create_index_backfill_test.go.
 func TestCreateIndex_ExistingDataPopulated(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -89,10 +85,7 @@ func TestCreateIndex_ExistingDataPopulated(t *testing.T) {
 	}
 	drainResult(t, res)
 
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("IndexManager must be non-nil")
-	}
+	mgr := portICatalog(t, eng)
 	// Index is registered — the manager must list it.
 	names := mgr.ListIndexes()
 	if len(names) == 0 {
@@ -119,7 +112,7 @@ func TestCreateIndex_ExistingDataPopulated(t *testing.T) {
 // the change fan-out (the bound index's Apply, task #1340) populates it.
 func TestCreateIndex_ExplainShowsNodeByIndexSeek(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

@@ -92,12 +92,11 @@ func mix(x uint64) uint64 {
 func Register(reg *perf.Registry) error {
 	feedKey := perf.NewStateKey[*feed.Gen[[]int64]]("selftest.feed")
 	fixKey := perf.NewStateKey[*fixture.Fixture]("selftest.fixture")
-	pkgs := []string{"bench/perf"}
 	return errors.Join(
 		reg.RegisterProperty(perf.ParamSpec{Name: PropFailRound, Kind: perf.KindInt, Default: "-1", Doc: "round in which SelfWork fails (-1: never)"}),
 		reg.RegisterProperty(perf.ParamSpec{Name: PropFailWorker, Kind: perf.KindInt, Default: "-1", Doc: "worker on which SelfWork fails (-1: any)"}),
 		reg.Register(&perf.TaskType{
-			Name: "SelfWork", Unit: "iter", Packages: pkgs,
+			Name: "SelfWork", Unit: "iter", // its Do is hash work of its own: no package to declare
 			Params: []perf.ParamSpec{{Name: "n", Kind: perf.KindInt, Default: "1000", Doc: "hash iterations"}},
 			New: func(p perf.Params) (perf.Task, error) {
 				n, err := p.Int("n")
@@ -196,7 +195,7 @@ func Register(reg *perf.Registry) error {
 			},
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "SelfFixture", Unit: "node", Fixture: true, Packages: []string{"bench/perf/fixture", "store", "store/bulkimport"},
+			Name: "SelfFixture", Unit: "node", Fixture: true, Packages: []string{"bench/perf/fixture", "store", "store/bulk"},
 			Params: []perf.ParamSpec{
 				{Name: "nodes", Kind: perf.KindInt, Default: "200", Doc: "Person count"},
 				{Name: "degree", Kind: perf.KindInt, Default: "4", Doc: "KNOWS per Person"},
@@ -244,7 +243,11 @@ func Register(reg *perf.Registry) error {
 						if err := fixKey.Put(rc, f); err != nil {
 							return perf.Result{}, errors.Join(err, f.Close(), f.Erase())
 						}
-						return perf.Result{Count: int64(f.Graph().LiveOrder())}, nil //nolint:gosec // G115: node count
+						n, err := f.Graph().Order(ctx)
+						if err != nil {
+							return perf.Result{}, err
+						}
+						return perf.Result{Count: int64(n)}, nil //nolint:gosec // G115: node count
 					},
 					verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
 						if err := fixture.VerifyRun(rc, f); err != nil {

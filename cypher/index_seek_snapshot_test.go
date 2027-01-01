@@ -29,8 +29,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // scalarCount runs a `RETURN count(...) AS c` query and returns the integer.
@@ -58,7 +57,7 @@ func scalarCount(t *testing.T, eng *cypher.Engine, q string, params map[string]e
 // for, and requires the seek and the predicate over the SAME property to agree.
 func TestIndexSeek_SelfContradictionUnderConcurrentWrites(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -110,6 +109,7 @@ func TestIndexSeek_SelfContradictionUnderConcurrentWrites(t *testing.T) {
 		contra       atomic.Int64
 		observations atomic.Int64
 		readErrs     atomic.Int64
+		firstErr     atomic.Pointer[error]
 		wg           sync.WaitGroup
 	)
 
@@ -123,6 +123,7 @@ func TestIndexSeek_SelfContradictionUnderConcurrentWrites(t *testing.T) {
 					map[string]expr.Value{"id": expr.IntegerValue(int64(id))})
 				if err != nil {
 					readErrs.Add(1)
+					firstErr.CompareAndSwap(nil, &err)
 					continue
 				}
 				for res.Next() {
@@ -130,8 +131,9 @@ func TestIndexSeek_SelfContradictionUnderConcurrentWrites(t *testing.T) {
 						contra.Add(int64(v))
 					}
 				}
-				if res.Err() != nil {
+				if err := res.Err(); err != nil {
 					readErrs.Add(1)
+					firstErr.CompareAndSwap(nil, &err)
 				}
 				_ = res.Close()
 				observations.Add(1)
@@ -141,7 +143,10 @@ func TestIndexSeek_SelfContradictionUnderConcurrentWrites(t *testing.T) {
 
 	// Churn the indexed property: delete and recreate, so a seek's candidate can
 	// legitimately have stopped matching by the time the predicate resolves it.
-	for i := 0; i < 300; i++ {
+	// It goes on until the readers have observed enough of it: on a busy host the
+	// writes can end before the first read does. A read error ends it.
+	const minWrites, minObservations = 300, 100
+	for i := 0; (i < minWrites || observations.Load() < minObservations) && readErrs.Load() == 0; i++ {
 		id := i % keys
 		if err := write(fmt.Sprintf(`MATCH (n:Item {id: %d}) DETACH DELETE n`, id)); err != nil {
 			t.Errorf("churn delete %d: %v", id, err)
@@ -155,11 +160,11 @@ func TestIndexSeek_SelfContradictionUnderConcurrentWrites(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 
+	if got := readErrs.Load(); got != 0 {
+		t.Errorf("%d observation quer(ies) failed, %d completed; the first error: %v", got, observations.Load(), *firstErr.Load())
+	}
 	if observations.Load() == 0 {
 		t.Fatal("no observation completed; the check did not run")
-	}
-	if got := readErrs.Load(); got != 0 {
-		t.Errorf("%d observation quer(ies) failed out of %d", got, observations.Load())
 	}
 	if got := contra.Load(); got != 0 {
 		t.Errorf("INDEX SEEK / PREDICATE DISAGREEMENT: %d row(s) over %d observations were "+

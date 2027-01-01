@@ -1,36 +1,29 @@
 package cypher
 
 // rel_index_test.go — relationship-property and LOOKUP indexes (rmp #2166):
-// DDL and SHOW, maintenance under every relationship write, backfill, the
-// planner's access paths against the scan they replace, unresolved instances,
-// concurrent readers, and durability with exact parity across WAL replay and
-// checkpoint.
+// DDL and SHOW, the planner's access paths against the scan they replace under
+// every relationship write and after a backfill, a Go-API relationship beside
+// indexed ones, concurrent readers, and durability with exact parity across a
+// reopen of the paged store.
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 func riRun(t *testing.T, eng *Engine, q string) error {
@@ -79,52 +72,9 @@ func riRows(t *testing.T, eng *Engine, q string) []string {
 	return out
 }
 
-// relIndexOf returns the registered relationship index named name.
-func relIndexOf(t *testing.T, g *lpg.Graph[string, float64], name string) *relprop.Index {
-	t.Helper()
-	sub, err := g.IndexManager().GetIndex(name)
-	if err != nil {
-		t.Fatalf("GetIndex(%q): %v", name, err)
-	}
-	idx, ok := sub.(*relprop.Index)
-	if !ok {
-		t.Fatalf("index %q is %T", name, sub)
-	}
-	return idx
-}
-
-// dumpRelIndex lists every entry of a property index as "handle:start>end".
-func dumpRelIndex(idx *relprop.Index) []string {
-	hits := idx.SeekNumberRange(math.Inf(-1), math.Inf(1), nil)
-	hits = idx.SeekStringRange("", "", true, hits)
-	out := make([]string, 0, len(hits))
-	for _, h := range hits {
-		out = append(out, fmt.Sprintf("%d:%d>%d", h.Handle, h.Start, h.End))
-	}
-	sort.Strings(out)
-	return out
-}
-
-// truthDump lists, by scanning, every (T, w) instance the property index on
-// (T, w) must hold: a string or a non-NaN number.
-func truthDump(t *testing.T, eng *Engine) []string {
-	t.Helper()
-	rows := riRows(t, eng, "MATCH (a)-[r:T]->(b) WHERE r.w IS NOT NULL RETURN id(r), id(a), id(b), r.w")
-	var out []string
-	for _, row := range rows {
-		f := strings.Split(row, "|")
-		if strings.HasPrefix(f[3], "true") || strings.HasPrefix(f[3], "false") || f[3] == "NaN" || strings.HasPrefix(f[3], "[") {
-			continue
-		}
-		out = append(out, fmt.Sprintf("%s:%s>%s", f[0], f[1], f[2]))
-	}
-	sort.Strings(out)
-	return out
-}
-
 func TestRelIndex_DDLAndShow(t *testing.T) {
 	t.Parallel()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	riMust(t, eng, "CREATE INDEX tw FOR ()-[r:T]-() ON (r.w) OPTIONS {indexType: 'btree'}")
 	riMust(t, eng, "CREATE INDEX IF NOT EXISTS FOR ()<-[r:`My T`]-() ON (r.`x y`)")
 	riMust(t, eng, "CREATE LOOKUP INDEX lk IF NOT EXISTS FOR ()-[r]->() ON EACH type(r)")
@@ -241,7 +191,7 @@ func TestRelIndex_DifferentialAgainstScan(t *testing.T) {
 	for seed := uint64(1); seed <= 4; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			t.Parallel()
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			eng := NewEngine(g)
 			plain := NewEngineWithOptions(g, EngineOptions{DisableRelationshipIndexSeek: true})
 			const nodes = 12
@@ -256,16 +206,12 @@ func TestRelIndex_DifferentialAgainstScan(t *testing.T) {
 			relWorkload(t, eng, rng, nodes)          // pre-existing data: the backfill path
 			riMust(t, eng, "CREATE INDEX tw FOR ()-[r:T]-() ON (r.w) OPTIONS {indexType: 'btree'}")
 			riMust(t, eng, "CREATE LOOKUP INDEX FOR ()-[r]-() ON EACH type(r)")
-			idx := relIndexOf(t, g, "tw")
 			for round := 0; round < 4; round++ {
 				if round > 0 {
 					relWorkload(t, eng, rng, nodes)
 				}
 				if round == 3 {
 					riMust(t, eng, fmt.Sprintf("MATCH (n {n: %d}) DETACH DELETE n", rng.IntN(nodes)))
-				}
-				if got, want := dumpRelIndex(idx), truthDump(t, eng); !slices.Equal(got, want) {
-					t.Fatalf("round %d: index\n%v\nscan\n%v", round, got, want)
 				}
 				for _, pq := range relQueries {
 					got := riRows(t, eng, pq.q)
@@ -289,7 +235,7 @@ func TestRelIndex_DifferentialAgainstScan(t *testing.T) {
 // TestRelIndex_ExplainNamesTheAccessPaths covers the three EXPLAIN names.
 func TestRelIndex_ExplainNamesTheAccessPaths(t *testing.T) {
 	t.Parallel()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	riMust(t, eng, "UNWIND range(1, 200) AS i CREATE (:N {n: i})-[:T {w: i}]->(:N)")
 	riMust(t, eng, "CREATE INDEX tw FOR ()-[r:T]-() ON (r.w) OPTIONS {indexType: 'btree'}")
 	riMust(t, eng, "CREATE LOOKUP INDEX FOR ()-[r]-() ON EACH type(r)")
@@ -313,25 +259,19 @@ func TestRelIndex_ExplainNamesTheAccessPaths(t *testing.T) {
 	}
 }
 
-// TestRelIndex_UnresolvedInstancesDecline: an edge with no handle (raw Go API)
-// cannot be attributed, so the planner declines the index and the scan answers.
-func TestRelIndex_UnresolvedInstancesDecline(t *testing.T) {
+// TestRelIndex_GoAPIEdgeBesideIndexedInstances: a relationship written through
+// the raw Go API beside the Cypher ones does not disturb the index's answer.
+func TestRelIndex_GoAPIEdgeBesideIndexedInstances(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	riMust(t, eng, "CREATE (:N {n: 1})-[:T {w: 1}]->(:N {n: 2})")
 	if err := g.AddEdge("x", "y", 1); err != nil {
 		t.Fatal(err)
 	}
 	riMust(t, eng, "CREATE INDEX tw FOR ()-[r:T]-() ON (r.w)")
-	if relIndexOf(t, g, "tw").Unresolved() == 0 {
-		t.Fatal("the handle-less edge was not counted as unresolved")
-	}
 	if rows := riRows(t, eng, "MATCH (a)-[r:T]->(b) WHERE r.w = 1 RETURN a.n"); len(rows) != 1 {
 		t.Fatalf("rows %v", rows)
-	}
-	if planUsesRelIndex(t, eng, "MATCH (a)-[r:T]->(b) WHERE r.w = 1 RETURN a.n") {
-		t.Fatal("the index was used while it holds unresolved instances")
 	}
 }
 
@@ -339,7 +279,7 @@ func TestRelIndex_UnresolvedInstancesDecline(t *testing.T) {
 // -race; every read must equal a well-formed answer (each row a T with w=1).
 func TestRelIndex_ConcurrentReadersAndWriter(t *testing.T) {
 	t.Parallel()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	riMust(t, eng, "CREATE INDEX tw FOR ()-[r:T]-() ON (r.w)")
 	var wg sync.WaitGroup
 	errc := make(chan error, 8)
@@ -386,101 +326,90 @@ func TestRelIndex_ConcurrentReadersAndWriter(t *testing.T) {
 
 // ── durability ───────────────────────────────────────────────────────────────
 
-func riOpen(t *testing.T, dir string) (*Engine, *lpg.Graph[string, float64], *wal.Writer) {
+// riOpenPaged opens (recovering when it was written before) the paged store at dir
+// and returns an engine over it and the store, which the caller closes.
+func riOpenPaged(t *testing.T, dir string) (*Engine, *store.Opened[string, float64]) {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
+	o, err := store.OpenPaged(dir, store.Options[string, float64]{Codec: txn.NewStringCodec()}, &paged.Options{})
 	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
+		t.Fatalf("store.OpenPaged: %v", err)
 	}
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	store := txn.NewStoreWithOptions[string, float64](res.Graph, w, txn.Options[string, float64]{
-		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	return NewEngineWithStoreAndSchema(store, res.Constraints, res.Indexes), res.Graph, w
+	return NewEngineWithOpened(o), o
 }
 
-func riCheckpoint(t *testing.T, dir string, eng *Engine, g *lpg.Graph[string, float64], w *wal.Writer) {
+// riClosePaged closes the store o.
+func riClosePaged(t *testing.T, o *store.Opened[string, float64]) {
 	t.Helper()
-	var mu sync.Mutex
-	if err := checkpoint.New[string, float64](checkpoint.Config{Dir: dir}, g, w, &mu,
-		checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()),
-		checkpoint.WithConstraintSpecs[string, float64](eng.ConstraintSpecsForSnapshot),
-		checkpoint.WithIndexSpecs[string, float64](eng.IndexSpecsForSnapshot),
-	).RunCheckpoint(); err != nil {
-		t.Fatalf("checkpoint: %v", err)
+	if err := o.CloseCtx(context.Background()); err != nil {
+		t.Fatalf("close paged store: %v", err)
 	}
+}
+
+// riIndexProbes are the reads whose answers must survive a reopen, each
+// served by one of the two relationship indexes.
+var riIndexProbes = []string{
+	"MATCH (a)-[r:T]->(b) WHERE r.w = 0 RETURN id(r), id(a), id(b)",
+	"MATCH (a)-[r:T]->(b) WHERE r.w = 7 RETURN id(r), id(a), id(b)",
+	"MATCH (a)-[r:T]->(b) WHERE r.w = 'p' RETURN id(r), id(a), id(b)",
+	"MATCH (a)-[r:U]->(b) RETURN id(r), id(a), id(b)",
 }
 
 func TestRelIndex_DurableWithExactParity(t *testing.T) {
 	t.Parallel()
-	for _, snap := range []bool{false, true} {
-		t.Run(fmt.Sprintf("checkpoint=%v", snap), func(t *testing.T) {
-			t.Parallel()
-			dir := t.TempDir()
-			eng, g, w := riOpen(t, dir)
-			riMust(t, eng, "UNWIND range(0, 9) AS i CREATE (:N {n: i})")
-			riMust(t, eng, "MATCH (a:N), (b:N) WHERE b.n = (a.n + 1) % 10 CREATE (a)-[:T {w: a.n % 3}]->(b), (a)-[:T {w: 'p'}]->(b), (a)-[:U]->(b)")
-			riMust(t, eng, "CREATE INDEX tw FOR ()-[r:T]-() ON (r.w) OPTIONS {indexType: 'btree'}")
-			riMust(t, eng, "CREATE LOOKUP INDEX lk FOR ()-[r]-() ON EACH type(r)")
-			riMust(t, eng, "MATCH ()-[r:T]->() WHERE r.w = 2 SET r.w = 7")
-			before := dumpRelIndex(relIndexOf(t, g, "tw"))
-			lkBefore := len(relIndexOf(t, g, "lk").SeekType("U", nil))
-			if snap {
-				riCheckpoint(t, dir, eng, g, w)
-			}
-			if err := w.Close(); err != nil {
-				t.Fatal(err)
-			}
+	dir := filepath.Join(t.TempDir(), "db")
+	eng, o := riOpenPaged(t, dir)
+	riMust(t, eng, "UNWIND range(0, 9) AS i CREATE (:N {n: i})")
+	riMust(t, eng, "MATCH (a:N), (b:N) WHERE b.n = (a.n + 1) % 10 CREATE (a)-[:T {w: a.n % 3}]->(b), (a)-[:T {w: 'p'}]->(b), (a)-[:U]->(b)")
+	riMust(t, eng, "CREATE INDEX tw FOR ()-[r:T]-() ON (r.w) OPTIONS {indexType: 'btree'}")
+	riMust(t, eng, "CREATE LOOKUP INDEX lk FOR ()-[r]-() ON EACH type(r)")
+	riMust(t, eng, "MATCH ()-[r:T]->() WHERE r.w = 2 SET r.w = 7")
+	before := make([][]string, len(riIndexProbes))
+	for i, q := range riIndexProbes {
+		before[i] = riRows(t, eng, q)
+		if len(before[i]) == 0 {
+			t.Fatalf("%s: no row before the reopen, so parity proves nothing", q)
+		}
+	}
+	riClosePaged(t, o)
 
-			eng2, g2, w2 := riOpen(t, dir)
-			defer func() { _ = w2.Close() }()
-			if after := dumpRelIndex(relIndexOf(t, g2, "tw")); !slices.Equal(after, before) {
-				t.Fatalf("parity lost across reopen:\nbefore %v\nafter  %v", before, after)
-			}
-			if got := len(relIndexOf(t, g2, "lk").SeekType("U", nil)); got != lkBefore || got != 10 {
-				t.Fatalf("lookup parity: %d, want %d", got, lkBefore)
-			}
-			if got, want := dumpRelIndex(relIndexOf(t, g2, "tw")), truthDump(t, eng2); !slices.Equal(got, want) {
-				t.Fatalf("recovered index disagrees with the graph:\n%v\n%v", got, want)
-			}
-			rows := riRows(t, eng2, "SHOW INDEXES YIELD name, entityType")
-			if !slices.Equal(rows, []string{`"lk"|"RELATIONSHIP"|`, `"tw"|"RELATIONSHIP"|`}) {
-				t.Fatalf("SHOW after reopen: %v", rows)
-			}
-			// The recovered index is maintained and used.
-			riMust(t, eng2, "MATCH ()-[r:T]->() WHERE r.w = 7 SET r.w = 8")
-			if rows := riRows(t, eng2, "MATCH (a)-[r:T]->(b) WHERE r.w = 8 RETURN id(r)"); len(rows) != 3 {
-				t.Fatalf("w=8 rows %v", rows)
-			}
-			if !planUsesRelIndex(t, eng2, "MATCH (a)-[r:T]->(b) WHERE r.w = 8 RETURN id(r)") {
-				t.Fatal("the recovered index was not used")
-			}
-			// A DROP is durable.
-			riMust(t, eng2, "DROP INDEX tw")
-			if err := w2.Sync(); err != nil {
-				t.Fatal(err)
-			}
-		})
+	eng2, o2 := riOpenPaged(t, dir)
+	defer riClosePaged(t, o2)
+	plain := NewEngineWithOptions(eng2.g, EngineOptions{DisableRelationshipIndexSeek: true})
+	for i, q := range riIndexProbes {
+		if after := riRows(t, eng2, q); !slices.Equal(after, before[i]) {
+			t.Fatalf("%s: parity lost across reopen:\nbefore %v\nafter  %v", q, before[i], after)
+		}
+		if got, want := riRows(t, eng2, q), riRows(t, plain, q); !slices.Equal(got, want) {
+			t.Fatalf("%s: recovered index disagrees with the scan:\n%v\n%v", q, got, want)
+		}
+	}
+	if got := riRows(t, eng2, "MATCH ()-[r:U]->() RETURN id(r)"); len(got) != 10 {
+		t.Fatalf("lookup parity: %d :U relationships, want 10", len(got))
+	}
+	rows := riRows(t, eng2, "SHOW INDEXES YIELD name, entityType")
+	if !slices.Equal(rows, []string{`"lk"|"RELATIONSHIP"|`, `"tw"|"RELATIONSHIP"|`}) {
+		t.Fatalf("SHOW after reopen: %v", rows)
+	}
+	// The recovered index is maintained and used.
+	riMust(t, eng2, "MATCH ()-[r:T]->() WHERE r.w = 7 SET r.w = 8")
+	if rows := riRows(t, eng2, "MATCH (a)-[r:T]->(b) WHERE r.w = 8 RETURN id(r)"); len(rows) != 3 {
+		t.Fatalf("w=8 rows %v", rows)
+	}
+	if !planUsesRelIndex(t, eng2, "MATCH (a)-[r:T]->(b) WHERE r.w = 8 RETURN id(r)") {
+		t.Fatal("the recovered index was not used")
 	}
 }
 
 // TestRelIndex_DropDurable: a dropped relationship index stays dropped.
 func TestRelIndex_DropDurable(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	eng, _, w := riOpen(t, dir)
+	dir := filepath.Join(t.TempDir(), "db")
+	eng, o := riOpenPaged(t, dir)
 	riMust(t, eng, "CREATE INDEX tw FOR ()-[r:T]-() ON (r.w)")
 	riMust(t, eng, "DROP INDEX tw")
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	eng2, _, w2 := riOpen(t, dir)
-	defer func() { _ = w2.Close() }()
+	riClosePaged(t, o)
+	eng2, o2 := riOpenPaged(t, dir)
+	defer riClosePaged(t, o2)
 	if rows := riRows(t, eng2, "SHOW INDEXES YIELD name"); len(rows) != 0 {
 		t.Fatalf("dropped index resurrected: %v", rows)
 	}
@@ -496,183 +425,4 @@ func planUsesRelIndex(t *testing.T, eng *Engine, q string) bool {
 		t.Fatalf("Explain(%q): %v", q, err)
 	}
 	return strings.Contains(plan, "DirectedRelationship")
-}
-
-// TestRelIndex_WritersRunDuringBackfill (audit F5): CREATE INDEX holds no gate
-// while it backfills, so autocommit writers — creates, property changes, type
-// changes and deletions of relationships — run to completion inside that window
-// without waiting for it, and the catch-up replay leaves the registered index
-// equal to a scan.
-func TestRelIndex_WritersRunDuringBackfill(t *testing.T) {
-	t.Parallel()
-	for _, ddl := range []string{
-		"CREATE INDEX tw FOR ()-[r:T]-() ON (r.w) OPTIONS {indexType: 'btree'}",
-		"CREATE LOOKUP INDEX tw FOR ()-[r]-() ON EACH type(r)",
-	} {
-		t.Run(ddl[:12], func(t *testing.T) {
-			t.Parallel()
-			g := lpg.New[string, float64](adjlist.Config{})
-			eng := NewEngine(g)
-			riMust(t, eng, "UNWIND range(1, 400) AS i CREATE (:N {n: i})-[:T {w: i % 9}]->(:N {n: -i})")
-			writes := []string{
-				"MATCH (a:N {n: 1}), (b:N {n: 2}) CREATE (a)-[:T {w: 3}]->(b), (a)-[:T {w: 3}]->(b)",
-				"MATCH (a:N {n: 5})-[r:T]->() SET r.w = 3",
-				"MATCH (a:N {n: 6})-[r:T]->() DELETE r",
-				"MATCH (a:N {n: 7}) DETACH DELETE a",
-				"MATCH (a:N {n: 8}), (b:N {n: -8}) CREATE (a)-[:U {w: 3}]->(b)",
-			}
-			hooked := make(chan error, 1)
-			eng.relIndexBackfilledHookForTest = func() {
-				done := make(chan error, 1)
-				go func() {
-					for _, q := range writes {
-						if err := riRun(t, eng, q); err != nil {
-							done <- fmt.Errorf("%s: %w", q, err)
-							return
-						}
-					}
-					done <- nil
-				}()
-				select {
-				case err := <-done:
-					hooked <- err
-				case <-time.After(5 * time.Second):
-					hooked <- errors.New("a writer waited for the index build")
-				}
-			}
-			riMust(t, eng, ddl)
-			if err := <-hooked; err != nil {
-				t.Fatal(err)
-			}
-			idx := relIndexOf(t, g, "tw")
-			if idx.IndexKind() == relprop.KindLookup {
-				for _, typ := range []string{"T", "U"} {
-					got := len(idx.SeekType(typ, nil))
-					want := len(riRows(t, eng, fmt.Sprintf("MATCH ()-[r:%s]->() RETURN id(r)", typ)))
-					if got != want {
-						t.Fatalf("LOOKUP %s: index %d, scan %d", typ, got, want)
-					}
-				}
-				return
-			}
-			if got, want := dumpRelIndex(idx), truthDump(t, eng); !slices.Equal(got, want) {
-				t.Fatalf("index after the catch-up:\n%v\nscan\n%v", got, want)
-			}
-		})
-	}
-}
-
-// TestIndexDefsFromRecovery_UnknownKind (audit F6): an unknown durable kind is
-// not read as a node btree.
-func TestIndexDefsFromRecovery_UnknownKind(t *testing.T) {
-	t.Parallel()
-	defs := IndexDefsFromRecovery([]recovery.IndexRecord{
-		{Kind: txn.IndexKindBSI + 1, Name: "x"},
-		{Kind: txn.IndexKindRelBTree, Name: "r", Label: "T", Property: "w"},
-		{Kind: txn.IndexKindBSI, Name: "b", Label: "L", Property: "p"},
-	})
-	if len(defs) != 2 || defs[0].Name != "r" || defs[0].Kind != IndexKindRelationshipBTree ||
-		defs[1].Name != "b" || defs[1].Kind != IndexKindBSI || defs[1].wireKind() != txn.IndexKindBSI {
-		t.Fatalf("defs %+v", defs)
-	}
-}
-
-// TestRelIndex_ReversePairCommitsSerialise is the companion of
-// TestAudit2166_ReversePairCommitRace for the fixed code (audit F1): T1 pauses
-// inside its commit-time delivery for a change on a→b, and T2 changes b→a. With
-// the end node's shard locked too, T2 is ordered behind T1, and after both the
-// index equals the graph.
-func TestRelIndex_ReversePairCommitsSerialise(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
-	eng := NewEngine(g)
-	plain := NewEngineWithOptions(g, EngineOptions{DisableRelationshipIndexSeek: true})
-	riMust(t, eng, "UNWIND range(0, 15) AS i CREATE (:N {n: i})")
-
-	// Pick two nodes whose commit-apply shards differ, so T2 is not ordered
-	// behind T1 by the shard lock.
-	ids := map[int]graph.NodeID{}
-	for _, row := range riRows(t, plain, "MATCH (n:N) RETURN n.n, id(n)") {
-		f := strings.Split(row, "|")
-		n, _ := strconv.Atoi(f[0])
-		id, _ := strconv.ParseUint(f[1], 10, 64)
-		ids[n] = graph.NodeID(id)
-	}
-	a, b := -1, -1
-	for i := 0; i < 16 && b < 0; i++ {
-		for j := i + 1; j < 16; j++ {
-			if lpg.CommitApplyShard(ids[i]) != lpg.CommitApplyShard(ids[j]) {
-				a, b = i, j
-				break
-			}
-		}
-	}
-	if b < 0 {
-		t.Fatal("no two nodes on distinct commit-apply shards")
-	}
-	riMust(t, eng, fmt.Sprintf("MATCH (a:N {n: %d}), (b:N {n: %d}) CREATE (a)-[:T {w: 1}]->(b), (b)-[:T {w: 1}]->(a)", a, b))
-	riMust(t, eng, "CREATE INDEX tw FOR ()-[r:T]-() ON (r.w)")
-
-	ctx := context.Background()
-	tx, err := eng.BeginTx(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := tx.ExecAny(fmt.Sprintf("MATCH (:N {n: %d})-[r:T]->(:N {n: %d}) SET r.w = 2", a, b), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for res.Next() {
-	}
-	if err := res.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	paused, resume := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	eng.indexDeliveredHookForTest = func() { once.Do(func() { close(paused); <-resume }) }
-	committed := make(chan error, 1)
-	go func() { committed <- tx.Commit() }()
-	<-paused
-
-	t2 := make(chan error, 1)
-	go func() {
-		t2 <- riRun(t, eng, fmt.Sprintf("MATCH (:N {n: %d})-[r:T]->(:N {n: %d}) SET r.w = 3", b, a))
-	}()
-	t2Ran := false
-	select {
-	case err := <-t2:
-		t2Ran = true
-		if err != nil {
-			t.Fatalf("T2: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-	}
-	close(resume)
-	if err := <-committed; err != nil {
-		t.Fatalf("T1 commit: %v", err)
-	}
-	// The F1 fix orders T2 behind T1: both reconcile the pair {a, b}, so both
-	// lock shard(a) and shard(b). T2 must NOT have run while T1 was paused.
-	if t2Ran {
-		t.Fatal("T2 ran while T1 was paused inside its delivery: commits on one pair are not serialised")
-	}
-	if err := <-t2; err != nil {
-		t.Fatalf("T2: %v", err)
-	}
-	eng.indexDeliveredHookForTest = nil
-
-	for _, v := range []int{1, 2, 3} {
-		got, want := auditIndexHandles(t, g, "tw", float64(v)), auditScanHandles(t, plain, v)
-		if !slices.Equal(got, want) {
-			t.Errorf("w=%d: index handles %v, graph handles %v (index diverged from the graph)", v, got, want)
-		}
-		// The user-visible effect: the planned seek against the scan.
-		q := fmt.Sprintf("MATCH (a)-[r:T]->(b) WHERE r.w = %d RETURN id(r)", v)
-		if !planUsesRelIndex(t, eng, q) {
-			t.Fatalf("%s: the index was not planned", q)
-		}
-		if gotRows, wantRows := riRows(t, eng, q), riRows(t, plain, q); !slices.Equal(gotRows, wantRows) {
-			t.Errorf("%s: index plan %v, scan %v", q, gotRows, wantRows)
-		}
-	}
 }

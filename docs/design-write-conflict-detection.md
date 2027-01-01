@@ -1,5 +1,19 @@
 # Write-write conflict detection
 
+> **Current state (sprint 382, 2026-12-16).** This document specifies conflict
+> detection for the in-memory engine, which was deleted in `821f116a`. Every
+> `graph/lpg` file, store and identifier it names below describes that deleted
+> code. The paged engine detects write-write conflicts with first-updater-wins
+> claims at node granularity (D19): a storage transaction (`graph/lpg/paged`
+> `Tx`, `tx.go`) claims each record it writes in place, and a writer that meets
+> another transaction's uncommitted claim is refused with an `*mvcc.Conflict`
+> wrapping `mvcc.ErrSerializationConflict`. A bounded write
+> (`paged.Graph.Update`) waits for the holder or backs off and runs again; an
+> implicit single write (`implicitWrite`) also reruns on a fresh snapshot when a
+> later commit refused it, up to `mvcc.DefaultWaitBudget`, then fails with
+> `mvcc.ErrWaitBudgetExceeded`; a refusal by an explicit transaction still in
+> flight is returned at once.
+
 **Status:** **implemented** — the specification for rmp #2300, sprint 334
 **Date:** 2026-08-02
 **Audit:** [`audit-mvcc-sole-cc-2026-08-02.md`](audit-mvcc-sole-cc-2026-08-02.md) §4.3

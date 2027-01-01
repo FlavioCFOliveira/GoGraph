@@ -23,7 +23,7 @@ package exec
 // `REMOVE n:Label` takes the node back OUT of the constraint, so it must give the
 // value back. Omitting that leaves a phantom reservation that refuses a later
 // legitimate write of the same value for ever — the failure mode #1342 records and
-// the one cypher/exec/constraint_journal.go warns about in as many words.
+// the one a captured alias of per-row state produces.
 //
 // # Two guards that are not optional
 //
@@ -56,6 +56,8 @@ package exec
 // schema with no constraints at all, once rmp #2306 let writers overlap.
 
 import (
+	"errors"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
@@ -74,8 +76,7 @@ import (
 // unpublished label write would suppress the reservation) on this transaction's
 // behalf.
 //
-// It is an OPTIONAL interface asserted at the call site, following the shape
-// [constraintJournal] established. The fallback is not a degradation: a mutator
+// It is an OPTIONAL interface asserted at the call site. The fallback is not a degradation: a mutator
 // that does not implement it carries no transaction at all (the read-only and
 // test stubs), and for such a caller the present IS its view.
 type txVisibleNodeReader interface {
@@ -173,8 +174,10 @@ func (r nodeStateReader) property(n, key string) (lpg.PropertyValue, bool) {
 //
 // It returns a *ConstraintViolationError wrapping [ErrConstraintViolation] when
 // the node's value for a constrained property is already held under that label.
-// Each reservation is journaled through [reserveConstraintValue], so a rolled-back
-// statement gives back exactly what it took.
+// Nothing records an inverse here: no mutator of the module owns a
+// [ConstraintTxn], and on the paged engine a UNIQUE reservation is an entry of
+// the constraint's B+tree, which the storage transaction's abort removes
+// (store/index Constraints.InsertUnique).
 //
 // It MUST be called BEFORE [GraphMutator.SetNodeLabel]: the already-carries-it
 // guard reads the node's labels, and after the write that guard would suppress
@@ -182,7 +185,7 @@ func (r nodeStateReader) property(n, key string) (lpg.PropertyValue, bool) {
 //
 // Callers gate on [ConstraintRegistry.HasAnyUnique]; reg must be non-nil.
 func reserveLabelUnique(
-	reg *ConstraintRegistry, mutator GraphMutator, mgr *index.Manager,
+	reg *ConstraintRegistry, mgr *index.Manager,
 	rd nodeStateReader, nodeKey, label string,
 ) error {
 	props := reg.UniqueProperties(label)
@@ -201,7 +204,7 @@ func reserveLabelUnique(
 		if !ok || value.Kind() == 0 {
 			continue // null: not constrained by UNIQUE
 		}
-		if err := reserveConstraintValue(reg, mutator, []string{label}, prop, value, mgr); err != nil {
+		if err := reg.ReserveSetProperty(nil, []string{label}, prop, value, mgr); err != nil {
 			return err
 		}
 	}
@@ -212,16 +215,13 @@ func reserveLabelUnique(
 // from nodeKey frees, so a later legitimate write of the same value is not
 // refused by a phantom.
 //
-// Each release is journaled through [releaseConstraintValue], so a rolled-back
-// REMOVE puts the reservation back.
-//
 // It MUST be called BEFORE [GraphMutator.RemoveNodeLabel]: it reads both the
 // node's membership and its property values, and after the write neither is
 // available to read.
 //
 // Callers gate on [ConstraintRegistry.HasAnyUnique]; reg must be non-nil.
 func releaseLabelUnique(
-	reg *ConstraintRegistry, mutator GraphMutator,
+	reg *ConstraintRegistry,
 	rd nodeStateReader, nodeKey, label string,
 ) {
 	props := reg.UniqueProperties(label)
@@ -238,7 +238,7 @@ func releaseLabelUnique(
 		if !ok || value.Kind() == 0 {
 			continue // null: nothing was ever reserved
 		}
-		releaseConstraintValue(reg, mutator, []string{label}, prop, value)
+		reg.ReleasePropertyValue(nil, []string{label}, prop, value)
 	}
 }
 
@@ -282,7 +282,7 @@ func EnforceUniqueOnLabelSet(
 	if reg == nil || !reg.HasAnyUnique() {
 		return nil
 	}
-	return reserveLabelUnique(reg, mutator, mgr, nodeStateReaderFor(mutator), nodeKey, label)
+	return reserveLabelUnique(reg, mgr, nodeStateReaderFor(mutator), nodeKey, label)
 }
 
 // EnforceUniqueOnLabelRemove gives back what detaching label frees. It MUST run
@@ -295,7 +295,7 @@ func EnforceUniqueOnLabelRemove(
 	if reg == nil || !reg.HasAnyUnique() {
 		return
 	}
-	releaseLabelUnique(reg, mutator, nodeStateReaderFor(mutator), nodeKey, label)
+	releaseLabelUnique(reg, nodeStateReaderFor(mutator), nodeKey, label)
 }
 
 // EnforceUniqueOnPropertySet is the PROPERTY half of the choke point (rmp #2358):
@@ -337,9 +337,9 @@ func EnforceUniqueOnPropertySet(
 	}
 	rd := nodeStateReaderFor(mutator)
 	if old, had := rd.property(nodeKey, key); had && old.Kind() != 0 {
-		releaseConstraintValue(reg, mutator, labels, key, old)
+		reg.ReleasePropertyValue(nil, labels, key, old)
 	}
-	return reserveConstraintValue(reg, mutator, labels, key, value, mgr)
+	return reg.ReserveSetProperty(nil, labels, key, value, mgr)
 }
 
 // EnforceUniqueOnPropertyDelete gives back what removing a property frees, so a
@@ -359,6 +359,18 @@ func EnforceUniqueOnPropertyDelete(
 	}
 	rd := nodeStateReaderFor(mutator)
 	if old, had := rd.property(nodeKey, key); had && old.Kind() != 0 {
-		releaseConstraintValue(reg, mutator, labels, key, old)
+		reg.ReleasePropertyValue(nil, labels, key, old)
 	}
+}
+
+// isConstraintViolation reports whether err is (or wraps) a constraint violation.
+//
+// It exists because enforcement moved INSIDE the mutator (rmp #2358): a write
+// method now returns either a genuine write failure, which its caller wraps with
+// operator context, or a violation, which must reach the caller UNWRAPPED so
+// errors.As can recover the typed *ConstraintViolationError the Bolt layer reports.
+// Wrapping a violation in an operator's own message is not cosmetic — it changes the
+// error TYPE a driver sees, and the TCK asserts on that type.
+func isConstraintViolation(err error) bool {
+	return errors.Is(err, ErrConstraintViolation)
 }

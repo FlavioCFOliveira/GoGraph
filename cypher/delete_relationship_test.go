@@ -24,8 +24,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestDelete_RelationshipPlannerGap asserts that `DELETE r` (where r is a
@@ -36,7 +35,7 @@ import (
 // or raised ErrDeleteNodeHasRelationships.
 func TestDelete_RelationshipPlannerGap(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -72,7 +71,7 @@ func TestDelete_RelationshipPlannerGap(t *testing.T) {
 	}
 	res.Close()
 
-	if g.AdjList().HasEdge(aliceKey, bobKey) {
+	if lpgtest.HasEdge(t, g, aliceKey, bobKey) {
 		t.Errorf("DELETE r did not remove the edge between %q and %q", aliceKey, bobKey)
 	}
 }
@@ -82,7 +81,7 @@ func TestDelete_RelationshipPlannerGap(t *testing.T) {
 // and its incident edges.
 func TestDelete_RelationshipViaDetachDelete(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	drainRunInTx(t, eng, `CREATE (:SrcDel {name: "src"})`)
@@ -95,7 +94,7 @@ func TestDelete_RelationshipViaDetachDelete(t *testing.T) {
 		t.Fatalf("AddEdge: %v", err)
 	}
 
-	if !g.AdjList().HasEdge(srcKey, dstKey) {
+	if !lpgtest.HasEdge(t, g, srcKey, dstKey) {
 		t.Fatal("edge not present before DETACH DELETE")
 	}
 
@@ -103,16 +102,12 @@ func TestDelete_RelationshipViaDetachDelete(t *testing.T) {
 	drainRunInTx(t, eng, `MATCH (n:SrcDel) DETACH DELETE n`)
 
 	// Edge is gone.
-	if g.AdjList().HasEdge(srcKey, dstKey) {
+	if lpgtest.HasEdge(t, g, srcKey, dstKey) {
 		t.Error("edge still present after DETACH DELETE src")
 	}
 
 	// dst (DstDel) must still exist.
-	lid, ok := g.Registry().Lookup("DstDel")
-	if !ok {
-		t.Fatal("DstDel label not registered")
-	}
-	if bm := g.NodeIndex().Intersect(uint32(lid)); bm.IsEmpty() {
+	if len(portILabelled(t, g, "DstDel")) == 0 {
 		t.Fatal("DstDel node gone after DETACH DELETE src")
 	}
 

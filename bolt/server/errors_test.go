@@ -13,6 +13,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
@@ -206,12 +207,12 @@ func TestFailureCode(t *testing.T) {
 		{
 			name: "ErrWriteInReadOnlyTx",
 			err:  cypher.ErrWriteInReadOnlyTx,
-			want: "Neo.ClientError.Request.Invalid",
+			want: "Neo.ClientError.Statement.AccessMode",
 		},
 		{
 			name: "ErrWriteInReadOnlyTx wrapped",
 			err:  fmt.Errorf("bolt: run: %w", cypher.ErrWriteInReadOnlyTx),
-			want: "Neo.ClientError.Request.Invalid",
+			want: "Neo.ClientError.Statement.AccessMode",
 		},
 		{
 			// rmp #2819, #2942: a token too long for the WAL. Wrapped as the
@@ -221,8 +222,13 @@ func TestFailureCode(t *testing.T) {
 			want: "Neo.ClientError.Schema.TokenLengthError",
 		},
 		{
+			name: "lpg.ErrTooManyLabels wrapped",
+			err:  fmt.Errorf("exec: SetLabels SetNodeLabel: %w: a node would have 65536, maximum 65535", lpg.ErrTooManyLabels),
+			want: "Neo.ClientError.Data.DataUnsupportedByStoreFormat",
+		},
+		{
 			// rmp #2819: a constraint violation carrying the SENTINEL only and
-			// no typed error, exactly as cypher/api.go validatePreExisting
+			// no typed error, exactly as the engine
 			// builds its NOT NULL refusal. The typed-error row above this table
 			// covers the UNIQUE arm; this one covers the arm errors.As misses.
 			name: "exec.ErrConstraintViolation sentinel-only",

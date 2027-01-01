@@ -12,8 +12,7 @@ package mvcc
 //
 // That is not a new predicate. It is [Visible], applied to the chain head
 // instead of to a version being read — and the delta chains already run exactly
-// this expression to decide whether to undo a version, which is what
-// nodeLabelDelta.mustUndo is (graph/lpg/mvcc_labels.go:124-130). Asking
+// this expression to decide whether to undo a version. Asking
 // "would I have had to undo this version in order to read it?" and "may I
 // overwrite it?" are the same question, so they get the same answer from the
 // same code. Two definitions of visibility that can drift apart is precisely

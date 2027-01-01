@@ -3,6 +3,7 @@ package cypher
 import (
 	"context"
 	"errors"
+	"fmt"
 	"hash/maphash"
 	"sync"
 	"sync/atomic"
@@ -48,12 +49,19 @@ const DefaultPlanCacheCapacity = 1024
 // the decision.
 const planCacheShards = 16
 
+// planCacheMaxBytes bounds the memory the entries keep, by the upper bound each one states
+// ([planCacheEntry]). Every
+// shard has an equal part, and an entry over it is not cached: it is compiled again for
+// each execution.
+const planCacheMaxBytes = 256 << 20
+
 // planCacheSlot is one cached entry of a [planCacheShard]. The slots of a shard
 // are allocated once, at construction, and reused for its whole life, so
 // installing an entry allocates nothing beyond what the key map itself needs.
 type planCacheSlot struct {
 	key   string
 	value *planCacheEntry
+	bytes int64  // what the slot adds to the shard's bytes
 	hash  uint64 // the key's shard hash, which the ghost queue remembers
 	freq  uint8  // S3-FIFO access frequency, saturating at planCacheMaxFreq
 }
@@ -97,6 +105,7 @@ type planCacheGhost struct {
 	ring    []uint64
 	by      map[uint64]int32
 	head, n int32
+	cap     int32 // of ring, which add allocates with by: a cache that evicts nothing has no use for them
 }
 
 // take reports whether h is in the ghost and, when it is, removes it.
@@ -111,9 +120,12 @@ func (g *planCacheGhost) take(h uint64) bool {
 // add records h as the newest ghost, overwriting the oldest when full. A
 // zero-capacity ghost (a one-entry shard) records nothing.
 func (g *planCacheGhost) add(h uint64) {
-	c := int32(len(g.ring))
+	c := g.cap
 	if c == 0 {
 		return
+	}
+	if g.ring == nil {
+		g.ring, g.by = make([]uint64, c), make(map[uint64]int32, c)
 	}
 	var pos int32
 	if g.n < c {
@@ -143,7 +155,7 @@ func (g *planCacheGhost) reset() {
 
 // planCacheShardState is the state of one shard; [planCacheShard] pads it.
 type planCacheShardState struct {
-	mu    sync.Mutex // guards every other field; cap and sCap are written only at construction
+	mu    sync.Mutex // guards every other field; cap, sCap and maxBytes are written only at construction
 	by    map[string]int32
 	slots []planCacheSlot
 	free  []int32 // unused slot indices, a stack within a fixed backing array
@@ -152,6 +164,9 @@ type planCacheShardState struct {
 	ghost planCacheGhost
 	cap   int32 // this shard's entry bound
 	sCap  int32 // small-queue target: cap/10, at least 1
+
+	bytes    int64 // the memory of the entries, at most maxBytes
+	maxBytes int64 // written only at construction
 }
 
 // planCacheShardPadBytes pads [planCacheShard] out to a whole number of
@@ -236,6 +251,9 @@ type planCacheShard struct {
 // capacity, so no shard is ever given a bound of zero — a zero-bound shard
 // would silently make every key hashing to it permanently uncacheable.
 //
+// The memory of the entries has a bound of its own, [planCacheMaxBytes], in equal parts
+// for the shards. Only plans of long statements, or of very wide rows, reach it.
+//
 // # Metrics
 //
 // Hit, miss, eviction and invalidation events are reported via the
@@ -306,8 +324,9 @@ func newPlanCache(capacity int) *planCache {
 // rather than a division, and at most capacity so every shard is given a
 // bound of at least one entry.
 //
-// Every shard's slots, rings and ghost are allocated here, sized to its bound:
-// the small and main rings can each hold the whole shard, because an entry
+// Every shard's map, slots and rings are allocated once, with its first entry
+// ([planCacheShard.allocate]), and its ghost with its first eviction, sized to its bound:
+// an engine that runs few texts does not pay for all of them. The small and main rings can each hold the whole shard, because an entry
 // re-admitted from the ghost enters the main queue directly, and the ghost holds
 // as many hashes as the main queue's target, cap − sCap.
 func newPlanCacheWithShards(capacity, shards int) *planCache {
@@ -338,16 +357,20 @@ func newPlanCacheWithShards(capacity, shards int) *planCache {
 		}
 		s.cap = int32(sc)
 		s.sCap = max(1, s.cap/10)
-		s.by = make(map[string]int32, sc)
-		s.slots = make([]planCacheSlot, sc)
-		s.free = make([]int32, sc)
-		s.small.buf = make([]int32, sc)
-		s.main.buf = make([]int32, sc)
-		s.ghost.ring = make([]uint64, s.cap-s.sCap)
-		s.ghost.by = make(map[uint64]int32, s.cap-s.sCap)
-		s.resetFree()
+		s.maxBytes = planCacheMaxBytes / int64(n)
 	}
 	return c
+}
+
+// allocate gives an empty shard its map, slots and rings.
+func (s *planCacheShard) allocate() {
+	s.by = make(map[string]int32, s.cap)
+	s.slots = make([]planCacheSlot, s.cap)
+	s.free = make([]int32, s.cap)
+	s.small.buf = make([]int32, s.cap)
+	s.main.buf = make([]int32, s.cap)
+	s.ghost.cap = s.cap - s.sCap
+	s.resetFree()
 }
 
 // resetFree marks every slot unused.
@@ -358,17 +381,14 @@ func (s *planCacheShard) resetFree() {
 	}
 }
 
-// shardFor returns the shard that owns key. The seed is per-cache and drawn at
-// construction, so the shard a given query text lands in is not predictable
-// from outside the process — an attacker cannot craft a set of query texts that
-// all collide on one shard and evict a hot plan from it.
-func (c *planCache) shardFor(key string) *planCacheShard {
-	s, _ := c.locate(key)
-	return s
-}
-
 // locate returns the shard that owns key and the key's hash, which is also what
-// the ghost queue remembers.
+// the ghost queue remembers. The seed is per-cache and drawn at construction, so
+// the shard a given query text lands in is not predictable from outside the
+// process — an attacker cannot craft a set of query texts that all collide on one
+// shard and evict a hot plan from it.
+//
+// Every statement calls it, and TestPlanCache_ShardLookupInlines fails when the
+// compiler stops inlining it.
 func (c *planCache) locate(key string) (*planCacheShard, uint64) {
 	h := maphash.String(c.seed, key)
 	return &c.shards[h&c.mask], h
@@ -392,7 +412,7 @@ func (c *planCache) get(key string) (*planCacheEntry, bool) {
 // ([Engine.parseAndAnalyseContext]). It still records the access in the entry's
 // S3-FIFO frequency.
 func (c *planCache) lookup(key string) (*planCacheEntry, bool) {
-	s := c.shardFor(key)
+	s, _ := c.locate(key)
 	s.mu.Lock()
 	i, ok := s.by[key]
 	var v *planCacheEntry
@@ -421,9 +441,11 @@ func (s *planCacheShard) touch(i int32) *planCacheEntry {
 // semantics: true when a previously-installed entry was returned, false when
 // the supplied entry was installed.
 //
-// When installing forces eviction, exactly one entry OF THAT SHARD is dropped by
-// the S3-FIFO rule and metrics.cypher.plan_cache.evictions is incremented. See
-// the eviction contract on [planCache].
+// When installing exceeds the number of entries OF THAT SHARD, exactly one of them is
+// dropped by the S3-FIFO rule; when it exceeds the shard's bytes, as many as it needs.
+// metrics.cypher.plan_cache.evictions counts them. An entry of more bytes than a whole
+// shard may keep is not installed: the call returns (entry, false). See the eviction
+// contract on [planCache].
 func (c *planCache) loadOrStore(key string, entry *planCacheEntry) (*planCacheEntry, bool) {
 	return c.loadOrStoreAt(key, entry, c.generation())
 }
@@ -451,29 +473,33 @@ func (c *planCache) loadOrStoreAt(key string, entry *planCacheEntry, gen uint64)
 		s.mu.Unlock()
 		return entry, false
 	}
-	evicted := false
-	if int32(len(s.by)) >= s.cap {
-		s.evict()
-		evicted = true
+	bytes := entry.cacheBytes + int64(len(key))
+	if bytes > s.maxBytes {
+		s.mu.Unlock()
+		return entry, false
 	}
+	if s.by == nil {
+		s.allocate()
+	}
+	before := len(s.by)
+	for int32(len(s.by)) >= s.cap || s.bytes+bytes > s.maxBytes {
+		s.evict()
+	}
+	evicted := before - len(s.by)
+	s.bytes += bytes
 	i := s.free[len(s.free)-1]
 	s.free = s.free[:len(s.free)-1]
-	s.slots[i] = planCacheSlot{key: key, value: entry, hash: h}
+	s.slots[i] = planCacheSlot{key: key, value: entry, bytes: bytes, hash: h}
 	s.by[key] = i
 	if s.ghost.take(h) {
 		s.main.push(i)
 	} else {
 		s.small.push(i)
 	}
-	var size int64
-	if evicted {
-		size = c.size.Load() // one out, one in
-	} else {
-		size = c.size.Add(1)
-	}
+	size := c.size.Add(int64(1 - evicted))
 	s.mu.Unlock()
-	if evicted {
-		metrics.IncCounter("cypher.plan_cache.evictions", 1)
+	if evicted > 0 {
+		metrics.IncCounter("cypher.plan_cache.evictions", uint64(evicted))
 	}
 	c.publishSize(size)
 	return entry, false
@@ -482,9 +508,10 @@ func (c *planCache) loadOrStoreAt(key string, entry *planCacheEntry, gen uint64)
 // evict drops exactly one entry from a full shard: from the small queue while it
 // holds at least its target share, from the main queue otherwise. A full shard
 // with fewer than sCap small entries holds at least one main entry, so the
-// chosen queue is never empty.
+// chosen queue is never empty. In a shard that is not full, and holds an entry, it can
+// instead move the whole small queue to the main one, from which the next call drops.
 func (s *planCacheShard) evict() {
-	if s.small.n >= s.sCap {
+	if s.small.n >= s.sCap || s.main.n == 0 {
 		s.evictSmall()
 		return
 	}
@@ -530,6 +557,7 @@ func (s *planCacheShard) evictMain() {
 
 // drop removes slot i from the map and frees it, releasing its key and entry.
 func (s *planCacheShard) drop(i int32) {
+	s.bytes -= s.slots[i].bytes
 	delete(s.by, s.slots[i].key)
 	s.slots[i] = planCacheSlot{}
 	s.free = append(s.free, i)
@@ -575,6 +603,7 @@ func (c *planCache) clear() {
 		removed += len(s.by)
 		clear(s.by)
 		clear(s.slots)
+		s.bytes = 0
 		s.resetFree()
 		s.small.head, s.small.n = 0, 0
 		s.main.head, s.main.n = 0, 0
@@ -618,35 +647,118 @@ func (c *planCache) Capacity() int { return c.cap }
 // operational introspection.
 func (c *planCache) Shards() int { return len(c.shards) }
 
-// mergeAutoParams returns params extended with the auto-parameters
-// [parser.StripLiterals] hoisted out of the query text, each bound to the value
-// of the literal it replaced: an [expr.StringValue] or an [expr.IntegerValue].
+const (
+	// rewriteSlots is the number of texts whose rewrite a [rewriteMemo] can hold, and
+	// rewriteMaxText the longest text it holds. Together they bound its memory: at most
+	// about 1.5 MiB for an engine, and some tens of KiB for the texts of an application.
+	rewriteSlots   = 256
+	rewriteMaxText = 2 << 10
+)
+
+// rewriteMemo keeps what [parser.StripLiterals] made of the texts that an engine is given again
+// and again, so that a statement that is repeated as it is does not pay for the scan, the new text
+// and the map of its values each time (rmp #4248). The rewrite is a function of the text alone, so
+// nothing ever invalidates it; the plan is still looked up, under the new text, in the [planCache].
 //
-// The caller's map is never mutated: it belongs to the caller, may be reused
-// across executions, and may be read concurrently. When there is nothing to
-// merge the original map is returned unchanged, so the common path allocates
-// nothing. The returned map is owned by this execution alone; nothing stores it
-// on the shared plan-cache entry.
+// A text has one slot, by its hash. It takes the slot when it comes twice with no other text of that
+// slot in between: statements that differ in a literal pass by and leave a hash, not a copy.
 //
-// Auto-parameter names carry a reserved prefix and are backtick-quoted in the
-// rewritten text, and StripLiterals refuses a query that already contains the
-// prefix, so they cannot collide with a user parameter.
-func mergeAutoParams(params map[string]expr.Value, auto []parser.AutoParam) map[string]expr.Value {
-	if len(auto) == 0 {
-		return params
+// It is safe for concurrent use and takes no lock. A text that it holds costs two reads.
+type rewriteMemo struct {
+	seed  maphash.Seed
+	slots [rewriteSlots]rewriteSlot
+}
+
+type rewriteSlot struct {
+	seen atomic.Uint64 // hash of the last text that was not kept here
+	kept atomic.Pointer[rewrite]
+}
+
+// rewrite is one result of [parser.StripLiterals]. It is immutable.
+type rewrite struct {
+	query, stripped string
+	lits            hoistedLiterals
+	ok              bool
+}
+
+func newRewriteMemo() *rewriteMemo { return &rewriteMemo{seed: maphash.MakeSeed()} }
+
+// strip is [parser.StripLiterals].
+func (m *rewriteMemo) strip(query string) (stripped string, lits hoistedLiterals, ok bool) {
+	if len(query) > rewriteMaxText {
+		stripped, lits.params, ok = parser.StripLiterals(query)
+		return stripped, lits, ok
 	}
-	out := make(map[string]expr.Value, len(params)+len(auto))
+	h := maphash.String(m.seed, query)
+	s := &m.slots[h%rewriteSlots]
+	if r := s.kept.Load(); r != nil && r.query == query {
+		return r.stripped, r.lits, r.ok
+	}
+	stripped, lits.params, ok = parser.StripLiterals(query)
+	if s.seen.Swap(h) == h {
+		lits.values = lits.bind(nil)
+		s.kept.Store(&rewrite{query: query, stripped: stripped, lits: lits, ok: ok})
+	}
+	return stripped, lits, ok
+}
+
+// hoistedLiterals are the literals that [parser.StripLiterals] took out of a text, none in the
+// zero value. It is immutable.
+type hoistedLiterals struct {
+	params []parser.AutoParam
+	values map[string]expr.Value // of params, by name; nil when nobody has made it
+}
+
+// bind returns a new map of params and the literals, or nil when there is neither.
+func (l hoistedLiterals) bind(params map[string]expr.Value) map[string]expr.Value {
+	if len(params)+len(l.params) == 0 {
+		return nil
+	}
+	out := make(map[string]expr.Value, len(params)+len(l.params))
 	for k, v := range params {
 		out[k] = v
 	}
-	for _, a := range auto {
-		if a.Kind == parser.AutoInteger {
+	if l.values != nil {
+		for k, v := range l.values {
+			out[k] = v
+		}
+		return out
+	}
+	for i := range l.params {
+		switch a := &l.params[i]; a.Kind {
+		case parser.AutoInteger:
 			out[a.Name] = expr.IntegerValue(a.Int)
-		} else {
+		case parser.AutoFloat:
+			out[a.Name] = expr.FloatValue(a.Float)
+		default:
 			out[a.Name] = expr.StringValue(a.Str)
 		}
 	}
 	return out
+}
+
+// mergeAutoParams returns params extended with the auto-parameters
+// [parser.StripLiterals] hoisted out of the query text, each bound to the value
+// of the literal it replaced: an [expr.StringValue], an [expr.IntegerValue] or an
+// [expr.FloatValue].
+//
+// The caller's map is never mutated: it belongs to the caller, may be reused
+// across executions, and may be read concurrently. The same holds of the map returned:
+// when there is nothing to merge it is the caller's, and when the caller gave no
+// parameter it can be that of the [rewriteMemo], which every execution of the text
+// shares. So no execution writes to its parameters.
+//
+// Auto-parameter names carry a reserved prefix and are backtick-quoted in the
+// rewritten text, and StripLiterals refuses a query that already contains the
+// prefix, so they cannot collide with a user parameter.
+func mergeAutoParams(params map[string]expr.Value, auto hoistedLiterals) map[string]expr.Value {
+	switch {
+	case len(auto.params) == 0:
+		return params
+	case len(params) == 0 && auto.values != nil:
+		return auto.values
+	}
+	return auto.bind(params)
 }
 
 // planBuild is one in-flight compilation of a single cache key. done is
@@ -753,13 +865,23 @@ func newPlanBuildGroup() *planBuildGroup {
 // that pair is unambiguous as a signal. The panic itself is not recovered:
 // panics indicate programmer error and must surface.
 func (g *planBuildGroup) do(key string, gen uint64, build func(string) (*planCacheEntry, error)) (*planCacheEntry, error) {
+	return g.doContext(context.Background(), key, gen, build)
+}
+
+// doContext is [planBuildGroup.do] whose wait for the build of another caller ends with
+// ctx: that build can itself wait for memory (parse_memory.go).
+func (g *planBuildGroup) doContext(ctx context.Context, key string, gen uint64, build func(string) (*planCacheEntry, error)) (*planCacheEntry, error) {
 	g.mu.Lock()
 	if b, ok := g.inflight[key]; ok {
 		g.mu.Unlock()
 		if b.gen != gen {
 			return build(key)
 		}
-		<-b.done
+		select {
+		case <-b.done:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("cypher: parse: %w", ctx.Err())
+		}
 		if b.entry == nil && b.err == nil {
 			return build(key) // leader panicked; do not inherit its silence
 		}

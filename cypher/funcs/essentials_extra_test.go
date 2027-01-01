@@ -5,6 +5,7 @@ package funcs_test
 
 import (
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -84,7 +85,7 @@ func TestFn_Ceil(t *testing.T) {
 	}{
 		{expr.FloatValue(2.3), expr.FloatValue(3.0)},
 		{expr.FloatValue(-1.7), expr.FloatValue(-1.0)},
-		{expr.IntegerValue(5), expr.IntegerValue(5)},
+		{expr.IntegerValue(5), expr.FloatValue(5)},
 		{expr.Null, expr.Null},
 	}
 	for _, tc := range tests {
@@ -110,7 +111,7 @@ func TestFn_Floor(t *testing.T) {
 	}{
 		{expr.FloatValue(2.9), expr.FloatValue(2.0)},
 		{expr.FloatValue(-1.1), expr.FloatValue(-2.0)},
-		{expr.IntegerValue(5), expr.IntegerValue(5)},
+		{expr.IntegerValue(5), expr.FloatValue(5)},
 		{expr.Null, expr.Null},
 	}
 	for _, tc := range tests {
@@ -136,7 +137,7 @@ func TestFn_Round(t *testing.T) {
 	}{
 		{expr.FloatValue(2.5), expr.FloatValue(3.0)},
 		{expr.FloatValue(2.4), expr.FloatValue(2.0)},
-		{expr.IntegerValue(7), expr.IntegerValue(7)},
+		{expr.IntegerValue(7), expr.FloatValue(7)},
 		{expr.Null, expr.Null},
 	}
 	for _, tc := range tests {
@@ -199,14 +200,16 @@ func TestFn_Sign(t *testing.T) {
 }
 
 func TestFn_Sign_Float(t *testing.T) {
-	// sign(float) returns FloatValue(±1.0) via math.Copysign.
-	v := mustCall(t, "sign", expr.FloatValue(-2.5))
-	fv, ok := v.(expr.FloatValue)
-	if !ok {
-		t.Fatalf("sign(float) = %T, want FloatValue", v)
+	// openCypher 9: sign() returns an Integer, 0 for zero (rmp #3785).
+	for in, want := range map[expr.FloatValue]expr.IntegerValue{-2.5: -1, 0.1: 1, 0: 0} {
+		if v := mustCall(t, "sign", in); v != want {
+			t.Errorf("sign(%v) = %v (%T), want the Integer %v", in, v, v, want)
+		}
 	}
-	if float64(fv) != -1.0 {
-		t.Errorf("sign(-2.5) = %v, want -1.0", fv)
+	for _, in := range []float64{math.Copysign(0, -1), math.NaN()} {
+		if v := mustCall(t, "sign", expr.FloatValue(in)); v != expr.IntegerValue(0) {
+			t.Errorf("sign(%v) = %v (%T), want the Integer 0", in, v, v)
+		}
 	}
 }
 

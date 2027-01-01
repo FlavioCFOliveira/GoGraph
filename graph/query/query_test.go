@@ -4,14 +4,14 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func setupSocialGraph(tb testing.TB) (*lpg.Graph[string, int64], *csr.CSR[int64]) {
 	tb.Helper()
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(tb)
 	people := []string{"alice", "bob", "charlie", "dave", "erin"}
 	for _, p := range people {
 		if err := g.SetNodeLabel(p, "Person"); err != nil {
@@ -42,14 +42,14 @@ func setupSocialGraph(tb testing.TB) (*lpg.Graph[string, int64], *csr.CSR[int64]
 	if err := g.AddEdge("bob", "dave", 1); err != nil {
 		tb.Fatalf("AddEdge: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := lpgtest.CSR(tb, g)
 	return g, c
 }
 
 func TestQuery_MatchByLabel(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	got := e.Match().Vertex(WithLabel[string, int64]("Admin")).Collect()
 	sort.Strings(got)
 	if len(got) != 2 || got[0] != "alice" || got[1] != "dave" {
@@ -60,7 +60,7 @@ func TestQuery_MatchByLabel(t *testing.T) {
 func TestQuery_MatchByMultipleLabels(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	got := e.Match().Vertex(
 		WithLabel[string, int64]("Person"),
 		WithLabel[string, int64]("Admin"),
@@ -74,7 +74,7 @@ func TestQuery_MatchByMultipleLabels(t *testing.T) {
 func TestQuery_MatchByProperty(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	got := e.Match().Vertex(
 		WithLabel[string, int64]("Person"),
 		WithProperty[string, int64]("age", lpg.Int64Value(30)),
@@ -88,7 +88,7 @@ func TestQuery_MatchByProperty(t *testing.T) {
 func TestQuery_OneHop(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	// MATCH (a:Admin)-->(b) RETURN b
 	got := e.Match().
 		Vertex(WithLabel[string, int64]("Admin")).
@@ -103,7 +103,7 @@ func TestQuery_OneHop(t *testing.T) {
 func TestQuery_TwoHop(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	// MATCH (alice)-->()-->(c) RETURN c
 	got := e.Match().
 		Vertex(WithProperty[string, int64]("age", lpg.Int64Value(30)), WithLabel[string, int64]("Admin")).
@@ -119,7 +119,7 @@ func TestQuery_TwoHop(t *testing.T) {
 func TestQuery_UnknownLabel(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	got := e.Match().Vertex(WithLabel[string, int64]("Nonexistent")).Collect()
 	if len(got) != 0 {
 		t.Fatalf("unknown-label match must be empty, got %v", got)
@@ -129,7 +129,7 @@ func TestQuery_UnknownLabel(t *testing.T) {
 func TestQuery_Cardinality(t *testing.T) {
 	t.Parallel()
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	if e.Match().Vertex(WithLabel[string, int64]("Person")).Cardinality() != 5 {
 		t.Fatalf("Person count must be 5")
 	}
@@ -139,7 +139,7 @@ func TestQuery_FullScanFallback(t *testing.T) {
 	t.Parallel()
 	// When no label is provided, the seed scans all NodeIDs.
 	g, c := setupSocialGraph(t)
-	e := New(g, c)
+	e := New(t, g, c)
 	got := e.Match().Vertex(
 		WithProperty[string, int64]("age", lpg.Int64Value(25)),
 	).Collect()

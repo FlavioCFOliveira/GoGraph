@@ -389,11 +389,10 @@ func TestStdDevAgg(t *testing.T) {
 			expr.FloatValue(7), expr.FloatValue(9))
 		approxEq(t, "stdev", result, math.Sqrt(32.0/7.0), 1e-9)
 	})
-	t.Run("single-value-returns-null", func(t *testing.T) {
+	t.Run("single-value-zero", func(t *testing.T) {
+		// Neo4j 5.26.35 returns 0.0 (rmp #3919).
 		result := feedAll(newAgg(funcs.NewStdDevAgg()), expr.FloatValue(5.0))
-		if !expr.IsNull(result) {
-			t.Errorf("got %v, want NULL (sample stdev undefined for n=1)", result)
-		}
+		approxEq(t, "stdev-single", result, 0.0, 0)
 	})
 	t.Run("all-null-returns-null", func(t *testing.T) {
 		result := feedAll(newAgg(funcs.NewStdDevAgg()), expr.Null)

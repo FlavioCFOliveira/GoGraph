@@ -13,15 +13,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // pp3309Graph builds (c1:C {n:1})-[:R]->(a:A {k:'a'}),
 // (c2:C {n:2})-[:R]->(a), (c3:C {n:3})-[:R]->(b:A {k:'b'}).
 func pp3309Graph(t *testing.T) *cypher.Engine {
 	t.Helper()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	res, err := eng.RunAny(context.Background(),
 		`CREATE (a:A {k:'a'}), (b:A {k:'b'}),
 		        (c1:C {n:1}), (c2:C {n:2}), (c3:C {n:3}),

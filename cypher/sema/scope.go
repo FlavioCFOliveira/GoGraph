@@ -1,6 +1,10 @@
 package sema
 
-import "github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+import (
+	"slices"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+)
 
 // Symbol records the introduction point of a variable within a scope.
 type Symbol struct {
@@ -12,6 +16,8 @@ type Symbol struct {
 	Type string
 	// Pos is the source position where the variable was first introduced.
 	Pos ast.Position
+	// read, when set, is told each time a lookup finds the symbol.
+	read func(name string)
 }
 
 // Scope is a single layer of the variable-scope stack.
@@ -53,12 +59,31 @@ func (s *Scope) Define(name string, pos ast.Position, typ string) *ScopeError {
 	return nil
 }
 
+// redefine binds name in this scope to a symbol of the given type, in place of the
+// one it holds, if any: the alias of a projection hides an earlier variable.
+func (s *Scope) redefine(name string, pos ast.Position, typ string) {
+	s.symbols[name] = &Symbol{Name: name, Pos: pos, Type: typ}
+}
+
+// visible returns the sorted names of this scope and its ancestors.
+func (s *Scope) visible() []string {
+	var out []string
+	for cur := s; cur != nil; cur = cur.parent {
+		out = append(out, cur.Names()...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // Lookup searches for name starting in the current scope and walking up the
 // parent chain. It returns the Symbol and true when found, nil and false
 // otherwise.
 func (s *Scope) Lookup(name string) (*Symbol, bool) {
 	for cur := s; cur != nil; cur = cur.parent {
 		if sym, ok := cur.symbols[name]; ok {
+			if sym.read != nil {
+				sym.read(name)
+			}
 			return sym, true
 		}
 	}

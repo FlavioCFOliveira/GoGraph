@@ -13,7 +13,10 @@ import (
 func TestGoGraphRun(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	g := NewGoGraph()
+	g, err := NewGoGraph()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer func() { _ = g.Close() }()
 	o := g.Run(ctx, "UNWIND [3, 1, 2] AS x RETURN x, x * 1.5 AS y", time.Minute)
 	if o.Err != nil || !slices.Equal(o.Columns, []string{"x", "y"}) ||

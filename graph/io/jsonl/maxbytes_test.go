@@ -8,6 +8,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	jsonl "github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // hugeLine builds a single JSONL line whose "id" value is n bytes long,
@@ -39,7 +41,8 @@ func TestReadWithPropsCappedCtx_Exceeded(t *testing.T) {
 
 	const capBytes = 1024
 	g, _, err := jsonl.ReadWithPropsCappedCtx(context.Background(),
-		strings.NewReader(hugeLine(capBytes*8)), adjlist.Config{}, capBytes)
+		strings.NewReader(hugeLine(capBytes*8)), lpg.Config{}, capBytes)
+	lpgtest.Own(t, g)
 	if !errors.Is(err, jsonl.ErrInputTooLarge) {
 		t.Fatalf("err = %v, want ErrInputTooLarge", err)
 	}
@@ -74,7 +77,8 @@ func TestReadWithProps_DefaultCapAllowsSmallInput(t *testing.T) {
 	const doc = `{"type":"node","id":"a"}
 {"type":"property","id":"a","key":"age","value":"30","kind":"int64"}
 `
-	g, n, err := jsonl.ReadWithProps(strings.NewReader(doc), adjlist.Config{})
+	g, n, err := jsonl.ReadWithProps(strings.NewReader(doc), lpg.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -133,7 +137,8 @@ func TestReadWithPropsCappedCtx_AtCap(t *testing.T) {
 
 	capBytes := int64(len(exactDoc))
 	g, n, err := jsonl.ReadWithPropsCappedCtx(context.Background(),
-		strings.NewReader(exactDoc), adjlist.Config{}, capBytes)
+		strings.NewReader(exactDoc), lpg.Config{}, capBytes)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("at-cap input rejected: err=%v, want nil", err)
 	}

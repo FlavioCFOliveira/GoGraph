@@ -188,12 +188,10 @@ func (op *DetachDelete) Next(out *Row) (bool, error) {
 	incoming := inNeighboursInTx(op.mutator, nodeKey)
 
 	// The per-Next ctx check above is per node; a supernode's incident-edge
-	// sweep is O(degree) under the visibility barrier, so poll ctx.Err()
+	// sweep is O(degree), so poll ctx.Err()
 	// every 4096 edges (canonical stride) to keep a high-degree DETACH
 	// DELETE interruptible. Returning an error here propagates out of
-	// Next; the surrounding write path (ApplyAtomically barrier +
-	// recoverWriteQueryPanic) rolls the transaction back and clears its writer
-	// registration.
+	// Next; the surrounding write path rolls the storage transaction back.
 
 	// Remove all outgoing edges in O(degree) via the bulk path.
 	if err := op.ctx.Err(); err != nil {
@@ -243,7 +241,7 @@ func (op *DetachDelete) Next(out *Row) (bool, error) {
 	// Tombstone the node so subsequent scans treat it as absent.
 	op.mutator.RemoveNode(nodeKey)
 
-	*out = childRow
+	*out = markDeletedNode(childRow, op.schema, op.nodeVar, nodeID)
 	return true, nil
 }
 
@@ -260,8 +258,8 @@ func (op *DetachDelete) detachDeletePath(p expr.PathValue) error {
 	// One counter spans every node in the path: a path through a
 	// supernode still sweeps O(degree) edges in this single Next(), so
 	// poll ctx.Err() every 4096 edges (canonical stride). An error is
-	// returned to Next, which the write path rolls back under the
-	// visibility barrier.
+	// returned to Next, and the write path rolls the storage transaction
+	// back.
 	swept := 0
 	for _, n := range p.Nodes {
 		nodeKey, resolved := op.mutator.ResolveNodeLabel(graph.NodeID(n.ID))

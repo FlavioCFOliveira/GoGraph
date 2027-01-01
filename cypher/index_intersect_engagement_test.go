@@ -35,8 +35,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // iiSmallPop is BELOW rangeSeekMinLabelPopulation, so every conjunct over
@@ -54,7 +54,7 @@ const iiSmallPop = 32
 // the floor and not merely by a missing index.
 func iiSmallLabelFixture(tb testing.TB) (*lpg.Graph[string, float64], *Engine) {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < iiSmallPop; i++ {
 		key := fmt.Sprintf("m%06d", i)
 		if err := g.AddNode(key); err != nil {
@@ -113,12 +113,12 @@ var iiEngagementCases = []iiEngagementCase{{
 	why:         "two selective conjuncts on different indexed numeric properties",
 }, {
 	name:        "accept_numeric_and_string",
-	query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.s < "s000300" RETURN n.s AS s`,
+	query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.s < "s000030" RETURN n.s AS s`,
 	wantCompose: true,
 	why:         "the numeric companion composes with a string btree",
 }, {
 	name:        "accept_two_of_three",
-	query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.b < 30 AND n.s < "s019000" RETURN n.s AS s`,
+	query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.b < 30 AND n.s < "s001900" RETURN n.s AS s`,
 	wantCompose: true,
 	why:         "two conjuncts compose; the third is too broad and is left to the residual Filter",
 }, {
@@ -153,7 +153,7 @@ var iiEngagementCases = []iiEngagementCase{{
 // leave every result identical and every benchmark faster, so only a white-box
 // verdict can tell a real speed-up from a silent capitulation.
 func TestIndexIntersect_EngagementVerdictsAreStable(t *testing.T) {
-	g, _ := iiFixture(t)
+	g, _ := iiFixture(t, iiPop)
 	eng := iiEngine(t, g, false)
 
 	for _, tc := range iiEngagementCases {
@@ -190,7 +190,7 @@ func TestIndexIntersect_EngagementVerdictsAreStable(t *testing.T) {
 // #2266 hoisted ahead of the counting. Hoisting a check changes WHEN a verdict is
 // reached; this asserts it did not change WHAT the verdict is.
 func TestIndexIntersect_SmallLabelNeverComposes(t *testing.T) {
-	g, eng := iiSmallLabelFixture(t)
+	_, eng := iiSmallLabelFixture(t)
 
 	const q = `MATCH (n:Small) WHERE n.a < 60 AND n.b < 60 RETURN n.a AS a`
 	before := indexIntersectBuildCount.Load()
@@ -215,7 +215,7 @@ func TestIndexIntersect_SmallLabelNeverComposes(t *testing.T) {
 	// Each CREATE INDEX registers a string btree AND its unified numeric companion
 	// (#1652), so two DDL statements yield four subscribers. Both properties hold
 	// integers, so it is the *_num companions that a conjunct here would probe.
-	got := g.IndexManager().ListIndexes()
+	got := eng.idxMgr.ListIndexes()
 	for _, want := range []string{"small_a_btree_num", "small_b_btree_num"} {
 		found := false
 		for _, name := range got {

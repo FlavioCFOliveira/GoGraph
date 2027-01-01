@@ -1,6 +1,7 @@
 package ast
 
 import (
+	"math"
 	"strings"
 	"unicode/utf8"
 )
@@ -64,10 +65,8 @@ func (p printer) singleQuery(q *SingleQuery) string {
 	// When LeadingCountSet is true (parser-generated MultiPartQ queries), WITH
 	// clauses are already embedded in ReadingClauses in document order — skip
 	// q.With to avoid printing them twice.
-	if !q.LeadingCountSet {
-		for _, w := range q.With {
-			parts = append(parts, p.withClause(w))
-		}
+	for _, w := range q.OtherWith() {
+		parts = append(parts, p.withClause(w))
 	}
 	for _, uc := range q.UpdatingClauses {
 		parts = append(parts, p.updatingClause(uc))
@@ -227,11 +226,7 @@ func (p printer) setClause(s *Set) string {
 
 func (p printer) setItem(s *SetItem) string {
 	if len(s.Labels) > 0 {
-		out := p.expr(s.Target)
-		for _, l := range s.Labels {
-			out += ":" + quoteName(l)
-		}
-		return out
+		return withLabels(p.expr(s.Target), s.Labels, quoteName)
 	}
 	return p.expr(s.Target) + " " + s.Operator + " " + p.expr(s.Value)
 }
@@ -246,11 +241,7 @@ func (p printer) removeClause(r *Remove) string {
 
 func (p printer) removeItem(r *RemoveItem) string {
 	if len(r.Labels) > 0 {
-		out := p.expr(r.Target)
-		for _, l := range r.Labels {
-			out += ":" + quoteName(l)
-		}
-		return out
+		return withLabels(p.expr(r.Target), r.Labels, quoteName)
 	}
 	return p.expr(r.Target)
 }
@@ -276,9 +267,7 @@ func (p printer) callClause(c *Call) string {
 
 	// The argument list is always written, "()" when empty: the parser yields a
 	// nil Args for both "CALL p" and "CALL p()", and openCypher's in-query CALL
-	// (ExplicitProcedureInvocation) requires the parentheses. Omitting them made
-	// the output depend on the parser's no-paren rewrite (normalizeCallNoParen),
-	// which does not read a doubled backtick in the procedure name (rmp #3178).
+	// (ExplicitProcedureInvocation) requires the parentheses (rmp #3178).
 	argParts := make([]string, len(c.Args))
 	for i, a := range c.Args {
 		argParts[i] = p.expr(a)
@@ -326,35 +315,7 @@ func (p printer) qualifiedName(namespace []string, name string) string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func (p printer) projection(proj *Projection) string {
-	if proj.All {
-		return "*"
-	}
-	out := ""
-	if proj.Distinct {
-		out += "DISTINCT "
-	}
-	for i, item := range proj.Items {
-		if i > 0 {
-			out += ", "
-		}
-		out += p.projectionItem(item)
-	}
-	if len(proj.OrderBy) > 0 {
-		out += " ORDER BY "
-		for i, s := range proj.OrderBy {
-			if i > 0 {
-				out += ", "
-			}
-			out += p.sortItem(s)
-		}
-	}
-	if proj.Skip != nil {
-		out += " SKIP " + p.expr(proj.Skip)
-	}
-	if proj.Limit != nil {
-		out += " LIMIT " + p.expr(proj.Limit)
-	}
-	return out
+	return proj.text(p.projectionItem, p.sortItem, p.expr)
 }
 
 func (p printer) projectionItem(item *ProjectionItem) string {
@@ -384,21 +345,29 @@ func (p printer) pattern(pat *Pattern) string {
 }
 
 func (p printer) pathPattern(pp *PathPattern) string {
-	out := ""
+	var b strings.Builder
 	if pp.Variable != nil {
-		out += quoteName(*pp.Variable) + " = "
+		b.WriteString(quoteName(*pp.Variable) + " = ")
 	}
-	el := pp.Head
-	for el != nil {
+	end := ""
+	switch pp.Shortest {
+	case ShortestSingle:
+		b.WriteString("shortestPath(")
+		end = ")"
+	case ShortestAll:
+		b.WriteString("allShortestPaths(")
+		end = ")"
+	}
+	for el := pp.Head; el != nil; el = el.Next {
 		if el.Relationship != nil {
-			out += p.relationshipPattern(el.Relationship)
+			b.WriteString(p.relationshipPattern(el.Relationship))
 		}
 		if el.Node != nil {
-			out += p.nodePattern(el.Node)
+			b.WriteString(p.nodePattern(el.Node))
 		}
-		el = el.Next
 	}
-	return out
+	b.WriteString(end)
+	return b.String()
 }
 
 func (p printer) nodePattern(n *NodePattern) string {
@@ -409,47 +378,17 @@ func (p printer) nodePattern(n *NodePattern) string {
 	if userWritten(n.Variable) {
 		out += quoteName(*n.Variable)
 	}
-	for _, l := range n.Labels {
-		out += ":" + quoteName(l)
-	}
+	out = withLabels(out, n.Labels, quoteName)
 	if n.Properties != nil {
 		out += " " + p.expr(n.Properties)
 	}
-	out += ")"
-	return out
+	return out + ")"
 }
 
-// relationshipPattern mirrors [RelationshipPattern.String], quoting the variable
+// relationshipPattern is [RelationshipPattern.String], quoting the variable
 // and the types, and printing the property map through [printer.expr].
 func (p printer) relationshipPattern(r *RelationshipPattern) string {
-	inner := "["
-	if userWritten(r.Variable) {
-		inner += quoteName(*r.Variable)
-	}
-	for i, t := range r.Types {
-		if i == 0 {
-			inner += ":"
-		} else {
-			inner += "|"
-		}
-		inner += quoteName(t)
-	}
-	if r.Range != nil {
-		inner += r.Range.String()
-	}
-	if r.Properties != nil {
-		inner += " " + p.expr(r.Properties)
-	}
-	inner += "]"
-
-	switch r.Direction {
-	case RelDirectionOutgoing:
-		return "-" + inner + "->"
-	case RelDirectionIncoming:
-		return "<-" + inner + "-"
-	default:
-		return "-" + inner + "-"
-	}
+	return r.text(quoteName, p.expr(r.Properties))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -523,13 +462,15 @@ func (p printer) expr(e Expression) string {
 	}
 }
 
+// stringEscaper is safe for concurrent use and never modified.
+var stringEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`)
+
 // stringLiteral emits the value enclosed in double-quotes with internal
-// double-quotes and backslashes escaped.  This produces a STRING_LITERAL token
+// double-quotes, backslashes and line breaks escaped: the token holds no raw line
+// break.  This produces a STRING_LITERAL token
 // (not a CHAR_LITERAL), which the grammar accepts for any length.
 func (p printer) stringLiteral(s *StringLiteral) string {
-	escaped := strings.ReplaceAll(s.Value, `\`, `\\`)
-	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
-	return `"` + escaped + `"`
+	return `"` + stringEscaper.Replace(s.Value) + `"`
 }
 
 // parameter writes $name. A name made only of decimal digits is the numLit form
@@ -542,15 +483,11 @@ func (p printer) parameter(prm *Parameter) string {
 }
 
 func (p printer) property(prop *Property) string {
-	return p.expr(prop.Receiver) + "." + quoteName(prop.Key)
+	return p.receiver(prop.Receiver) + "." + quoteName(prop.Key)
 }
 
 func (p printer) labelPredicate(l *LabelPredicate) string {
-	out := "(" + p.expr(l.Receiver)
-	for _, lbl := range l.Labels {
-		out += ":" + quoteName(lbl)
-	}
-	return out + ")"
+	return withLabels("("+p.receiver(l.Receiver), l.Labels, quoteName) + ")"
 }
 
 func (p printer) reduceExpr(r *ReduceExpr) string {
@@ -571,6 +508,10 @@ func (p printer) functionInvocation(f *FunctionInvocation) string {
 		argParts[i] = p.expr(a)
 	}
 	argStr := strings.Join(argParts, ", ")
+	if f.Quantifier { // any(x IN list WHERE …), not `any`([x IN list WHERE …])
+		funcName = f.Name
+		argStr = strings.TrimSuffix(strings.TrimPrefix(argStr, "["), "]")
+	}
 
 	if f.Distinct {
 		return funcName + "(DISTINCT " + argStr + ")"
@@ -587,22 +528,46 @@ func (p printer) unaryOp(u *UnaryOp) string {
 	case "IS NULL", "IS NOT NULL":
 		return "(" + p.expr(u.Operand) + " " + u.Operator + ")"
 	}
+	if neg, number := negativeNumber(u.Operand); u.Operator == "-" && number && !neg {
+		return "(-(" + p.expr(u.Operand) + "))" // `- 5` is the number -5 (rmp #4109)
+	}
 	return "(" + u.Operator + " " + p.expr(u.Operand) + ")"
 }
 
+// receiver writes the operand of a property lookup, a subscript or a label test, which bind
+// tighter than a sign: `-5[0]` is `-(5[0])`.
+func (p printer) receiver(e Expression) string {
+	if neg, _ := negativeNumber(e); neg {
+		return "(" + p.expr(e) + ")"
+	}
+	return p.expr(e)
+}
+
+// negativeNumber reports whether e is a number, and whether it is written with a minus.
+func negativeNumber(e Expression) (negative, number bool) {
+	switch n := e.(type) {
+	case *IntLiteral:
+		return n.Value < 0, true
+	case *FloatLiteral:
+		return math.Signbit(n.Value), true
+	}
+	return false, false
+}
+
 func (p printer) caseExpression(c *CaseExpression) string {
-	out := "CASE"
+	var b strings.Builder
+	b.WriteString("CASE")
 	if c.Subject != nil {
-		out += " " + p.expr(c.Subject)
+		b.WriteString(" " + p.expr(c.Subject))
 	}
 	for _, alt := range c.Alternatives {
-		out += " WHEN " + p.expr(alt.Condition) + " THEN " + p.expr(alt.Consequent)
+		b.WriteString(" WHEN " + p.expr(alt.Condition) + " THEN " + p.expr(alt.Consequent))
 	}
 	if c.ElseExpr != nil {
-		out += " ELSE " + p.expr(c.ElseExpr)
+		b.WriteString(" ELSE " + p.expr(c.ElseExpr))
 	}
-	out += " END"
-	return out
+	b.WriteString(" END")
+	return b.String()
 }
 
 func (p printer) listComprehension(lc *ListComprehension) string {
@@ -650,26 +615,37 @@ func (p printer) mapProjection(mp *MapProjection) string {
 	return p.expr(mp.Subject) + " {" + strings.Join(parts, ", ") + "}"
 }
 
+// optionalWhere writes the WHERE of a pattern subquery, or nothing.
+func (p printer) optionalWhere(w *Where) string {
+	if w == nil {
+		return ""
+	}
+	return " " + p.whereClause(w)
+}
+
 func (p printer) existsSubquery(e *ExistsSubquery) string {
+	if e.Call {
+		return "exists(" + p.pattern(e.Pattern) + ")"
+	}
 	if e.Pattern != nil {
-		return "EXISTS { " + p.pattern(e.Pattern) + " }"
+		return "EXISTS { " + p.pattern(e.Pattern) + p.optionalWhere(e.Where) + " }"
 	}
 	return "EXISTS { " + p.query(e.Query) + " }"
 }
 
 func (p printer) countSubquery(c *CountSubquery) string {
 	if c.Pattern != nil {
-		return "COUNT { " + p.pattern(c.Pattern) + " }"
+		return "COUNT { " + p.pattern(c.Pattern) + p.optionalWhere(c.Where) + " }"
 	}
 	return "COUNT { " + p.query(c.Query) + " }"
 }
 
 func (p printer) subscriptExpr(s *SubscriptExpr) string {
-	return p.expr(s.Expr) + "[" + p.expr(s.Index) + "]"
+	return p.receiver(s.Expr) + "[" + p.expr(s.Index) + "]"
 }
 
 func (p printer) sliceExpr(s *SliceExpr) string {
-	out := p.expr(s.Expr) + "["
+	out := p.receiver(s.Expr) + "["
 	if s.From != nil {
 		out += p.expr(s.From)
 	}

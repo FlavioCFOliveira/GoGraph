@@ -46,6 +46,7 @@ var uniqueSetup = []string{
 // in this fixture. Without it, "no duplicate was admitted" would be satisfied by a
 // constraint that never fires.
 func TestUnique_SameTransactionDuplicateIsRejected(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, uniqueSetup...)
 
 	// A second :Person with the SAME value must be refused, with no concurrency
@@ -115,6 +116,7 @@ func TestUnique_PeerUncommittedLabelRemovalStillReserves(t *testing.T) {
 // is a separate test because a fix aimed only at the rollback ordering would leave
 // this one standing.
 func TestUnique_PeerCommittedLabelRemovalDoesNotLeakTheNewValue(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, uniqueSetup...)
 	t1, t2 := beginTwo(t, ctx, eng)
 
@@ -179,6 +181,7 @@ func TestUnique_PeerCommittedLabelRemovalDoesNotLeakTheNewValue(t *testing.T) {
 // left reserved. Both orderings of the peer's fate are covered, because a rollback and
 // a commit exercise different journal replays.
 func TestUnique_RollbackLeavesNoPhantomReservation(t *testing.T) {
+	t.Parallel()
 	// ONLY the peer-rolls-back case. The peer-COMMITS case exposes a DIFFERENT
 	// defect, with a different mechanism, and it is filed as rmp #2366 with this
 	// exact reproduction rather than folded in here: there the writer's own
@@ -255,6 +258,7 @@ func TestUnique_RollbackLeavesNoPhantomReservation(t *testing.T) {
 // transactions working on DIFFERENT nodes must still both commit, or the widening
 // turned the constraint into a global lock.
 func TestUnique_DisjointNodesUnderUniqueDoNotConflict(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Person {k:'a', email:'a@x'})`,
@@ -294,6 +298,7 @@ func TestUnique_DisjointNodesUnderUniqueDoNotConflict(t *testing.T) {
 // It is a separate test because it fails independently: a fix that reserves the new
 // value but still skips the release of the old one passes the test above.
 func TestUnique_PeerUncommittedLabelRemovalDoesNotLeakTheOldValue(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, uniqueSetup...)
 	t1, t2 := beginTwo(t, ctx, eng)
 
@@ -348,6 +353,7 @@ func TestUnique_PeerUncommittedLabelRemovalDoesNotLeakTheOldValue(t *testing.T) 
 // has moved the problem rather than solved it — which is why both directions are
 // pinned.
 func TestUnique_ReleaseThenReserveOfTheSameValueRollsBackWhole(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Person {k:'a', email:'v'})`,

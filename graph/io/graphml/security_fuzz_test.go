@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	graphml "github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // FuzzSec_IO_GraphMLReadWithProps fuzzes the typed-property GraphML read
@@ -86,6 +87,7 @@ func FuzzSec_IO_GraphMLReadWithProps(f *testing.F) {
 
 		g, n, err := graphml.ReadWithPropsCappedCtx(
 			context.Background(), bytes.NewReader(data), maxFuzzBytes)
+		lpgtest.Own(t, g)
 		if err != nil {
 			// Contract: on any error the graph is nil and the edge count is
 			// not positive (all-or-nothing at the in-memory level).

@@ -127,8 +127,8 @@ func (e *TypeError) Error() string {
 var funcRegistry = map[string]CypherType{
 	// Aggregation (all keys lowercase — lookupFunc normalises the input)
 	"count":          TypeInteger,
-	"sum":            TypeFloat, // sum can return Integer or Float; Float is the safe upper bound
-	"avg":            TypeFloat,
+	"sum":            TypeAny, // sum and avg depend on input type: numbers or durations
+	"avg":            TypeAny,
 	"min":            TypeAny, // min/max depend on input type
 	"max":            TypeAny,
 	"collect":        TypeList,
@@ -297,6 +297,9 @@ func InferType(expr ast.Expression) (CypherType, error) {
 
 	// ── Function invocation ───────────────────────────────────────────────────
 	case *ast.FunctionInvocation:
+		if v.Host {
+			return TypeAny, nil
+		}
 		return lookupFunc(v.Namespace, v.Name), nil
 
 	// ── Operators ─────────────────────────────────────────────────────────────
@@ -527,7 +530,7 @@ func anyResult(op string) CypherType {
 // inferUnaryOp implements the unary-operator type rules from openCypher 9 §6:
 //
 //   - NOT Boolean → Boolean
-//   - - (negation) Number → Number (Integer→Integer, Float→Float)
+//   - + and - before a Number → Number (Integer→Integer, Float→Float)
 //   - IS NULL / IS NOT NULL → Boolean (any operand)
 func inferUnaryOp(u *ast.UnaryOp) (CypherType, error) {
 	ot, err := InferType(u.Operand)
@@ -542,14 +545,14 @@ func inferUnaryOp(u *ast.UnaryOp) (CypherType, error) {
 		}
 		return TypeAny, &TypeError{Op: "NOT", Left: ot, Pos: u.Pos}
 
-	case "-":
+	case "-", "+":
 		if isNumeric(ot) || ot == TypeAny {
 			if ot == TypeAny {
 				return TypeAny, nil
 			}
 			return ot, nil // Integer→Integer, Float→Float
 		}
-		return TypeAny, &TypeError{Op: "-", Left: ot, Pos: u.Pos}
+		return TypeAny, &TypeError{Op: u.Operator, Left: ot, Pos: u.Pos}
 
 	case "IS NULL", "IS NOT NULL":
 		// Defined for any type.

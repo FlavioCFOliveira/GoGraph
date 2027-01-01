@@ -54,18 +54,6 @@ workers = sweep(w: 1, 8, 64, 256, 1024)
   ContentionFixture(workload: "cypher-write-wal")
   { "cypher-write-wal" [ { ContentionOp } : 20 ] : ${workers} }
   ResetSystem(erase: true)
-  ContentionFixture(workload: "dst-concurrent-bolt")
-  { "dst-concurrent-bolt" [ { ContentionOp } : 20 ] : ${workers} }
-  ResetSystem(erase: true)
-  ContentionFixture(workload: "dst-disk-fault-wal")
-  { "dst-disk-fault-wal" [ { ContentionOp } : 20 ] : ${workers} }
-  ResetSystem(erase: true)
-  ContentionFixture(workload: "dst-disk-wal")
-  { "dst-disk-wal" [ { ContentionOp } : 20 ] : ${workers} }
-  ResetSystem(erase: true)
-  ContentionFixture(workload: "dst-mvcc-sessions")
-  { "dst-mvcc-sessions" [ { ContentionOp } : 20 ] : ${workers} }
-  ResetSystem(erase: true)
   ContentionFixture(workload: "generation-publish-read")
   { "generation-publish-read" [ { ContentionOp } : 20 ] : ${workers} }
   ResetSystem(erase: true)

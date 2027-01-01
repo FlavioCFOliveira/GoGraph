@@ -21,8 +21,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestDbHits_ScanAll is the T911 acceptance test.
@@ -36,7 +35,7 @@ func TestDbHits_ScanAll(t *testing.T) {
 		t.Run(fmt.Sprintf("order_%d", n), func(t *testing.T) {
 			t.Parallel()
 
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			for i := range n {
 				if err := g.AddNode(fmt.Sprintf("v%d", i)); err != nil {
 					t.Fatalf("AddNode v%d: %v", i, err)
@@ -84,7 +83,7 @@ func TestDbHits_ScanAll(t *testing.T) {
 func TestDbHits_ScanAll_Monotone(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	var prev int

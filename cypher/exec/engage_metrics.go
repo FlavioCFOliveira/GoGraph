@@ -17,12 +17,8 @@ package exec
 //	cypher.exec.columnar_limit.engage            ColumnarLimit filled its first chunk (LIMIT kept the chunk chain)
 //	cypher.exec.parallel_aggregate.engage        ParallelAggregateScan dispatched its morsels
 //	cypher.exec.parallel_aggregate.serial        ... and the governor's budget of 1 ran them inline
-//	cypher.exec.parallel_count.engage            ParallelCountScan dispatched its morsels
-//	cypher.exec.parallel_count.serial            ... with a budget of one worker
 //	cypher.exec.parallel_scan_project.engage     ParallelScanProject dispatched its morsels
 //	cypher.exec.parallel_scan_project.serial     ... with a budget of one worker
-//	cypher.exec.allnodes_count.engage            AllNodesCountScan answered a count
-//	cypher.exec.allnodes_count.fallback          ... by walking every live node, because the O(1) count declined
 //
 // A parallel operator over an EMPTY input dispatches nothing and is not counted:
 // engagement means work was handed to the parallel machinery. The .serial
@@ -37,10 +33,6 @@ const (
 	metricColumnarLimitEngage       = "cypher.exec.columnar_limit.engage"
 	metricParallelAggregateEngage   = "cypher.exec.parallel_aggregate.engage"
 	metricParallelAggregateSerial   = "cypher.exec.parallel_aggregate.serial"
-	metricParallelCountEngage       = "cypher.exec.parallel_count.engage"
-	metricParallelCountSerial       = "cypher.exec.parallel_count.serial"
 	metricParallelScanProjectEngage = "cypher.exec.parallel_scan_project.engage"
 	metricParallelScanProjectSerial = "cypher.exec.parallel_scan_project.serial"
-	metricAllNodesCountEngage       = "cypher.exec.allnodes_count.engage"
-	metricAllNodesCountFallback     = "cypher.exec.allnodes_count.fallback"
 )

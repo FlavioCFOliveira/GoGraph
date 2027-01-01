@@ -34,8 +34,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // nDst is the destination count. 40 > graph/csr's insertion-sort cutoff of 32, so
@@ -143,7 +143,7 @@ func TestOrdering_ParallelEdgeTypes_FixtureIsHandleBearing(t *testing.T) {
 	t.Parallel()
 	_, g := buildParallelTypeFixture(t)
 
-	handles := csr.BuildFromAdjList(g.AdjList()).HandlesSlice()
+	handles := lpgtest.CSR(t, g).HandlesSlice()
 	if handles == nil {
 		t.Fatal("fixture CSR carries no handle column at all")
 	}
@@ -193,9 +193,9 @@ func TestOrdering_QueryResultsMatchAdjacencyOracle(t *testing.T) {
 
 	// Oracle: the adjacency's own out-degree for the source, read without any CSR.
 	srcKey := keyNode(t, g, "src")
-	adjDegree, ok := g.AdjList().OutDegree(srcKey)
-	if !ok {
-		t.Fatal("source absent from the adjacency")
+	adjDegree := 0
+	for range lpgtest.Project(t, g).Neighbours(srcKey) {
+		adjDegree++
 	}
 	if adjDegree != want {
 		t.Fatalf("fixture broken: adjacency out-degree %d, want %d", adjDegree, want)

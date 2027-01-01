@@ -44,6 +44,7 @@ func canonicalTiePairs(t *testing.T) []canonicalTiePair {
 		{"nan-payload", nan2, nan1, nan1},
 		{"datetime-zone-name", dtUTC, dtLisbon, dtLisbon}, // offset equal; "Europe/Lisbon" < "UTC"
 		{"datetime-offset", dtPlus1, dtUTC, dtUTC},        // offset 0 < 3600
+		{"time-offset", expr.NewTime(13, 0, 0, 0, 3600), expr.NewTime(12, 0, 0, 0, 0), expr.NewTime(12, 0, 0, 0, 0)},
 		{"list", expr.ListValue{expr.FloatValue(1), expr.IntegerValue(2)}, expr.ListValue{expr.IntegerValue(1), expr.FloatValue(2)},
 			expr.ListValue{expr.IntegerValue(1), expr.FloatValue(2)}},
 		{"nested-list", expr.ListValue{expr.ListValue{expr.FloatValue(3)}}, expr.ListValue{expr.ListValue{expr.IntegerValue(3)}},

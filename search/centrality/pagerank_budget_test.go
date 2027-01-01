@@ -12,6 +12,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -20,10 +21,11 @@ import (
 func buildBudgetFixtures(t testing.TB, n, m int) (directed, symmetric *csr.CSR[int64]) {
 	t.Helper()
 	g, err := shapegen.BarabasiAlbert(n, m, 7).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("BarabasiAlbert.Build: %v", err)
 	}
-	directed = csr.BuildFromAdjList(g.AdjList())
+	directed = lpgtest.CSR(t, g)
 	symmetric = directed.BuildSymmetric()
 	return directed, symmetric
 }

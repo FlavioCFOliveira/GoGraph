@@ -17,9 +17,8 @@ package cypher_test
 //
 //   - no goroutine OOMs or panics the process (the engine's recover boundary and
 //     the bounded magnitudes keep every individual query in check);
-//   - the heap does not grow without bound across the run (each query's
-//     intermediate lists are released; the soft memory limit makes the GC work
-//     harder rather than letting the process balloon);
+//   - what the queries hold does not grow without bound across the run (each
+//     query's intermediate lists are released), see [secCypherHeldBytes];
 //   - the operator/row paths that honour context remain cancellable under load.
 //
 // All magnitudes are deliberately SMALL (2^16–2^18 element lists, ≤256-row VLE
@@ -41,8 +40,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // secCypherSoakMemLimit is the process-wide soft memory limit imposed for the
@@ -63,7 +61,58 @@ const secCypherSoakWorkers = 8
 
 // TestSec_Cypher_MixedDoSWorkload runs the bounded mixed-workload soak.
 func TestSec_Cypher_MixedDoSWorkload(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	eng, baseline := secCypherSoakEngine(t)
+	iterations, peak := secCypherSoak(t, eng, secCypherSoakQueries(), secCypherSoakWorkers, secCypherSoakDuration)
+	if iterations == 0 {
+		t.Fatal("workload completed zero iterations — the soak did not run")
+	}
+	if peak >= secCypherSoakMemLimit {
+		t.Fatalf("the queries hold %d bytes, at least the soft memory limit %d — a query's intermediate allocation is not bounded/released", peak, secCypherSoakMemLimit)
+	}
+	t.Logf("mixed DoS soak: %d iterations across %d workers in %v; held before %d, at the peak %d (soft limit %d)",
+		iterations, secCypherSoakWorkers, secCypherSoakDuration, baseline, peak, secCypherSoakMemLimit)
+
+	// Cancellability under load: a fresh large scan against an already-cancelled
+	// context must not run unbounded even while the engine has been hammered.
+	secCypherSoakAssertCancellable(t, eng)
+}
+
+// TestSec_Cypher_MixedDoSWorkload_FindsUnboundedQuery proves that the measure of the
+// soak can fail: it finds a query that collects 2 lists of 8 million values, which no
+// default limit of the engine stops. The query runs alone, so that the test itself
+// holds no more than that query does.
+func TestSec_Cypher_MixedDoSWorkload_FindsUnboundedQuery(t *testing.T) {
+	eng, _ := secCypherSoakEngine(t)
+	const unbounded = "UNWIND range(1, 8000000) AS x WITH collect(x) AS a, collect(-x) AS b RETURN reduce(s = 0, i IN a | s + i) + size(b) AS s"
+	if _, peak := secCypherSoak(t, eng, []string{unbounded}, 1, 10*time.Second); peak < secCypherSoakMemLimit {
+		t.Errorf("the queries hold %d bytes at the peak, want at least %d with a query that has no bound", peak, secCypherSoakMemLimit)
+	} else {
+		t.Logf("held at the peak %d", peak)
+	}
+}
+
+// secCypherHeldBytes returns the bytes of the heap that are in use, garbage left out.
+//
+// The size of the heap itself says how far the collector is behind: under a loaded
+// host it reached 531 MB, and at a peak of 303 MB a collection left 112 MB (rmp #3892).
+// A collection also keeps what is allocated while it runs, which the next one frees, so
+// the least of three in a row is taken. What a query holds outlives them all.
+func secCypherHeldBytes() uint64 {
+	held := ^uint64(0)
+	for range 3 {
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		held = min(held, ms.HeapAlloc)
+	}
+	return held
+}
+
+// secCypherSoakEngine returns an engine over a small graph, warmed up, under the soft
+// memory limit, and the bytes held before the soak.
+func secCypherSoakEngine(t *testing.T) (*cypher.Engine, uint64) {
+	t.Helper()
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // first cleanup: runs after the graph closes
 
 	// Impose the soft memory limit for the test, restoring the prior value on
 	// exit so other tests in the same binary are unaffected.
@@ -72,22 +121,20 @@ func TestSec_Cypher_MixedDoSWorkload(t *testing.T) {
 	t.Cleanup(func() { debug.SetMemoryLimit(prevLimit) })
 
 	// A single shared engine over a small VLE chain, exercised concurrently.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	secCypherBuildChain(t, eng, 8) // 8-edge chain for the VLE workload
 
-	// Record a heap baseline AFTER warm-up so steady-state growth, not start-up
-	// allocation, is what we measure.
+	// Measured after the warm-up, so that growth is what is seen, not start-up.
 	secCypherWarmup(t, eng)
-	var baseHeap uint64
-	{
-		var ms runtime.MemStats
-		runtime.GC()
-		runtime.ReadMemStats(&ms)
-		baseHeap = ms.HeapInuse
-	}
+	return eng, secCypherHeldBytes()
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), secCypherSoakDuration)
+// secCypherSoak runs queries on eng from workers goroutines for d. It
+// returns how many ran and the most bytes held at a sample ([secCypherHeldBytes]).
+func secCypherSoak(t *testing.T, eng *cypher.Engine, queries []string, workers int, d time.Duration) (ran, peak uint64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
 
 	var (
@@ -96,10 +143,7 @@ func TestSec_Cypher_MixedDoSWorkload(t *testing.T) {
 		wg         sync.WaitGroup
 	)
 
-	// The rotating query mix. Magnitudes are small and fixed.
-	queries := secCypherSoakQueries()
-
-	for w := 0; w < secCypherSoakWorkers; w++ {
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(seed int) {
 			defer wg.Done()
@@ -122,11 +166,8 @@ func TestSec_Cypher_MixedDoSWorkload(t *testing.T) {
 		}(w)
 	}
 
-	// While the workers run, periodically sample the heap. The live set must not
-	// climb without bound; we assert it stays within a generous multiple of the
-	// post-warm-up baseline (the soft limit is 256 MiB; steady state is far
-	// below). A monotonic climb toward the limit indicates a per-query list leak.
-	maxHeap := baseHeap
+	// While the workers run, sample what they hold. A climb toward the limit is a
+	// per-query list that is not bounded or not released.
 	sampleStop := make(chan struct{})
 	var sampleWG sync.WaitGroup
 	sampleWG.Add(1)
@@ -139,11 +180,7 @@ func TestSec_Cypher_MixedDoSWorkload(t *testing.T) {
 			case <-sampleStop:
 				return
 			case <-tk.C:
-				var ms runtime.MemStats
-				runtime.ReadMemStats(&ms)
-				if ms.HeapInuse > maxHeap {
-					maxHeap = ms.HeapInuse
-				}
+				peak = max(peak, secCypherHeldBytes())
 			}
 		}
 	}()
@@ -155,23 +192,7 @@ func TestSec_Cypher_MixedDoSWorkload(t *testing.T) {
 	if got := panics.Load(); got != 0 {
 		t.Fatalf("workload raised %d panic(s) that escaped the engine boundary", got)
 	}
-	if iterations.Load() == 0 {
-		t.Fatal("workload completed zero iterations — the soak did not run")
-	}
-
-	// Heap-growth ceiling: the live set must stay well under the soft limit. A
-	// generous bound (the soft limit itself) is enough to catch an unbounded
-	// per-query list leak, which would drive HeapInuse toward — and the GC would
-	// fight to keep it under — the limit, manifesting as a very high maxHeap.
-	if maxHeap >= secCypherSoakMemLimit {
-		t.Fatalf("peak HeapInuse %d reached the soft memory limit %d — a query's intermediate allocation is not bounded/released", maxHeap, secCypherSoakMemLimit)
-	}
-	t.Logf("mixed DoS soak: %d iterations across %d workers in %v; baseline heap %d, peak heap %d (soft limit %d)",
-		iterations.Load(), secCypherSoakWorkers, secCypherSoakDuration, baseHeap, maxHeap, secCypherSoakMemLimit)
-
-	// Cancellability under load: a fresh large scan against an already-cancelled
-	// context must not run unbounded even while the engine has been hammered.
-	secCypherSoakAssertCancellable(t, eng)
+	return iterations.Load(), peak
 }
 
 // secCypherSoakQueries returns the fixed, small-magnitude query mix.

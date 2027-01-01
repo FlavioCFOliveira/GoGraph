@@ -6,7 +6,7 @@ package cypher_test
 // a variable the projection does not output must sort by that key (openCypher
 // TCK ReturnOrderBy2 [1]); after DISTINCT or aggregation such a key must raise
 // UndefinedVariable (ReturnOrderBy2 [13], ReturnOrderBy6 [4]), while names the
-// key binds itself stay legal.
+// key binds itself stay legal, a pattern's reuse of a removed name included.
 
 import (
 	"context"
@@ -15,8 +15,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ob3312Graph builds three :A nodes, created in the order b, a, c so that the
@@ -24,7 +23,7 @@ import (
 // incoming :R edges (n:2), b one (n:1), c none (n:0).
 func ob3312Graph(t *testing.T) *cypher.Engine {
 	t.Helper()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	res, err := eng.RunAny(context.Background(),
 		`CREATE (b:A {k:'b', n:1}), (a:A {k:'a', n:2}), (c:A {k:'c', n:0}),
 		        (x1:C {n:1})-[:R]->(a), (x2:C {n:2})-[:R]->(a), (x3:C {n:3})-[:R]->(b)`, nil)
@@ -124,14 +123,6 @@ func TestOrderByScopedKeyRemovedVarRejected_3312(t *testing.T) {
 		// a.n, not the projected a.k: a projected expression may be reused
 		// inside a key (ReturnOrderBy6 [3], rmp #3314).
 		{"distinct_comprehension", m + `RETURN DISTINCT a.k AS r ORDER BY size([y IN [1,2] WHERE a.n = y])`},
-		{"distinct_count_subquery", m + `RETURN DISTINCT a.k AS r ORDER BY COUNT { (a)<-[:R]-() }`},
-		{"distinct_exists_subquery", m + `RETURN DISTINCT a.k AS r ORDER BY EXISTS { (a)<-[:R]-() }`},
-		{"distinct_pattern_comprehension", m + `RETURN DISTINCT a.k AS r ORDER BY size([(a)<-[:R]-(x) | x])`},
-		{"distinct_reduce", m + `RETURN DISTINCT a.k AS r ORDER BY reduce(s = 0, y IN [1] | s + COUNT { (a)<-[:R]-() })`},
-		{"aggregation_count_subquery", m + `RETURN count(*) AS r ORDER BY COUNT { (a)<-[:R]-() }`},
-		{"aggregation_grouped_count_subquery", m + `RETURN a.k AS r, count(*) AS cnt ORDER BY COUNT { (a)<-[:R]-() }`},
-		{"aggregation_collect_subquery", m + `RETURN count(*) AS r ORDER BY size(COLLECT { MATCH (a)<-[:R]-(x) RETURN x })`},
-		{"with_aggregation_count_subquery", m + `WITH a.k AS r, count(*) AS cnt ORDER BY COUNT { (a)<-[:R]-() } RETURN r`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -142,6 +133,42 @@ func TestOrderByScopedKeyRemovedVarRejected_3312(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "UndefinedVariable") || !strings.Contains(err.Error(), `"a"`) {
 				t.Fatalf("%s: error %v, want UndefinedVariable for \"a\"", tc.q, err)
+			}
+		})
+	}
+}
+
+// DISTINCT and aggregation remove a, so a pattern in the sort key that names it binds a
+// new variable, as after WITH (rmp #3851; Neo4j 5.26 accepts every form). The key does
+// not depend on the row, so the tie order is free: r sorts second. The last rows show
+// the value of the key: the graph holds 3 relationships.
+func TestOrderByScopedKeyRemovedVarIsNew_3312(t *testing.T) {
+	t.Parallel()
+	eng := ob3312Graph(t)
+	const m = `MATCH (a:A) `
+	const byKey = `"a","b","c"`
+	cases := []struct{ name, q, want string }{
+		{"distinct_count_subquery", m + `RETURN DISTINCT a.k AS r ORDER BY COUNT { (a)<-[:R]-() }, r`, byKey},
+		{"distinct_exists_subquery", m + `RETURN DISTINCT a.k AS r ORDER BY EXISTS { (a)<-[:R]-() }, r`, byKey},
+		{"distinct_pattern_comprehension", m + `RETURN DISTINCT a.k AS r ORDER BY size([(a)<-[:R]-(x) | x]), r`, byKey},
+		{"distinct_reduce", m + `RETURN DISTINCT a.k AS r ORDER BY reduce(s = 0, y IN [1] | s + COUNT { (a)<-[:R]-() }), r`, byKey},
+		{"aggregation_count_subquery", m + `RETURN count(*) AS r ORDER BY COUNT { (a)<-[:R]-() }`, `3`},
+		{"aggregation_grouped_count_subquery", m + `RETURN a.k AS r, count(*) AS cnt ORDER BY COUNT { (a)<-[:R]-() }, r`, byKey},
+		{"aggregation_collect_subquery", m + `RETURN count(*) AS r ORDER BY size(COLLECT { MATCH (a)<-[:R]-(x) RETURN x })`, `3`},
+		{"with_aggregation_count_subquery", m + `WITH a.k AS r, count(*) AS cnt ORDER BY COUNT { (a)<-[:R]-() }, r RETURN r`, byKey},
+		{"value_count", m + `RETURN DISTINCT a.k AS r ORDER BY CASE WHEN COUNT { (a)<-[:R]-() } = 3 THEN r END DESC`, `"c","b","a"`},
+		{"value_comprehension", m + `RETURN DISTINCT a.k AS r ORDER BY CASE WHEN size([(a)<-[:R]-(x) | x]) = 3 THEN r END DESC`, `"c","b","a"`},
+		{"value_grouped_count", m + `RETURN a.k AS r, count(*) AS cnt ORDER BY CASE WHEN COUNT { (a)<-[:R]-() } = 3 THEN r END DESC`, `"c","b","a"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ob3312Run(eng, tc.q)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.q, err)
+			}
+			if got != tc.want {
+				t.Fatalf("%s:\n got  %s\n want %s", tc.q, got, tc.want)
 			}
 		})
 	}

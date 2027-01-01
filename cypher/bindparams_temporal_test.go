@@ -12,8 +12,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 type (
@@ -132,7 +132,7 @@ func TestBindParams_StillUnsupported(t *testing.T) {
 // survive a property write and read.
 func TestRunAny_GoTimeRoundTrip(t *testing.T) {
 	t.Parallel()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 	params := map[string]any{
 		"t": time.Date(2024, 2, 29, 13, 45, 30, 0, time.FixedZone("", 2*3600)),
@@ -178,7 +178,7 @@ func TestProperty_DateTimeYearAbove9999(t *testing.T) {
 		{"datetime({year: 12336, month: 1, day: 21, timezone: '+02:00'})", "+12336-01-21T00:00+02:00", expr.KindDateTime},
 		{"datetime({year: 99999, month: 12, day: 31, hour: 23, timezone: 'Europe/Lisbon'})", "+99999-12-31T23:00Z[Europe/Lisbon]", expr.KindDateTime},
 	} {
-		eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 		res, err := eng.RunInTxAny(context.Background(), "CREATE (n:Y {v: "+tc.value+"}) RETURN n.v AS v", nil)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.value, err)
@@ -202,7 +202,7 @@ func TestProperty_DateTimeYearAbove9999(t *testing.T) {
 // the property layer — reads back as that string, never as a temporal.
 func TestProperty_TaggedStringStaysString(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	raw := map[string]string{
 		"date": "\x012020-01-02",
 		"ldt":  "\x0212336-01-21T00:48:48.808464432",

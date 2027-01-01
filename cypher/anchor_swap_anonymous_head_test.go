@@ -32,6 +32,7 @@ func normaliseAnon(name string) string {
 // the translator emits for the mirror pattern up to the index of the one
 // synthetic name, in both directions.
 func TestReverseSingleEdge_Structural_AnonymousHead(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, written, mirror string }{
 		{"IncomingToOutgoing", "MATCH (:A)<-[r:R]-(b:B) RETURN b, r", "MATCH (b:B)-[r:R]->(:A) RETURN b, r"},
 		{"OutgoingToIncoming", "MATCH (:A)-[r:R]->(b:B) RETURN b, r", "MATCH (b:B)<-[r:R]-(:A) RETURN b, r"},
@@ -76,6 +77,7 @@ func TestReverseSingleEdge_Structural_AnonymousHead(t *testing.T) {
 // collides with a name the query uses — here a user variable spelled exactly like
 // the first synthetic name, and a second anonymous head in the same plan.
 func TestAnchorSwap_MintedNameAvoidsTheNamespace(t *testing.T) {
+	t.Parallel()
 	plan := translateForTest(t,
 		"MATCH (:A)-[r:R]->(b:B) MATCH (:A)-[s:R]->(c:B) WITH b, c, 1 AS `__anon_0` RETURN b, c, `__anon_0`")
 	sites := collectAnchorSwapCandidates(plan)
@@ -122,6 +124,10 @@ func randomHubGraph(t *testing.T, seed uint64) (stmts []string) {
 // gate: for anonymous-head shapes over randomised skewed graphs, the swap-enabled
 // engine returns the same multiset as the written order, and the swap fires.
 func TestAnchorSwap_Differential_AnonymousHeadRandomGraphs(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	queries := []string{
 		"MATCH (:Hub)<-[:R]-(b:Leaf) RETURN b.i AS bi",
 		"MATCH (:Hub)-[:R]->(b:Leaf) RETURN b.i AS bi",

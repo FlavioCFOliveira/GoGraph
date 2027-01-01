@@ -13,8 +13,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -23,7 +23,7 @@ import (
 
 func newDirGraph(tb testing.TB, nodes ...string) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for _, n := range nodes {
 		if err := g.AddNode(n); err != nil {
 			tb.Fatalf("AddNode: %v", err)
@@ -65,6 +65,7 @@ func drainTx(t *testing.T, eng *cypher.Engine, query string) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestBindParams_NumericTypes(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		value any
@@ -99,6 +100,7 @@ func TestBindParams_NumericTypes(t *testing.T) {
 }
 
 func TestBindParams_ListAndMap(t *testing.T) {
+	t.Parallel()
 	params := map[string]any{
 		"list": []any{int64(1), "two", true},
 		"m":    map[string]any{"k": "v", "n": int64(99)},
@@ -116,6 +118,7 @@ func TestBindParams_ListAndMap(t *testing.T) {
 }
 
 func TestBindParams_UnsupportedType(t *testing.T) {
+	t.Parallel()
 	params := map[string]any{"x": complex(1.0, 2.0)}
 	_, err := cypher.BindParams(params)
 	if err == nil {
@@ -129,6 +132,7 @@ func TestBindParams_UnsupportedType(t *testing.T) {
 }
 
 func TestBindParams_NestedListError(t *testing.T) {
+	t.Parallel()
 	params := map[string]any{"x": []any{complex(1.0, 2.0)}}
 	_, err := cypher.BindParams(params)
 	if err == nil {
@@ -137,6 +141,7 @@ func TestBindParams_NestedListError(t *testing.T) {
 }
 
 func TestBindParams_NestedMapError(t *testing.T) {
+	t.Parallel()
 	params := map[string]any{"x": map[string]any{"k": complex(1.0, 2.0)}}
 	_, err := cypher.BindParams(params)
 	if err == nil {
@@ -149,7 +154,8 @@ func TestBindParams_NestedMapError(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestRunAny_WithParams(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	for _, n := range []string{"A", "B", "C"} {
 		if err := g.AddNode(n); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -160,7 +166,8 @@ func TestRunAny_WithParams(t *testing.T) {
 }
 
 func TestRunInTxAny_WithParams(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	res, err := eng.RunInTxAny(context.Background(), "MATCH (n) RETURN n", map[string]any{"x": int32(1)})
 	if err != nil {
@@ -172,7 +179,8 @@ func TestRunInTxAny_WithParams(t *testing.T) {
 }
 
 func TestRunAny_BindParamsError(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	// Passing an unsupported type should surface as an error.
 	_, err := eng.RunAny(context.Background(), "MATCH (n) RETURN n", map[string]any{"x": complex(1.0, 2.0)})
@@ -182,7 +190,8 @@ func TestRunAny_BindParamsError(t *testing.T) {
 }
 
 func TestRunInTxAny_BindParamsError(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	_, err := eng.RunInTxAny(context.Background(), "MATCH (n) RETURN n", map[string]any{"x": complex(1.0, 2.0)})
 	if err == nil {
@@ -195,17 +204,18 @@ func TestRunInTxAny_BindParamsError(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestRunInTx_EdgeWithProperties(t *testing.T) {
+	t.Parallel()
 	g := newDirGraph(t)
 	eng := cypher.NewEngine(g)
 
 	drainTx(t, eng, `CREATE (n:Alice)`)
 	drainTx(t, eng, `CREATE (n:Bob)`)
 
-	// CREATE relationship with a property → exercises lpgMutatorAdapter.SetEdgeProperty.
+	// CREATE relationship with a property → exercises SetEdgeProperty of the mutator.
 	drainTx(t, eng, `MATCH (a:Alice), (b:Bob) CREATE (a)-[:KNOWS {since: 2020}]->(b)`)
 
-	if g.AdjList().Order() < 2 {
-		t.Errorf("expected at least 2 nodes after CREATE, got %d", g.AdjList().Order())
+	if lpgtest.Order(t, g) < 2 {
+		t.Errorf("expected at least 2 nodes after CREATE, got %d", lpgtest.Order(t, g))
 	}
 }
 
@@ -214,6 +224,7 @@ func TestRunInTx_EdgeWithProperties(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestRunInTx_DetachDeleteWithEdges(t *testing.T) {
+	t.Parallel()
 	g := newDirGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -231,7 +242,8 @@ func TestRunInTx_DetachDeleteWithEdges(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestRunInTx_IndexSeekParameterized(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Create index so idxMgr has a hash index.
@@ -263,7 +275,8 @@ func TestRunInTx_IndexSeekParameterized(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestRunInTx_IndexSeekLiteralString(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	drainRun(t, eng, `CREATE INDEX pname2 FOR (n:Person2) ON (n.name)`, nil)
@@ -285,7 +298,8 @@ func TestRunInTx_IndexSeekLiteralString(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestExplain_ParseError(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	_, err := eng.Explain("THIS IS NOT VALID CYPHER !!!!", nil)
@@ -295,7 +309,8 @@ func TestExplain_ParseError(t *testing.T) {
 }
 
 func TestExplain_DDL(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// DDL queries return the fixed plan string without error.
@@ -313,7 +328,8 @@ func TestExplain_DDL(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestAggregation_Sum(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	for i, name := range []string{"a", "b", "c"} {
 		if err := g.AddNode(name); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -337,7 +353,8 @@ func TestAggregation_Sum(t *testing.T) {
 }
 
 func TestAggregation_Avg(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	for i, name := range []string{"x", "y"} {
 		if err := g.AddNode(name); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -361,7 +378,8 @@ func TestAggregation_Avg(t *testing.T) {
 }
 
 func TestAggregation_Min(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	for i, name := range []string{"p", "q", "r"} {
 		if err := g.AddNode(name); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -385,7 +403,8 @@ func TestAggregation_Min(t *testing.T) {
 }
 
 func TestAggregation_Max(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	for i, name := range []string{"u", "v", "w"} {
 		if err := g.AddNode(name); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -409,7 +428,8 @@ func TestAggregation_Max(t *testing.T) {
 }
 
 func TestAggregation_Collect(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	for _, name := range []string{"aa", "bb"} {
 		if err := g.AddNode(name); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -438,7 +458,8 @@ func TestAggregation_Collect(t *testing.T) {
 // in internal_coverage_test.go because the IR aggregation detector does not yet
 // include them in aggFunctions).
 func TestAggregation_SumCount(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	for i, name := range []string{"n1", "n2", "n3"} {
 		if err := g.AddNode(name); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -466,7 +487,8 @@ func TestAggregation_SumCount(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestBuildIRProjection_PropertyAccess(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}

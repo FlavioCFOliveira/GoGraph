@@ -271,8 +271,8 @@ func TestMatchOwnedPrefix(t *testing.T) {
 		wantOK     bool
 	}{
 		{"the #2527 leak", "gograph-crashinject-123456", "gograph-crashinject-", true},
-		{"nested prefixes take the LONGEST match", "gograph-xrelease-image-99", "gograph-xrelease-image-", true},
-		{"the shorter nested prefix still matches its own dirs", "gograph-xrelease-99", "gograph-xrelease-", true},
+		{"nested prefixes take the LONGEST match", "sim-bulkimport-img-99", "sim-bulkimport-img-", true},
+		{"the shorter nested prefix still matches its own dirs", "sim-bulkimport-99", "sim-bulkimport-", true},
 		{"a retired prefix is still owned", "sec-store-oom-7", "sec-store-oom-", true},
 		{"a pattern without a trailing dash", "wal-example4242", "wal-example", true},
 		{"go build work dirs are not ours", "go-build3141592", "", false},

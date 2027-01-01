@@ -85,32 +85,39 @@ package cypher_test
 // The wall-clock ratio is preserved verbatim in delete_scaling_soak_test.go,
 // where the soak layer's quiet machine is the precondition it needs.
 //
-// # These tests must not call t.Parallel()
+// # Each gate runs in a process of its own
 //
-// getrusage(RUSAGE_SELF) is PROCESS-scoped: it counts every goroutine in the
-// test binary, so a sibling test running concurrently is charged to our cycle.
-// Go runs non-parallel top-level tests to completion before resuming any test
-// that called t.Parallel(), so dropping t.Parallel() is what makes the
-// instrument attributable. Adding it back silently converts these gates into
-// noise detectors. Load from OTHER packages' test binaries is irrelevant —
-// it is a different process, and that is the whole point of measuring here.
+// getrusage(RUSAGE_SELF) is PROCESS-scoped: it counts every goroutine in the test
+// binary, and the allocation profile keeps a record for every stack that ever
+// allocated. [cypher.InOwnProcess] gives each gate a child process that runs nothing
+// else, so the instrument is attributable while other tests run in parallel, and reading
+// the profile costs milliseconds instead of more than a second (rmp #3623). A test that
+// calls deleteCycles in the shared process must not call t.Parallel().
 //
 // syscall.Getrusage is unix-only; the module carries no Windows provision
 // (no build-tagged windows file anywhere in the tree) and is gated locally on
 // darwin, so the file is left untagged rather than split.
+//
+// The three cycle gates (TestDeleteDoesNotDegradeAcrossCycles,
+// TestDetachDeleteDoesNotDegradeAcrossCycles and the power control
+// TestDeleteCycleGateDetectsDegradation) live in delete_scaling_gates_test.go,
+// which builds without the race detector only (rmp #3597). The helpers they
+// share with delete_scaling_soak_test.go stay here.
 
 import (
 	"context"
 	"fmt"
 	"runtime"
+	"runtime/debug"
+	"runtime/pprof"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -212,9 +219,10 @@ func processCPU(tb testing.TB) time.Duration {
 type cycleSample struct {
 	wall time.Duration
 	cpu  time.Duration
-	// alloc is the bytes allocated by the wipe. It is the GATED statistic since
-	// rmp #2589; wall and cpu are kept and logged as diagnostics.
-	alloc uint64
+	// alloc is the bytes the wipe itself allocated ([wipeAlloc]): the GATED
+	// statistic, 0 when deleteCycles was asked not to profile. process is what
+	// the whole process allocated meanwhile; it, wall and cpu are diagnostics.
+	alloc, process uint64
 }
 
 func wallOf(s []cycleSample) []time.Duration {
@@ -225,31 +233,9 @@ func wallOf(s []cycleSample) []time.Duration {
 	return out
 }
 
-func cpuOf(s []cycleSample) []time.Duration {
-	out := make([]time.Duration, len(s))
-	for i, c := range s {
-		out[i] = c.cpu
-	}
-	return out
-}
-
 // ratio is the last cycle's cost over the first's, for the duration diagnostics.
 func ratio(d []time.Duration) float64 {
 	return float64(d[len(d)-1]) / float64(d[0])
-}
-
-func allocOf(s []cycleSample) []uint64 {
-	out := make([]uint64, len(s))
-	for i, c := range s {
-		out[i] = c.alloc
-	}
-	return out
-}
-
-// allocRatio is THE gated statistic (rmp #2589): the bytes the last wipe
-// allocated over the bytes the first did.
-func allocRatio(v []uint64) float64 {
-	return float64(v[len(v)-1]) / float64(v[0])
 }
 
 // deleteCycles drives `cycles` seed-and-wipe rounds against ONE engine and
@@ -262,12 +248,21 @@ func allocRatio(v []uint64) float64 {
 // a workload that costs linearly more each cycle. That is not a model of the
 // pre-fix engine's mechanism (which raised the per-NODE cost); it is a
 // deliberately-degrading control used to prove that the gate can still fire.
-func deleteCycles(t *testing.T, perCycle, batch, cycles int, detach, degrade bool) []cycleSample {
+//
+// When profile is true every allocation of each wipe is recorded, which slows
+// the wipe: a test that judges time leaves it false.
+func deleteCycles(t *testing.T, perCycle, batch, cycles int, detach, degrade, profile bool) []cycleSample {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
+	if profile {
+		// Compiling the statements and filling the caches allocate only once: an
+		// unmeasured wipe takes them out of the first cycle.
+		seedTmp(ctx, t, eng, batch, batch)
+		wipeTmp(ctx, t, eng, batch, detach)
+	}
 	took := make([]cycleSample, 0, cycles)
 	for cycle := 1; cycle <= cycles; cycle++ {
 		want := perCycle
@@ -287,109 +282,74 @@ func deleteCycles(t *testing.T, perCycle, batch, cycles int, detach, degrade boo
 		}
 		var memBefore, memAfter runtime.MemStats
 		runtime.GC()
+		var allocBefore, alloc uint64
+		rate, percent := runtime.MemProfileRate, 0
+		if profile {
+			allocBefore = wipeAlloc(t)
+			runtime.MemProfileRate = 1 // record every allocation
+			// A collection empties the pools, and what fills them again is counted for
+			// the wipe: how many run in it depends on the load of the host.
+			percent = debug.SetGCPercent(-1)
+		}
 		runtime.ReadMemStats(&memBefore)
 		cpu0 := processCPU(t)
 		wall := wipeTmp(ctx, t, eng, batch, detach)
 		cpu := processCPU(t) - cpu0
 		runtime.ReadMemStats(&memAfter)
+		if profile {
+			runtime.MemProfileRate = rate
+			debug.SetGCPercent(percent)
+			runtime.GC() // publishes the allocations made before it
+			alloc = wipeAlloc(t) - allocBefore
+			if alloc == 0 {
+				t.Fatal("the allocation profile holds no allocation of the wipe")
+			}
+		}
 		took = append(took, cycleSample{
-			wall:  wall,
-			cpu:   cpu,
-			alloc: memAfter.TotalAlloc - memBefore.TotalAlloc,
+			wall:    wall,
+			cpu:     cpu,
+			alloc:   alloc,
+			process: memAfter.TotalAlloc - memBefore.TotalAlloc,
 		})
 	}
 	return took
 }
 
-// maxCycleRatio is the threshold separating the two measured regimes. On the
-// pre-fix build the sixth cycle cost about 5.2x the first (the growth is linear
-// in the nodes ever interned, so the ratio rises with the cycle count); on the
-// fixed build it is about 1.1x.
-//
-// 2.5 sits between them, and against the CPU instrument it has room on both
-// sides that it never had against wall clock: the measured worst-case noise is
-// 1.50x (see the file header), leaving 1.67x of headroom below the threshold
-// and 2.08x of margin above it before the defect's 5.2x. The equivalent figures
-// for wall clock were 35.9x of noise against 5.2x of signal — inverted.
-//
-// It is a THRESHOLD rather than a direction-only "must not grow", which noise
-// alone would trip.
-const maxCycleRatio = 2.5
-
-// TestDeleteDoesNotDegradeAcrossCycles is the rmp #2400 gate: wiping a fixed
-// number of nodes must cost the same however many nodes were deleted before it.
-//
-// Deliberately NOT parallel — see the file header.
-func TestDeleteDoesNotDegradeAcrossCycles(t *testing.T) {
-	got := deleteCycles(t, 20_000, 5_000, 6, false, false)
-	alloc, cpu, wall := allocOf(got), cpuOf(got), wallOf(got)
-	r := allocRatio(alloc)
-	if r > maxCycleRatio {
-		t.Fatalf("DELETE wipe ALLOCATION grew %.2fx from the first cycle to the last (limit %.1fx); "+
-			"per-cycle bytes %v. Allocation volume cannot be moved by machine load, so this is the "+
-			"engine (rmp #2589). Diagnostics: CPU %v, wall %v", r, maxCycleRatio, alloc, cpu, wall)
+// wipeAlloc returns the bytes allocated so far, as of the last garbage
+// collection, by calls made from wipeTmp: the records of the allocation profile
+// whose stack holds it. The process total (runtime.MemStats.TotalAlloc) also
+// counts what the engine's own goroutines — the undo purge, page write-back —
+// allocate during the wipe, and how much of their work falls into which cycle is
+// up to the scheduler (rmp #3829).
+func wipeAlloc(t *testing.T) uint64 {
+	t.Helper()
+	var b strings.Builder
+	if err := pprof.Lookup("allocs").WriteTo(&b, 1); err != nil {
+		t.Fatalf("allocation profile: %v", err)
 	}
-	t.Logf("DELETE per-cycle alloc %v (last/first %.2fx); CPU %v (%.2fx); wall %v (%.2fx)",
-		alloc, r, cpu, ratio(cpu), wall, ratio(wall))
+	// The first line totals the whole process.
+	_, records, _ := strings.Cut(b.String(), "\n")
+	var total uint64
+	// A record is "live objects: live bytes [objects: bytes] @ addresses" and
+	// one line per frame; an empty line ends it.
+	for rec := range strings.SplitSeq(records, "\n\n") {
+		if !strings.Contains(rec, "cypher_test.wipeTmp+") {
+			continue
+		}
+		_, counts, ok := strings.Cut(rec, "[")
+		var objects, bytes uint64
+		if _, err := fmt.Sscanf(counts, "%d: %d]", &objects, &bytes); !ok || err != nil {
+			t.Fatalf("allocation profile record %q: %v", rec, err)
+		}
+		total += bytes
+	}
+	return total
 }
 
-// TestDetachDeleteDoesNotDegradeAcrossCycles is the same gate for nodes that
-// carry relationships — the question section 8 of the assessment left open
-// (rmp #2418). It degraded identically before the fix: 107 ms rising to 503 ms
-// across five cycles.
-//
-// Deliberately NOT parallel — see the file header.
-func TestDetachDeleteDoesNotDegradeAcrossCycles(t *testing.T) {
-	got := deleteCycles(t, 5_000, 1_000, 6, true, false)
-	alloc, cpu, wall := allocOf(got), cpuOf(got), wallOf(got)
-	r := allocRatio(alloc)
-	if r > maxCycleRatio {
-		t.Fatalf("DETACH DELETE wipe ALLOCATION grew %.2fx from the first cycle to the last "+
-			"(limit %.1fx); per-cycle bytes %v. Diagnostics: CPU %v, wall %v",
-			r, maxCycleRatio, alloc, cpu, wall)
-	}
-	t.Logf("DETACH DELETE per-cycle alloc %v (last/first %.2fx); CPU %v (%.2fx); wall %v (%.2fx)",
-		alloc, r, cpu, ratio(cpu), wall, ratio(wall))
-}
-
-// TestDeleteCycleGateDetectsDegradation is the power control for the two gates
-// above: it runs the SAME statistic, on the same instrument, over a workload
-// that is engineered to degrade, and requires the gate to FIRE.
-//
-// Without it the two gates are unfalsifiable in a green tree — the engine is
-// flat, the pre-fix build cannot be rebuilt, and a gate that has quietly lost
-// its power reads exactly like a gate that is passing. Cycle i wipes i×2 000
-// nodes, so the last cycle does 6x the first cycle's work. Measured against the
-// 2.5x threshold over five idle runs, the CPU ratio lands in 6.48x–6.77x (wall
-// 6.34x–6.59x); under 300 competing CPU-bound processes on the same 10-core host
-// it falls to 5.82x, and under a load ramped up during the run it rises to 8.80x.
-// The margin over the threshold is therefore at least 2.3x in every regime
-// measured, and the control has never come within 3.3x of passing.
-//
-// A failure here means the short-layer gates can no longer see a
-// pre-fix-shaped regression, which is worse than a flaky gate: FIX THE GATE,
-// do not delete this test.
-//
-// Deliberately NOT parallel — see the file header.
-func TestDeleteCycleGateDetectsDegradation(t *testing.T) {
-	// Guarded for the MIRROR reason to the two gates above, and it must be
-	// guarded with them or the pair becomes incoherent: this control requires the
-	// ratio to EXCEED the threshold, so where load inflates the gates' ratios it
-	// can equally compress this one below the floor it needs (rmp #2589). A
-	// control that fires or not according to machine load proves nothing about
-	// the gates' power either way.
-	got := deleteCycles(t, 2_000, 1_000, 6, true, true)
-	alloc, cpu, wall := allocOf(got), cpuOf(got), wallOf(got)
-	r := allocRatio(alloc)
-	if r <= maxCycleRatio {
-		t.Fatalf("a workload doing 6x more work in its last cycle than its first moved the ALLOCATION "+
-			"ratio only %.2fx, which the %.1fx gate PASSES: the delete-scaling gates have lost their "+
-			"power; per-cycle bytes %v. Diagnostics: CPU %v, wall %v",
-			r, maxCycleRatio, alloc, cpu, wall)
-	}
-	t.Logf("degrading control: per-cycle alloc %v (last/first %.2fx, gate %.1fx); CPU %v (%.2fx); wall %v",
-		alloc, r, maxCycleRatio, cpu, ratio(cpu), wall)
-}
+// maxAllocRatio is the threshold of the allocation gates. The bytes a wipe
+// allocates ([wipeAlloc]) hardly depend on the scheduler, so it can be tighter:
+// TestDeleteCycleGateDetectsDegradation records both sides (rmp #3829).
+const maxAllocRatio = 1.7
 
 // singleStatementDeleteBudget bounds the one-statement delete below. The
 // assessment found that a single-statement delete of about 90 000 nodes
@@ -425,7 +385,7 @@ const singleStatementDeleteBudget = 10 * time.Second
 func TestSingleStatementDeleteOfNinetyThousandNodes(t *testing.T) {
 	testlayers.RequireSoak(t)
 	const nodes = 90_000
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -460,7 +420,7 @@ func BenchmarkDeleteAccumulated(b *testing.B) {
 			ctx := context.Background()
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
-				g := lpg.New[string, float64](adjlist.Config{})
+				g := lpgtest.StringFloat64(b)
 				eng := cypher.NewEngine(g)
 				if accumulated > 0 {
 					seedTmp(ctx, b, eng, accumulated, 10_000)
@@ -483,7 +443,7 @@ func BenchmarkDeleteAccumulated(b *testing.B) {
 func BenchmarkCreateRelationships(b *testing.B) {
 	const perStatement = 500
 	ctx := context.Background()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	eng := cypher.NewEngine(g)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -510,7 +470,7 @@ func benchDetachDeleteHubs(b *testing.B, hubs, fanIn int) {
 	ctx := context.Background()
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(b)
 		eng := cypher.NewEngine(g)
 		runStmt(ctx, b, eng, fmt.Sprintf(
 			`UNWIND range(1, %d) AS h CREATE (hub:Hub) WITH hub UNWIND range(1, %d) AS i CREATE (:Leaf)-[:R]->(hub)`,

@@ -12,13 +12,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestRelIndex3227_UnhintedShapesUseTheIndex(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	riMust(t, eng, "UNWIND range(0, 999) AS i CREATE (:A {p: i})-[:T {p: i}]->(:B {p: i % 10})-[:U]->(:C)")
 	riMust(t, eng, "CREATE INDEX FOR ()-[r:T]-() ON (r.p) OPTIONS {indexType: 'btree'}")

@@ -23,8 +23,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -53,7 +53,7 @@ func withEngageProbe(t *testing.T, fn func()) uint64 {
 // cyclicGraph builds a labelled multigraph with the given edges, all of type K.
 func cyclicGraph(t *testing.T, nodes int, edges [][2]int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	keys := make([]string, nodes)
 	for i := 0; i < nodes; i++ {
 		keys[i] = "n" + itoaCyc(i)
@@ -65,11 +65,8 @@ func cyclicGraph(t *testing.T, nodes int, edges [][2]int) *lpg.Graph[string, flo
 		}
 	}
 	for _, e := range edges {
-		if err := g.AddEdge(keys[e[0]], keys[e[1]], 1.0); err != nil {
+		if err := g.AddEdgeLabeled(keys[e[0]], keys[e[1]], 1.0, "K"); err != nil {
 			t.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel(keys[e[0]], keys[e[1]], "K"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g
@@ -239,6 +236,7 @@ func TestCyclicIntersect_DeclinedShapesStayIdentical(t *testing.T) {
 // TestCyclicIntersect_ExplainShowsTheOperator proves the plan shape changed, which
 // is the plan-time half of the white-box evidence.
 func TestCyclicIntersect_ExplainShowsTheOperator(t *testing.T) {
+	t.Parallel()
 	g := cyclicGraph(t, 4, [][2]int{{0, 1}, {1, 2}, {2, 0}})
 	const q = `MATCH (a)-[:K]->(b)-[:K]->(c)-[:K]->(a) RETURN count(*) AS n`
 
@@ -268,6 +266,7 @@ func TestCyclicIntersect_ExplainShowsTheOperator(t *testing.T) {
 // through the whole engine, against a hand-computed oracle rather than only against
 // the flag-off arm.
 func TestCyclicIntersect_ParallelEdgeMultiplicityEndToEnd(t *testing.T) {
+	t.Parallel()
 	// One triangle with 3 parallel edges on 1→2 and 2 on 2→0: each of the three
 	// rotations is enumerated once per (edge choice) combination, so count(*) is
 	// 3 rotations × 3 × 2 × 1 = 18.

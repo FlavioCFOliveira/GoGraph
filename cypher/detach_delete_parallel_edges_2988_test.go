@@ -17,17 +17,14 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 const (
@@ -68,39 +65,32 @@ func parallelDetachCases() []parallelDetachCase {
 	}
 }
 
-// parallelDetachConfigs are the adjacency shapes the cases run over: the
+// parallelDetachConfigs are the storage shapes the cases run over: the
 // directed multigraph, the only storage shape (rmp #3072).
 var parallelDetachConfigs = []struct {
 	name string
-	cfg  adjlist.Config
 }{
-	{"directed", adjlist.Config{}},
+	{"directed"},
 }
 
-// adjacencyArcs reads the committed adjacency of g and returns the arc entries
-// whose both endpoints are alive and the arc entries that touch a dead node —
-// out-entries of every node and in-entries of dead nodes.
-func adjacencyArcs(g *lpg.Graph[string, float64]) (live, dead int) {
-	snap := g.BeginRead()
-	defer g.EndRead(snap)
-	view := g.ReadAt(snap)
-	// Walk must not re-enter the Mapper: collect the ids, then read.
+// adjacencyArcs reads the committed adjacency of g through its CSR projection
+// and returns the arcs whose both endpoints are alive and the arcs that touch
+// a dead node. The projection is built from the store's committed records, so
+// an arc whose relationship record survived its endpoint's deletion shows as an
+// arc to a node the projection does not resolve.
+func adjacencyArcs(t *testing.T, g *lpg.Graph[string, float64]) (live, dead int) {
+	t.Helper()
+	p := lpgtest.Project(t, g)
+	alive := func(id graph.NodeID) bool { _, ok := p.Resolve(id); return ok }
 	var ids []graph.NodeID
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, _ string) bool {
-		ids = append(ids, id)
-		return true
-	})
+	portIWalk(t, g, func(id graph.NodeID, _ string) bool { ids = append(ids, id); return true })
 	for _, id := range ids {
-		srcLive := view.Exists(id)
-		for _, dst := range view.EntryView(id).Neighbours {
-			if srcLive && view.Exists(dst) {
+		for dst := range p.CSR.NeighboursByID(id) {
+			if alive(id) && alive(dst) {
 				live++
 			} else {
 				dead++
 			}
-		}
-		if !srcLive {
-			dead += len(g.InNeighbourIDsAsOf(id, snap))
 		}
 	}
 	return live, dead
@@ -150,20 +140,19 @@ type parallelShape struct {
 
 func shapeOf(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64]) parallelShape {
 	t.Helper()
-	live, dead := adjacencyArcs(g)
+	live, dead := adjacencyArcs(t, g)
 	return parallelShape{rels: relCount(t, eng), live: int64(live), dead: int64(dead)}
 }
 
 // controlShape builds a fresh graph holding only the survivors of c and returns
 // its shape: what the graph under test must equal after the DETACH DELETE.
-func controlShape(t *testing.T, cfg adjlist.Config, c parallelDetachCase) parallelShape {
+func controlShape(t *testing.T, c parallelDetachCase) parallelShape {
 	t.Helper()
-	g := lpg.New[string, float64](cfg)
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	runAll(t, eng, parallelSetup)
 	runAll(t, eng, c.survivors()...)
 	runAll(t, eng, "MATCH (h:Hub {id:1}) DELETE h")
-	g.ReclaimNow()
 	s := shapeOf(t, eng, g)
 	if s.dead != 0 {
 		t.Fatalf("control: %d dangling arc entries", s.dead)
@@ -180,23 +169,20 @@ func checkShape(t *testing.T, stage string, got, want parallelShape) {
 }
 
 // TestDetachDelete_ParallelEdges_NoDangling_InMemory is the #2988 reproduction
-// on the in-memory engine, checked before and after ReclaimNow.
+// on the in-memory engine.
 func TestDetachDelete_ParallelEdges_NoDangling_InMemory(t *testing.T) {
 	t.Parallel()
 	for _, cf := range parallelDetachConfigs {
 		for _, c := range parallelDetachCases() {
 			t.Run(cf.name+"/"+c.name, func(t *testing.T) {
 				t.Parallel()
-				want := controlShape(t, cf.cfg, c)
-				g := lpg.New[string, float64](cf.cfg)
+				want := controlShape(t, c)
+				g := lpgtest.StringFloat64(t)
 				eng := cypher.NewEngine(g)
 				runAll(t, eng, parallelSetup)
 				runAll(t, eng, c.edges...)
 				runAll(t, eng, parallelDetach)
-				checkShape(t, "before ReclaimNow", shapeOf(t, eng, g), want)
-				g.ReclaimNow()
-				g.ReclaimNow()
-				checkShape(t, "after ReclaimNow", shapeOf(t, eng, g), want)
+				checkShape(t, "after DETACH DELETE", shapeOf(t, eng, g), want)
 			})
 		}
 	}
@@ -211,8 +197,8 @@ func TestDetachDelete_ParallelEdges_Rollback_RestoresEveryInstance(t *testing.T)
 		for _, c := range parallelDetachCases() {
 			t.Run(cf.name+"/"+c.name, func(t *testing.T) {
 				t.Parallel()
-				want := controlShape(t, cf.cfg, c)
-				g := lpg.New[string, float64](cf.cfg)
+				want := controlShape(t, c)
+				g := lpgtest.StringFloat64(t)
 				eng := cypher.NewEngine(g)
 				runAll(t, eng, parallelSetup)
 				runAll(t, eng, c.edges...)
@@ -228,12 +214,9 @@ func TestDetachDelete_ParallelEdges_Rollback_RestoresEveryInstance(t *testing.T)
 				if err := tx.Rollback(); err != nil {
 					t.Fatalf("Rollback: %v", err)
 				}
-				g.ReclaimNow()
 				checkShape(t, "after rollback", shapeOf(t, eng, g), before)
 
 				runAll(t, eng, parallelDetach)
-				g.ReclaimNow()
-				g.ReclaimNow()
 				checkShape(t, "after rollback then commit", shapeOf(t, eng, g), want)
 			})
 		}
@@ -241,38 +224,23 @@ func TestDetachDelete_ParallelEdges_Rollback_RestoresEveryInstance(t *testing.T)
 }
 
 // TestDetachDelete_ParallelEdges_NoDangling_WAL runs the reproduction through
-// the WAL-backed engine, checks the live graph, then recovers and checks the
-// replay.
+// the durable engine, checks the live graph, then reopens the store and checks
+// what recovery returned.
 func TestDetachDelete_ParallelEdges_NoDangling_WAL(t *testing.T) {
 	t.Parallel()
 	for _, cf := range parallelDetachConfigs {
 		for _, c := range parallelDetachCases() {
 			t.Run(cf.name+"/"+c.name, func(t *testing.T) {
 				t.Parallel()
-				want := controlShape(t, cf.cfg, c)
-				dir := t.TempDir()
-				w, err := wal.Open(filepath.Join(dir, "wal"))
-				if err != nil {
-					t.Fatalf("wal.Open: %v", err)
+				want := controlShape(t, c)
+				st := portINewStore(t, store.Options[string, float64]{})
+				for _, q := range append(append([]string{parallelSetup}, c.edges...), parallelDetach) {
+					portIExec(t, st.eng, q)
 				}
-				t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-					if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-						t.Errorf("wal.Close: %v", err)
-					}
-				})
-				g := lpg.New[string, float64](cf.cfg)
-				queries := append(append([]string{parallelSetup}, c.edges...), parallelDetach)
-				deleteWALEngineRun(t, g, w, queries...)
-				g.ReclaimNow()
-				g.ReclaimNow()
-				checkShape(t, "live after ReclaimNow", shapeOf(t, cypher.NewEngine(g), g), want)
+				checkShape(t, "live", shapeOf(t, st.eng, st.Graph()), want)
 
-				rec, err := recovery.Open[string, float64](dir, deleteWALRecOpts())
-				if err != nil {
-					t.Fatalf("recovery.Open: %v", err)
-				}
-				rec.Graph.ReclaimNow()
-				checkShape(t, "recovered", shapeOf(t, cypher.NewEngine(rec.Graph), rec.Graph), want)
+				st.Reopen()
+				checkShape(t, "recovered", shapeOf(t, st.eng, st.Graph()), want)
 			})
 		}
 	}

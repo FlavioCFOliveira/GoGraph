@@ -98,6 +98,12 @@ func TestLiveOutputVarsSubqueryArms(t *testing.T) {
 			want: []string{"a", "made"},
 			why:  "Foreach.Vars() is Outer.Vars(): the loop variable and the body's bindings are scoped to the body",
 		},
+		{
+			name: "MergeActions",
+			plan: &MergeActions{Merge: newOuter(), OnCreate: newInner(), OnMatch: newInner()},
+			want: []string{"a", "made"},
+			why:  "MergeActions.Vars() is Merge.Vars(): what the items bind is their own",
+		},
 	}
 
 	for _, c := range cases {
@@ -169,6 +175,7 @@ func TestLiveOutputVarSliceIntersectionInvariantHolds(t *testing.T) {
 		"AntiSemiApply": NewAntiSemiApply(outer, inner),
 		"RollUpApply":   NewRollUpApply(outer, inner, "collected"),
 		"Foreach":       NewForeach(outer, inner, 1),
+		"MergeActions":  &MergeActions{Merge: outer, OnMatch: inner},
 		"nested":        NewSemiApply(NewSemiApply(outer, inner), inner),
 		"projection":    NewSemiApply(NewProjection([]ProjectionItem{{Name: "a"}}, outer), inner),
 	}
@@ -231,6 +238,7 @@ var operatorClassification = map[string]varsClass{
 	"AntiSemiApply": hasArm,
 	"RollUpApply":   hasArm,
 	"Foreach":       hasArm,
+	"MergeActions":  hasArm,
 	"CallSubquery":  hasArm,
 
 	// ── Multi-child, Vars() drops a child, no arm ─────────────────────────
@@ -261,7 +269,7 @@ var operatorClassification = map[string]varsClass{
 	// ── Passthroughs: own arm (descend to child, add nothing) ─────────────
 	"Selection": hasArm, "Sort": hasArm, "Top": hasArm, "Limit": hasArm,
 	"Distinct": hasArm, "Skip": hasArm, "NamedPath": hasArm,
-	"Eager": hasArm, "ProduceResults": hasArm,
+	"Eager": hasArm, "EntityCheck": hasArm, "ProduceResults": hasArm,
 
 	// ── Appenders and leaves: output row = child's row + own bindings, so
 	//    the default branch is correct by construction. ───────────────────

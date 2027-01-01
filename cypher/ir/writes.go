@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 )
 
 // writes.go — CREATE / MERGE / SET / REMOVE / DELETE translation.
@@ -37,64 +38,141 @@ import (
 // `CREATE (a:User), (b:User), (a)-[:F]->(b), (b)-[:F]->(a)` and
 // `MATCH (a),(b) CREATE (a)-[:F]->(b)` from spawning duplicate nodes or
 // corrupting the schema map.
+//
+// An element whose property map reads another element of the clause is created after
+// it, wherever the two stand (rmp #3849). The analysis refuses a map that reads its
+// own element, directly or through others.
 func (t *translator) createClause(c *ast.Create, child LogicalPlan) (LogicalPlan, error) {
-	plan := child
-	bound := collectPlanVars(child)
+	child = t.checkEntities(child, c.Pattern.Paths...)
+	cr := creation{t: t, plan: child, bound: t.facts(child).live.layer(), defs: map[string]int{}}
 	for _, pp := range c.Pattern.Paths {
-		var err error
-		plan, err = t.createPathPattern(pp, plan, bound)
-		if err != nil {
+		if err := cr.addPath(pp); err != nil {
 			return nil, err
 		}
-		// `CREATE p = (...)` binds p to the created path (openCypher 9,
-		// CREATE; TCK Return7 [1] header `a | b | p`). createPathPattern has
-		// named every element of a named path, so the NamedPath chain is
-		// complete (rmp #3212).
-		if pp.Variable != nil {
-			plan = applyPathVar(pp, plan)
-		}
 	}
-	return plan, nil
+	for i := range cr.steps {
+		if err := t.stopped(); err != nil {
+			return nil, err
+		}
+		cr.emit(i)
+	}
+	return cr.plan, nil
 }
 
-// createPathPattern translates a single path pattern in a CREATE clause.
-// The anchor node is translated first, then each (relationship, node) hop is
-// translated left-to-right, stacking operators. `bound` is the running set of
-// variables already in scope; it is mutated as new nodes are emitted. The
-// translator threads the anchor's name forward so that re-references (where
-// no new operator is pushed) still produce a correct startVar for the next
-// CreateRelationship.
-func (t *translator) createPathPattern(pp *ast.PathPattern, child LogicalPlan, bound map[string]struct{}) (LogicalPlan, error) {
-	if pp == nil || pp.Head == nil {
-		return child, nil
-	}
-	plan := child
-	el := pp.Head
+// creation orders the elements of one CREATE clause.
+type creation struct {
+	t     *translator
+	plan  LogicalPlan
+	bound nameView
+	steps []creationStep
+	// defs holds, per variable the clause binds, the step that binds it.
+	defs map[string]int
+}
 
+// creationStep creates one node or relationship, or binds one path.
+type creationStep struct {
+	node     *ast.NodePattern
+	rel      *ast.RelationshipPattern
+	path     *ast.PathPattern
+	from, to string // the endpoints of rel, in pattern order
+	done     bool
+}
+
+// add appends s, which binds name unless the name is bound already.
+func (c *creation) add(name *string, s creationStep) {
+	if name != nil && !c.bound.has(*name) {
+		if _, seen := c.defs[*name]; !seen {
+			c.defs[*name] = len(c.steps)
+		}
+	}
+	c.steps = append(c.steps, s)
+}
+
+// addPath adds the elements of pp: its first node, then for each hop the other node
+// and the relationship, and the path itself.
+func (c *creation) addPath(pp *ast.PathPattern) error {
+	if pp == nil || pp.Head == nil {
+		return nil
+	}
+	el := pp.Head
 	var startVar string
 	if el.Node != nil {
-		startVar = t.ensureNodeVar(el.Node)
-		plan = t.createNode(el.Node, plan, bound)
+		startVar = c.t.ensureNodeVar(el.Node)
+		c.add(el.Node.Variable, creationStep{node: el.Node})
 	}
-
-	el = el.Next
-	for el != nil {
-		if el.Relationship != nil && el.Node != nil {
-			// A named path needs a column for every relationship it
-			// traverses, so an anonymous relationship of a named path gets a
-			// synthetic name, exactly as ensureNodeVar names an anonymous node.
-			if pp.Variable != nil && el.Relationship.Variable == nil {
-				name := t.freshAnonVar()
-				el.Relationship.Variable = &name
-			}
-			endVar := t.ensureNodeVar(el.Node)
-			plan = t.createRelationship(el.Relationship, el.Node, plan, bound, startVar)
-			// Subsequent hops chain from the destination of this step.
-			startVar = endVar
+	for el = el.Next; el != nil; el = el.Next {
+		if err := c.t.stopped(); err != nil {
+			return err
 		}
-		el = el.Next
+		if el.Relationship == nil || el.Node == nil {
+			return errHopIncomplete("CREATE")
+		}
+		// A named path needs a column for every relationship it
+		// traverses, so an anonymous relationship of a named path gets a
+		// synthetic name, exactly as ensureNodeVar names an anonymous node.
+		if pp.Variable != nil && el.Relationship.Variable == nil {
+			name := c.t.freshAnonVar()
+			el.Relationship.Variable = &name
+		}
+		endVar := c.t.ensureNodeVar(el.Node)
+		c.add(el.Node.Variable, creationStep{node: el.Node})
+		c.add(el.Relationship.Variable, creationStep{rel: el.Relationship, from: startVar, to: endVar})
+		// Subsequent hops chain from the destination of this step.
+		startVar = endVar
 	}
-	return plan, nil
+	// `CREATE p = (...)` binds p to the created path (openCypher 9,
+	// CREATE; TCK Return7 [1] header `a | b | p`). Every element of a named path
+	// has a name, so the NamedPath chain is complete (rmp #3212).
+	if pp.Variable != nil {
+		c.add(pp.Variable, creationStep{path: pp})
+	}
+	return nil
+}
+
+// emit stacks the operator of step i on the plan, after those of the steps it needs.
+func (c *creation) emit(i int) {
+	s := &c.steps[i]
+	if s.done {
+		return
+	}
+	s.done = true
+	need := func(name string) {
+		if j, ok := c.defs[name]; ok {
+			c.emit(j)
+		}
+	}
+	needReads := func(props ast.Expression) {
+		if props == nil {
+			return
+		}
+		readsName(props, func(name string) bool { need(name); return false })
+	}
+	switch {
+	case s.node != nil:
+		needReads(s.node.Properties)
+		c.plan = c.t.createNode(s.node, c.plan, &c.bound)
+	case s.rel != nil:
+		need(s.from)
+		need(s.to)
+		needReads(s.rel.Properties)
+		c.plan = createRelationship(s.rel, c.plan, s.from, s.to)
+	default:
+		for el := s.path.Head; el != nil; el = el.Next {
+			if el.Node != nil && el.Node.Variable != nil {
+				need(*el.Node.Variable)
+			}
+			if el.Relationship != nil && el.Relationship.Variable != nil {
+				need(*el.Relationship.Variable)
+			}
+		}
+		c.plan = c.t.applyPathVar(s.path, c.plan)
+	}
+}
+
+// errHopIncomplete is the error of a pattern whose hop has no relationship or no node. The
+// parser makes none.
+func errHopIncomplete(clause string) error {
+	return fmt.Errorf("cypher: ir: malformed %s pattern: a hop without a relationship or a node", clause)
 }
 
 // ensureNodeVar returns the variable name written in np, allocating a fresh
@@ -118,26 +196,48 @@ func (t *translator) ensureNodeVar(np *ast.NodePattern) string {
 	return name
 }
 
+// nameElements names every node and relationship of a MERGE pattern that has no name.
+// The operators of a MERGE put a column in the row for each element, and a column
+// without a name is one no later clause leaves free: a pattern after `MERGE ()` took it
+// for its own (rmp #3895), and a path over it began at the row's first column (rmp
+// #3894). The names come from [translator.freshAnonVar], as those of every other clause,
+// so none repeats in the statement. pp is written to, on the terms of
+// [translator.ensureNodeVar].
+func (t *translator) nameElements(pp *ast.PathPattern) {
+	if pp == nil {
+		return
+	}
+	for el := pp.Head; el != nil; el = el.Next {
+		if el.Node != nil {
+			t.ensureNodeVar(el.Node)
+		}
+		if el.Relationship != nil && el.Relationship.Variable == nil {
+			name := t.freshAnonVar()
+			el.Relationship.Variable = &name
+		}
+	}
+}
+
 // createNode emits a CreateNode operator for the given NodePattern, unless the
 // variable is already bound in scope (in which case the pattern is a
 // re-reference and the child plan is returned unchanged). Anonymous nodes
 // have had a synthetic "__anon_N" name installed on np.Variable upstream by
 // [translator.ensureNodeVar], so every anonymous occurrence resolves to a
 // fresh creation here.
-func (t *translator) createNode(np *ast.NodePattern, child LogicalPlan, bound map[string]struct{}) LogicalPlan {
+func (t *translator) createNode(np *ast.NodePattern, child LogicalPlan, bound *nameView) LogicalPlan {
 	nodeVar := ""
 	if np.Variable != nil {
 		nodeVar = *np.Variable
 	}
 	if nodeVar == "" {
 		nodeVar = t.freshAnonVar()
-	} else if _, already := bound[nodeVar]; already {
+	} else if bound.has(nodeVar) {
 		// Re-reference of a variable already bound — either from a
 		// leading MATCH/WITH/CREATE, or from an earlier pattern in
 		// this same CREATE clause. Do not emit another CreateNode.
 		return child
 	}
-	bound[nodeVar] = struct{}{}
+	*bound = bound.with(nodeVar)
 	labels := make([]string, len(np.Labels))
 	copy(labels, np.Labels)
 	props := np.Properties
@@ -153,13 +253,9 @@ func (t *translator) createNode(np *ast.NodePattern, child LogicalPlan, bound ma
 	return NewCreateNode(nodeVar, labels, props, child)
 }
 
-// createRelationship emits CreateRelationship linking startVar to the
-// destination node. When the destination is anonymous or not yet bound,
-// createNode appends a CreateNode for it; an already-bound destination is
-// re-referenced. startVar is supplied by the caller (the just-mentioned
-// anchor in the path pattern, or the destination of the previous hop) so the
-// pattern semantics survive re-references that do not push a new operator.
-func (t *translator) createRelationship(rp *ast.RelationshipPattern, to *ast.NodePattern, child LogicalPlan, bound map[string]struct{}, startVar string) LogicalPlan {
+// createRelationship emits the CreateRelationship of rp, which the pattern writes
+// between startVar and endVar, over child, which binds both.
+func createRelationship(rp *ast.RelationshipPattern, child LogicalPlan, startVar, endVar string) LogicalPlan {
 	relVar := ""
 	if rp.Variable != nil {
 		relVar = *rp.Variable
@@ -169,15 +265,6 @@ func (t *translator) createRelationship(rp *ast.RelationshipPattern, to *ast.Nod
 		relType = rp.Types[0]
 	}
 	props := rp.Properties
-
-	// The destination's variable name has already been installed on
-	// to.Variable by [translator.ensureNodeVar] in createPathPattern;
-	// createNode will not re-allocate it.
-	endVar := ""
-	if to.Variable != nil {
-		endVar = *to.Variable
-	}
-	nodePlan := t.createNode(to, child, bound)
 	// Honour the relationship pattern direction: `<-` swaps the endpoint
 	// order so the stored edge goes from the right-hand node back to the
 	// left-hand node. Direction `none` is treated as outgoing for CREATE
@@ -188,36 +275,10 @@ func (t *translator) createRelationship(rp *ast.RelationshipPattern, to *ast.Nod
 	}
 	if rp.Properties != nil {
 		if _, isLiteral := allMapValuesLiteral(rp.Properties); !isLiteral {
-			return NewCreateRelationshipExpr(startVar, endVar, relVar, relType, props, rp.Properties, nodePlan)
+			return NewCreateRelationshipExpr(startVar, endVar, relVar, relType, props, rp.Properties, child)
 		}
 	}
-	return NewCreateRelationship(startVar, endVar, relVar, relType, props, nodePlan)
-}
-
-// collectPlanVars walks plan top-down and returns the union of every variable
-// named anywhere in the subtree. The result is a conservative
-// over-approximation of the bindings in scope at the output of plan; it is
-// suitable for "is this name already known?" lookups in [createClause] but
-// must not be used to drive correctness-sensitive scope inference, which
-// requires the operator-specific Vars() contract.
-func collectPlanVars(plan LogicalPlan) map[string]struct{} {
-	out := map[string]struct{}{}
-	var walk func(p LogicalPlan)
-	walk = func(p LogicalPlan) {
-		if p == nil {
-			return
-		}
-		for _, v := range p.Vars() {
-			if v != "" {
-				out[v] = struct{}{}
-			}
-		}
-		for _, c := range p.Children() {
-			walk(c)
-		}
-	}
-	walk(plan)
-	return out
+	return NewCreateRelationship(startVar, endVar, relVar, relType, props, child)
 }
 
 // mergeClause translates a MERGE clause.
@@ -225,16 +286,17 @@ func collectPlanVars(plan LogicalPlan) map[string]struct{} {
 // Three IR shapes are emitted, from most to least specialised:
 //
 //   - [MergeRelationship]: the pattern is a single-hop relationship between
-//     two endpoint variables that are BOTH already bound by the child plan,
-//     neither re-asserts labels/properties, and every ON CREATE / ON MATCH
-//     action targets the relationship variable. The narrowest, most
+//     two endpoint variables that are BOTH already bound by the child plan, and
+//     neither re-asserts labels/properties. The narrowest, most
 //     efficient shape: a single HasEdge check plus a single AddEdge.
 //   - [MergePattern]: any other pattern with at least one relationship hop
-//     — one or more fresh (not-yet-bound) endpoints, a multi-hop chain, or
-//     ON CREATE/ON MATCH actions that target a node variable. Implements
-//     openCypher's whole-pattern match-or-create semantics via a
+//     — one or more fresh (not-yet-bound) endpoints, or a multi-hop chain.
+//     Implements openCypher's whole-pattern match-or-create semantics via a
 //     search-then-create algorithm.
 //   - [Merge]: a pattern with no relationship at all (a lone node).
+//
+// The path a pattern names is a [NamedPath] above it, and the items of ON CREATE SET and ON
+// MATCH SET are a [MergeActions] above that.
 func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, error) {
 	// Eager pipeline-break when the child contains a DELETE: openCypher
 	// requires DELETE's writes to be visible to a subsequent MERGE's
@@ -244,46 +306,22 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	// surfacing as Merge1 [14]: `MATCH (a:A) DELETE a MERGE (a2:A)
 	// RETURN a2.num` returned the second :A node's num before the
 	// second row's DELETE completed.
-	if child != nil && ContainsDelete(child) {
+	if _, isolated := child.(*Eager); child != nil && !isolated && !t.inForeach && t.facts(child).deletes {
 		child = NewEager(child)
 	}
+	child = t.checkEntities(child, m.Pattern)
+	text := m.Pattern.String()
+	t.nameElements(m.Pattern)
 	if child != nil {
 		if r, ok := mergeSingleHopRel(m.Pattern); ok {
-			outerVars := collectAllVars(child)
-			outer := map[string]struct{}{}
-			for _, v := range outerVars {
-				outer[v] = struct{}{}
-			}
-			if _, hasSrc := outer[r.srcVar]; hasSrc {
-				if _, hasDst := outer[r.dstVar]; hasDst {
-					// Extract ON CREATE / ON MATCH SET items whose
-					// target is the relationship variable. Other targets
-					// (the endpoint nodes or unrelated names) fall back
-					// to the node-only Merge path.
-					onCreate, ocOk := extractRelKVActions(m.OnCreate, r.relVar)
-					onMatch, omOk := extractRelKVActions(m.OnMatch, r.relVar)
-					if ocOk && omOk {
-						mr := NewMergeRelationshipWithActions(r.srcVar, r.dstVar, r.relVar, r.relType, onCreate, onMatch, child)
-						mr.RelProps = r.relPropsAST
-						mr.RelPropsAST = r.relPropsAST
-						mr.Undirected = r.undirected
-						// Carry the non-literal RHS expression ASTs so the
-						// physical builder can evaluate `ON MATCH SET r.n =
-						// r.n + 1` per row instead of dropping it as a
-						// literal-parse failure (fail-silent bug, #1965).
-						mr.OnCreateExprs = extractMergeSetExprs(m.OnCreate)
-						mr.OnMatchExprs = extractMergeSetExprs(m.OnMatch)
-						// MERGE p = (a)-[:R]->(b) on the MergeRelationship
-						// shortcut still needs the NamedPath wrapper so the
-						// projection of p reconstructs a PathValue from the
-						// bound source/dest endpoints. Without it `RETURN p`
-						// returns null (Merge5 [10]).
-						var plan LogicalPlan = mr
-						if m.Pattern != nil && m.Pattern.Variable != nil {
-							plan = applyPathVar(m.Pattern, plan)
-						}
-						return plan, nil
-					}
+			outer := t.facts(child).live
+			if outer.has(r.srcVar) {
+				if outer.has(r.dstVar) {
+					mr := NewMergeRelationship(r.srcVar, r.dstVar, r.relVar, r.relType, child)
+					mr.RelProps = r.relPropsAST
+					mr.RelPropsAST = r.relPropsAST
+					mr.Undirected = r.undirected
+					return t.mergeItems(m, mr)
 				}
 			}
 		}
@@ -299,32 +337,14 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 	// Any remaining pattern with at least one relationship hop needs
 	// MergePattern's general whole-pattern search-then-create — the
 	// MergeRelationship fast path above only fires for the narrowest shape
-	// (both endpoints already bound, no new attributes, actions confined to
-	// the relationship). This covers one or more fresh endpoints, multi-hop
-	// chains, and node-targeted ON CREATE/ON MATCH actions.
+	// (both endpoints already bound, no new attributes). This covers one or more
+	// fresh endpoints and multi-hop chains.
 	if m.Pattern != nil && m.Pattern.Head != nil && m.Pattern.Head.Next != nil {
-		outer := map[string]struct{}{}
-		for _, v := range collectAllVars(child) {
-			outer[v] = struct{}{}
-		}
-		mp, err := buildMergePatternChain(m.Pattern, outer, onCreate, onMatch, child)
+		mp, err := buildMergePatternChain(m.Pattern, t.facts(child).live, onCreate, onMatch, child)
 		if err != nil {
 			return nil, err
 		}
-		// Carry the non-literal RHS expression ASTs so the physical builder
-		// can evaluate expression-valued ON CREATE / ON MATCH SET items per
-		// row instead of dropping them as literal-parse failures (#1965).
-		mp.OnCreateExprs = extractMergeSetExprs(m.OnCreate)
-		mp.OnMatchExprs = extractMergeSetExprs(m.OnMatch)
-		// Whole-entity ON CREATE / ON MATCH SET items (`SET n = <expr>`) on a
-		// chain node, which the opaque-string path drops (#2031).
-		mp.OnCreateSetAll = extractMergeSetAll(m.OnCreate)
-		mp.OnMatchSetAll = extractMergeSetAll(m.OnMatch)
-		var plan LogicalPlan = mp
-		if m.Pattern.Variable != nil {
-			plan = applyPathVar(m.Pattern, plan)
-		}
-		return plan, nil
+		return t.mergeItems(m, mp)
 	}
 	// BoundVars carry node/relationship variables only. The path variable
 	// (m.Pattern.Variable) is handled separately by applyPathVar below — it
@@ -340,194 +360,53 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 		}
 		boundVars = append(boundVars, v)
 	}
-	var plan LogicalPlan
-	{
-		mergeOp := NewMerge(m.Pattern.String(), onCreate, onMatch, boundVars, child)
-		// Surface the first node pattern's property-map AST so the physical
-		// builder can install a per-row PropsEvalFn when the map contains
-		// non-literal expressions (variable references, property accesses).
-		// Without this MERGE patterns like
-		//
-		//   UNWIND $props AS prop MERGE (p:Person {login: prop.login})
-		//
-		// silently degrade to literal-only search/create, producing nodes
-		// with null instead of the row-driven value.
-		if m.Pattern != nil && m.Pattern.Head != nil && m.Pattern.Head.Node != nil {
-			mergeOp.NodePropsAST = m.Pattern.Head.Node.Properties
-		}
-		// Carry the non-literal RHS expression ASTs so the physical builder
-		// can evaluate `ON MATCH SET n.num = n.num + 1` per row instead of
-		// dropping it as a literal-parse failure (fail-silent bug, #1965).
-		mergeOp.OnCreateExprs = extractMergeSetExprs(m.OnCreate)
-		mergeOp.OnMatchExprs = extractMergeSetExprs(m.OnMatch)
-		// Whole-entity ON CREATE / ON MATCH SET items (`SET n = <expr>` /
-		// `SET n += <expr>`), which the opaque-string action path drops (#2031).
-		mergeOp.OnCreateSetAll = extractMergeSetAll(m.OnCreate)
-		mergeOp.OnMatchSetAll = extractMergeSetAll(m.OnMatch)
-		plan = mergeOp
+	mergeOp := NewMerge(text, onCreate, onMatch, boundVars, child)
+	// Surface the first node pattern's property-map AST so the physical
+	// builder can install a per-row PropsEvalFn when the map contains
+	// non-literal expressions (variable references, property accesses).
+	// Without this MERGE patterns like
+	//
+	//   UNWIND $props AS prop MERGE (p:Person {login: prop.login})
+	//
+	// silently degrade to literal-only search/create, producing nodes
+	// with null instead of the row-driven value.
+	if m.Pattern != nil && m.Pattern.Head != nil && m.Pattern.Head.Node != nil {
+		mergeOp.NodePropsAST = m.Pattern.Head.Node.Properties
+		mergeOp.Labels = append([]string(nil), m.Pattern.Head.Node.Labels...)
 	}
-	// MERGE p = (...) binds a path variable just like MATCH p = (...). Wrap
-	// the Merge with a NamedPath so the physical builder can reconstruct a
-	// PathValue from the row's leading-node column. Without this `MERGE p
-	// = (a {num: 1}) RETURN p` would surface only the bound node value
-	// (Merge1 [13] / Merge5 [10]).
+	return t.mergeItems(m, mergeOp)
+}
+
+// mergeItems returns merge, the plan of the pattern of m, with what m does to its rows: it
+// binds the path m names, which the items may read, and runs the items of ON CREATE SET and
+// ON MATCH SET, each list translated as a SET clause.
+func (t *translator) mergeItems(m *ast.Merge, merge LogicalPlan) (LogicalPlan, error) {
 	if m.Pattern != nil && m.Pattern.Variable != nil {
-		plan = applyPathVar(m.Pattern, plan)
+		merge = t.applyPathVar(m.Pattern, merge)
 	}
-	return plan, nil
+	if len(m.OnCreate)+len(m.OnMatch) == 0 {
+		return merge, nil
+	}
+	actions := &MergeActions{Merge: merge}
+	var err error
+	if actions.OnCreate, actions.CreateTag, err = t.mergeBranch(m.OnCreate, merge); err != nil {
+		return nil, err
+	}
+	if actions.OnMatch, actions.MatchTag, err = t.mergeBranch(m.OnMatch, merge); err != nil {
+		return nil, err
+	}
+	return actions, nil
 }
 
-// extractRelKVActions converts ON CREATE / ON MATCH SET items into a
-// [KVAction] slice when EVERY item is one of:
-//
-//   - Property-on-relVar form: `SET <relVar>.<key> = <value>` — each
-//     produces a single KVAction.
-//   - Literal-map form on relVar: `SET <relVar> = {…}` or
-//     `SET <relVar> += {…}` where the RHS is a *ast.MapLiteral whose
-//     keys are identifiers and values are themselves literals — each
-//     map entry produces a KVAction. The `=` (replace) form additionally
-//     prepends a Replace sentinel carrying the RHS key-set so the exec
-//     layer clears the edge's existing properties absent from the map
-//     before applying the writes (true openCypher REPLACE, #1687). The
-//     `+=` (mutate) form is purely additive and emits no sentinel. Closes
-//     Merge6 [7].
-//   - Entity-copy form on relVar: `SET <relVar> = <otherVar>` or
-//     `SET <relVar> += <otherVar>` — a single sentinel KVAction with
-//     Key="" and Value="<otherVar>"; for the `=` form Replace=true so the
-//     exec layer first clears keys absent from the source entity. Closes
-//     Merge6 [6] / Merge7 [4].
-//
-// Returns ok=false when any item is on a different target (label
-// assignment, entity copy from another bound entity, property on a
-// different variable, etc.) so the caller falls back to the node-only
-// Merge path. relVar="" returns ok=false unless items is empty.
-func extractRelKVActions(items []*ast.SetItem, relVar string) ([]KVAction, bool) {
+// mergeBranch returns the plan of items over one row of merge, and the tag of its
+// [Argument].
+func (t *translator) mergeBranch(items []*ast.SetItem, merge LogicalPlan) (LogicalPlan, uint32, error) {
 	if len(items) == 0 {
-		return nil, true
+		return nil, 0, nil
 	}
-	if relVar == "" {
-		return nil, false
-	}
-	out := make([]KVAction, 0, len(items))
-	for ord, item := range items {
-		if item == nil || len(item.Labels) > 0 || item.Value == nil {
-			return nil, false
-		}
-		// Property-on-relVar form.
-		if prop, isProp := item.Target.(*ast.Property); isProp {
-			recv, isVar := prop.Receiver.(*ast.Variable)
-			if !isVar || recv.Name != relVar {
-				return nil, false
-			}
-			out = append(out, KVAction{Key: prop.Key, Value: item.Value.String(), Ord: ord})
-			continue
-		}
-		// Whole-entity form on relVar: SET relVar = … or SET relVar += ….
-		if v, isVar := item.Target.(*ast.Variable); isVar && v.Name == relVar {
-			isReplace := item.Operator == "="
-			// Entity-copy form: SET relVar = otherVar — copy every
-			// property of otherVar (a bound node or relationship) onto
-			// the relationship. Encoded as a single sentinel KVAction
-			// with Key="" and Value="<otherVar>"; the exec layer
-			// resolves the source variable from the row at write time.
-			// For the `=` form Replace=true so the exec layer first
-			// clears keys absent from the source entity (true REPLACE,
-			// #1687). Closes Merge6 [6] / Merge7 [4].
-			if src, isSrcVar := item.Value.(*ast.Variable); isSrcVar && src.Name != relVar {
-				out = append(out, KVAction{Key: "", Value: src.Name, Replace: isReplace, Ord: ord})
-				continue
-			}
-			ml, isMap := item.Value.(*ast.MapLiteral)
-			if !isMap {
-				return nil, false
-			}
-			// Every value must be a compile-time literal — variable
-			// references or function calls would need per-row evaluation,
-			// which MergeRelationship does not yet thread through.
-			allLit, _ := allMapValuesLiteral(ml)
-			if !allLit {
-				return nil, false
-			}
-			// For the `=` (replace) form, prepend a sentinel carrying the
-			// full RHS key-set so the exec layer drops every existing edge
-			// property absent from the map before applying the per-key
-			// writes. The `+=` (mutate) form is purely additive: no
-			// sentinel, keys absent from the map are left untouched.
-			if isReplace {
-				retain := make([]string, 0, len(ml.Keys))
-				for i := range ml.Keys {
-					if i >= len(ml.Values) {
-						break
-					}
-					retain = append(retain, ml.Keys[i])
-				}
-				out = append(out, KVAction{Key: "", Value: "", Replace: true, RetainKeys: retain, Ord: ord})
-			}
-			for i, key := range ml.Keys {
-				if i >= len(ml.Values) {
-					break
-				}
-				out = append(out, KVAction{Key: key, Value: ml.Values[i].String(), Ord: ord})
-			}
-			continue
-		}
-		return nil, false
-	}
-	return out, true
-}
-
-// extractMergeSetExprs returns a [MergeSetExpr] for every ON CREATE / ON MATCH
-// SET item of the form `SET <var>.<key> = <expr>` whose right-hand side is a
-// non-literal expression (arithmetic, property access, function call, etc.).
-//
-// Literal RHS items (`SET n.k = 42`) are omitted: those are handled by the
-// existing opaque-string fast path, which parses the literal at physical-build
-// time. Only the non-literal items need a per-row evaluator, so this keeps the
-// evaluator set minimal and the literal path byte-identical. Label-set items,
-// whole-entity forms (`SET n = {…}` / `SET n += {…}`), and any item whose
-// target is not a simple `<var>.<key>` property access are skipped — those are
-// not property-write expressions the evaluator applies to.
-func extractMergeSetExprs(items []*ast.SetItem) []MergeSetExpr {
-	var out []MergeSetExpr
-	for ord, si := range items {
-		if si == nil || len(si.Labels) > 0 || si.Value == nil {
-			continue
-		}
-		prop, isProp := si.Target.(*ast.Property)
-		if !isProp {
-			continue
-		}
-		recv, isVar := prop.Receiver.(*ast.Variable)
-		if !isVar {
-			continue
-		}
-		if isLiteralExpr(si.Value) {
-			continue
-		}
-		out = append(out, MergeSetExpr{TargetVar: recv.Name, Key: prop.Key, Value: si.Value, Ord: ord})
-	}
-	return out
-}
-
-// extractMergeSetAll returns a [MergeSetAll] for every ON CREATE / ON MATCH SET
-// item of the whole-entity form `SET <var> = <expr>` / `SET <var> += <expr>`
-// whose target is a bare variable (not a property access) and which carries no
-// label set. The per-property opaque-string path drops such keyless items, so
-// the physical builder needs the RHS AST to install a per-row evaluator (#2031).
-// Property-write items and label-set items are skipped (handled elsewhere).
-func extractMergeSetAll(items []*ast.SetItem) []MergeSetAll {
-	var out []MergeSetAll
-	for ord, si := range items {
-		if si == nil || len(si.Labels) > 0 || si.Value == nil {
-			continue
-		}
-		v, isVar := si.Target.(*ast.Variable)
-		if !isVar {
-			continue
-		}
-		out = append(out, MergeSetAll{TargetVar: v.Name, IsReplace: si.Operator == "=", Value: si.Value, Ord: ord})
-	}
-	return out
+	tag := nextArgTag()
+	plan, err := t.setClause(&ast.Set{Items: items}, t.argument(t.facts(merge), false, tag))
+	return plan, tag, err
 }
 
 // singleHopRel describes the canonical single-hop relationship pattern that
@@ -634,7 +513,7 @@ func mergeSingleHopRel(pp *ast.PathPattern) (singleHopRel, bool) {
 // present — never a bare parameter reference (checkPathPatternRelTypes /
 // checkPathPatternParameterProps), so this function only needs to defend
 // against those shapes, never actually route around them.
-func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCreate, onMatch []string, child LogicalPlan) (*MergePattern, error) {
+func buildMergePatternChain(pp *ast.PathPattern, outer nameView, onCreate, onMatch []string, child LogicalPlan) (*MergePattern, error) {
 	if pp == nil || pp.Head == nil || pp.Head.Node == nil {
 		return nil, fmt.Errorf("cypher: ir: MERGE pattern has no leading node")
 	}
@@ -644,8 +523,7 @@ func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCr
 		if np.Variable != nil {
 			v = *np.Variable
 		}
-		_, boundOuter := outer[v]
-		bound := v != "" && boundOuter
+		bound := outer.has(v)
 		ep := MergePatternEndpoint{Var: v, Bound: bound}
 		if !bound {
 			ep.Labels = append([]string(nil), np.Labels...)
@@ -663,7 +541,7 @@ func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCr
 	var hops []MergePatternHop
 	for el := pp.Head.Next; el != nil; el = el.Next {
 		if el.Relationship == nil || el.Node == nil {
-			return nil, fmt.Errorf("cypher: ir: malformed MERGE pattern: relationship hop missing a node")
+			return nil, errHopIncomplete("MERGE")
 		}
 		rp := el.Relationship
 		if len(rp.Types) != 1 {
@@ -695,20 +573,36 @@ func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCr
 	return NewMergePattern(nodes, hops, onCreate, onMatch, child), nil
 }
 
-// setClause translates a SET clause. Each SetItem becomes one of:
+// setClause translates the items of a SET clause, or of ON CREATE SET and ON MATCH SET.
+// Each SetItem becomes one of:
 //   - [SetLabels] for the `SET n:Label` form.
 //   - [SetProperty] for the single-property form `SET n.prop = expr`.
 //   - [SetAllProperties] for the whole-entity forms `SET n = …` and
 //     `SET n += …`, where the right-hand side may be another bound entity, a
-//     literal map, or a parameter reference.
+//     literal map, or a parameter reference, and for `SET n[key] = …`.
+//
+// Any other item is an error: the parser makes none.
 func (t *translator) setClause(s *ast.Set, child LogicalPlan) (LogicalPlan, error) {
 	plan := child
 	for _, item := range s.Items {
+		if err := t.stopped(); err != nil {
+			return nil, err
+		}
+		target, isVar := item.Target.(*ast.Variable)
+		switch {
+		case len(item.Labels) > 0:
+			if !isVar {
+				return nil, errWriteItem("SET", item.Target, "takes no label")
+			}
+		case item.Value == nil:
+			return nil, errWriteItem("SET", item.Target, "has no value")
+		case !isVar && item.Operator != "=":
+			return nil, errWriteItem("SET", item.Target, "takes no "+item.Operator)
+		}
 		if len(item.Labels) > 0 {
-			entityVar := item.Target.String()
 			labels := make([]string, len(item.Labels))
 			copy(labels, item.Labels)
-			plan = NewSetLabels(entityVar, labels, plan)
+			plan = NewSetLabels(target.Name, labels, plan)
 			continue
 		}
 		if prop, ok := item.Target.(*ast.Property); ok {
@@ -726,12 +620,19 @@ func (t *translator) setClause(s *ast.Set, child LogicalPlan) (LogicalPlan, erro
 			plan = NewSetAllPropertiesFromExpr(entityVar, dynamicPropertyEntry(sub.Index, item.Value), false, plan)
 			continue
 		}
+		if !isVar {
+			return nil, errWriteItem("SET", item.Target, "is no target")
+		}
 		// Whole-entity assignment: `SET n = …` (replace) or `SET n += …` (merge).
-		entityVar := item.Target.String()
 		isReplace := item.Operator == "="
-		plan = newSetAllForValue(entityVar, item.Value, isReplace, plan)
+		plan = newSetAllForValue(target.Name, item.Value, isReplace, plan)
 	}
 	return plan, nil
+}
+
+// errWriteItem is the error of an item of SET or REMOVE that has no translation.
+func errWriteItem(clause string, target ast.Expression, why string) error {
+	return fmt.Errorf("cypher: ir: %s: %v (%T) %s", clause, target, target, why)
 }
 
 // bindWriteReceiver returns the variable a SET or REMOVE property item writes
@@ -820,10 +721,13 @@ func (t *translator) removeClause(r *ast.Remove, child LogicalPlan) (LogicalPlan
 	plan := child
 	for _, item := range r.Items {
 		if len(item.Labels) > 0 {
-			entityVar := item.Target.String()
+			target, ok := item.Target.(*ast.Variable)
+			if !ok {
+				return nil, errWriteItem("REMOVE", item.Target, "has no label")
+			}
 			labels := make([]string, len(item.Labels))
 			copy(labels, item.Labels)
-			plan = NewRemoveLabels(entityVar, labels, plan)
+			plan = NewRemoveLabels(target.Name, labels, plan)
 			continue
 		}
 		switch tgt := item.Target.(type) {
@@ -838,7 +742,7 @@ func (t *translator) removeClause(r *ast.Remove, child LogicalPlan) (LogicalPlan
 			entityVar, plan = t.bindWriteReceiver(tgt.Expr, plan)
 			plan = NewSetAllPropertiesFromExpr(entityVar, dynamicPropertyEntry(tgt.Index, &ast.NullLiteral{}), false, plan)
 		default:
-			plan = NewRemoveProperty(item.Target.String(), "", plan)
+			return nil, errWriteItem("REMOVE", item.Target, "is no target")
 		}
 	}
 	return plan, nil
@@ -872,6 +776,12 @@ func (t *translator) detachDeleteClause(d *ast.DetachDelete, child LogicalPlan) 
 // map can be fully parsed at plan-construction time without a row context.
 // Returns (true, true) when e is nil or not a *ast.MapLiteral.
 //
+// A value that is a parameter [parser.StripLiterals] put in the place of a literal
+// counts as that literal: the operators bind it once, when they are built, so the
+// statement has the plan its text describes and no value is computed for each row.
+// Inside a list such a parameter is none: a printed list is not decoded with the
+// parameters.
+//
 // The second return value mirrors the first and is exposed for symmetry
 // with callers that read both values with a single declaration.
 func allMapValuesLiteral(e ast.Expression) (allLiteral, _ bool) {
@@ -880,6 +790,9 @@ func allMapValuesLiteral(e ast.Expression) (allLiteral, _ bool) {
 		return true, true
 	}
 	for _, v := range ml.Values {
+		if p, isParam := v.(*ast.Parameter); isParam && parser.IsAutoParam(p.Name) {
+			continue
+		}
 		if !isLiteralExpr(v) {
 			return false, false
 		}

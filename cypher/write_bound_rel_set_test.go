@@ -44,20 +44,19 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // wbrGraph builds the storage the Cypher engine requires: directed, and a
 // multigraph (openCypher's data model — every CREATE adds a relationship).
-func wbrGraph() *lpg.Graph[string, float64] {
-	return lpg.New[string, float64](adjlist.Config{})
+func wbrGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	return lpgtest.StringFloat64(tb)
 }
 
 // wbrEngine pairs a fresh graph with an in-memory engine over it.
-func wbrEngine() (*cypher.Engine, *lpg.Graph[string, float64]) {
-	g := wbrGraph()
+func wbrEngine(tb testing.TB) (*cypher.Engine, *lpg.Graph[string, float64]) {
+	g := wbrGraph(tb)
 	return cypher.NewEngine(g), g
 }
 
@@ -101,7 +100,7 @@ func wbrScalars(t *testing.T, eng *cypher.Engine, query, col string) []string {
 func wbrNodeKey(t *testing.T, g *lpg.Graph[string, float64], val string) string {
 	t.Helper()
 	var found string
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, k string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, k string) bool {
 		if pv, ok := g.NodeProperties(k)["n"]; ok {
 			if s, sok := pv.String(); sok && s == val {
 				found = k
@@ -121,22 +120,14 @@ func wbrNodeKey(t *testing.T, g *lpg.Graph[string, float64], val string) string 
 // can resolve; a by-handle bag keyed outside this set is unreachable.
 func wbrSliceHandles(t *testing.T, g *lpg.Graph[string, float64], srcKey, dstKey string) []uint64 {
 	t.Helper()
-	srcID, ok := g.AdjList().Mapper().Lookup(srcKey)
-	if !ok {
+	p := lpgtest.Project(t, g)
+	if _, ok := p.Lookup(srcKey); !ok {
 		t.Fatalf("src key %q not interned", srcKey)
 	}
-	dstID, ok := g.AdjList().Mapper().Lookup(dstKey)
-	if !ok {
+	if _, ok := p.Lookup(dstKey); !ok {
 		t.Fatalf("dst key %q not interned", dstKey)
 	}
-	var out []uint64
-	g.WalkEdgeHandles(func(tr lpg.EdgeHandleTriple) bool {
-		if tr.Src == srcID && tr.Dst == dstID {
-			out = append(out, tr.Handle)
-		}
-		return true
-	})
-	return out
+	return portIHandles(t, g, srcKey, dstKey)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -237,7 +228,7 @@ func TestWriteBoundRelationship_SetIsNotLost(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			eng, _ := wbrEngine()
+			eng, _ := wbrEngine(t)
 			ctx := context.Background()
 
 			if c.setup != "" {
@@ -260,7 +251,7 @@ func TestWriteBoundRelationship_SetIsNotLost(t *testing.T) {
 // auto-commit commit path.
 func TestWriteBoundRelationship_SetInsideExplicitTransaction(t *testing.T) {
 	t.Parallel()
-	eng, _ := wbrEngine()
+	eng, _ := wbrEngine(t)
 	ctx := context.Background()
 
 	tx, err := eng.BeginTx(ctx)
@@ -328,7 +319,7 @@ func TestWriteBoundRelationship_RemoveIsNotLost(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			eng, _ := wbrEngine()
+			eng, _ := wbrEngine(t)
 			ctx := context.Background()
 
 			if c.setup != "" {
@@ -381,7 +372,7 @@ func TestWriteBoundRelationship_SetVisibleInSameStatement(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			eng, _ := wbrEngine()
+			eng, _ := wbrEngine(t)
 
 			res, err := eng.RunInTxAny(context.Background(), c.stmt, nil)
 			if err != nil {
@@ -432,7 +423,7 @@ func TestWriteBoundRelationship_IDAgreesWithMatch(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			eng, g := wbrEngine()
+			eng, g := wbrEngine(t)
 
 			if c.setup != "" {
 				wbrWrite(t, eng, c.setup, nil)
@@ -490,7 +481,7 @@ func TestWriteBoundRelationship_IDAgreesWithMatch(t *testing.T) {
 // scope of the "do existing stores need migrating?" question: with no new
 // orphans created, any orphan already in a store is unreachable — no adjacency
 // slot carries the packed value, so no read can route to it, and the snapshot
-// writer enumerates live slot handles ([lpg.Graph.WalkEdgeHandlesAsOf]) rather
+// writer enumerates live slot handles (the deleted lpg.Graph.WalkEdgeHandlesAsOf) rather
 // than the by-handle store, so the next snapshot does not carry it forward.
 func TestWriteBoundRelationship_SetLeavesNoOrphanByHandleEntry(t *testing.T) {
 	t.Parallel()
@@ -503,12 +494,12 @@ func TestWriteBoundRelationship_SetLeavesNoOrphanByHandleEntry(t *testing.T) {
 	} {
 		t.Run(stmt, func(t *testing.T) {
 			t.Parallel()
-			eng, g := wbrEngine()
+			eng, g := wbrEngine(t)
 			wbrWrite(t, eng, stmt, nil)
 
 			srcKey, dstKey := wbrNodeKey(t, g, "a"), wbrNodeKey(t, g, "b")
-			srcID, _ := g.AdjList().Mapper().Lookup(srcKey)
-			dstID, _ := g.AdjList().Mapper().Lookup(dstKey)
+			srcID, _ := lpgtest.Project(t, g).Lookup(srcKey)
+			dstID, _ := lpgtest.Project(t, g).Lookup(dstKey)
 
 			handles := wbrSliceHandles(t, g, srcKey, dstKey)
 			if len(handles) != 1 {
@@ -552,7 +543,7 @@ func TestParallelCreatedRelationships_HaveDistinctIdentity(t *testing.T) {
 
 	t.Run("distinct_keeps_both_parallel_edges", func(t *testing.T) {
 		t.Parallel()
-		eng, _ := wbrEngine()
+		eng, _ := wbrEngine(t)
 		wbrWrite(t, eng, `CREATE (:P {n:'a'}), (:P {n:'b'})`, nil)
 		wbrWrite(t, eng, `MATCH (a:P {n:'a'}), (b:P {n:'b'}) CREATE (a)-[:T {k: 1}]->(b)`, nil)
 		wbrWrite(t, eng, `MATCH (a:P {n:'a'}), (b:P {n:'b'}) CREATE (a)-[:T {k: 2}]->(b)`, nil)
@@ -568,7 +559,7 @@ func TestParallelCreatedRelationships_HaveDistinctIdentity(t *testing.T) {
 
 	t.Run("two_creates_in_one_statement_get_distinct_ids", func(t *testing.T) {
 		t.Parallel()
-		eng, _ := wbrEngine()
+		eng, _ := wbrEngine(t)
 
 		res, err := eng.RunInTxAny(context.Background(),
 			`CREATE (a:P {n:'a'}), (b:P {n:'b'})
@@ -594,7 +585,7 @@ func TestParallelCreatedRelationships_HaveDistinctIdentity(t *testing.T) {
 
 	t.Run("set_on_one_parallel_edge_does_not_touch_its_sibling", func(t *testing.T) {
 		t.Parallel()
-		eng, _ := wbrEngine()
+		eng, _ := wbrEngine(t)
 		wbrWrite(t, eng, `CREATE (:P {n:'a'}), (:P {n:'b'})`, nil)
 		// Two parallel edges, each SET through its own write-clause binding.
 		wbrWrite(t, eng,
@@ -621,7 +612,7 @@ func TestParallelCreatedRelationships_HaveDistinctIdentity(t *testing.T) {
 // otherwise collapse the rows and silently break the contract.
 func TestMergeCreateMultiplicityRowsSurviveDedup(t *testing.T) {
 	t.Parallel()
-	eng, _ := wbrEngine()
+	eng, _ := wbrEngine(t)
 	ctx := context.Background()
 
 	wbrWrite(t, eng, `CREATE (:A {n:'a'}), (:B {n:'b'})`, nil)
@@ -660,7 +651,7 @@ func TestMergeCreateMultiplicityRowsSurviveDedup(t *testing.T) {
 //     value is reconstructed from the OpSetEdgeProperty{,ByHandle} frames.
 //   - snap=true — a full snapshot is written and the WAL truncated, so the
 //     value is reconstructed from edgehandles.bin, whose writer enumerates LIVE
-//     adjacency slot handles ([lpg.Graph.WalkEdgeHandlesAsOf]). A write mirrored
+//     adjacency slot handles (the deleted lpg.Graph.WalkEdgeHandlesAsOf). A write mirrored
 //     under a handle no slot carries is therefore not merely unreadable, it is
 //     not even persisted — which is why this arm is the stricter of the two.
 func TestWriteBoundRelationship_SetSurvivesReopen(t *testing.T) {
@@ -681,13 +672,10 @@ func TestWriteBoundRelationship_SetSurvivesReopen(t *testing.T) {
 				`MERGE (a:N {key:'x'})-[r:T]->(b:N {key:'y'}) SET r.since = 2020`)
 
 			// Reopen from disk and read the value back through Cypher.
-			res, err := recovery.Open[string, float64](dir, bhRecOpts())
-			if err != nil {
-				t.Fatalf("recovery.Open: %v", err)
-			}
-			eng := cypher.NewEngine(res.Graph)
+			_, eng, closeStore := portIOpenDir(t, dir)
 			got := wbrScalars(t, eng,
 				`MATCH (:N {key:'x'})-[r:T]->(:N {key:'y'}) RETURN r.since AS v`, "v")
+			closeStore()
 			if len(got) != 1 || got[0] != "2020" {
 				t.Fatalf("after reopen r.since = %v, want [2020]", got)
 			}

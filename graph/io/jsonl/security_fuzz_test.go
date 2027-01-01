@@ -6,8 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // FuzzSec_IO_JSONLReadWithProps fuzzes the typed-property JSON-Lines read
@@ -68,7 +69,8 @@ func FuzzSec_IO_JSONLReadWithProps(f *testing.F) {
 
 		g, n, err := jsonl.ReadWithPropsCappedCtx(
 			context.Background(), strings.NewReader(string(data)),
-			adjlist.Config{}, maxFuzzBytes)
+			lpg.Config{}, maxFuzzBytes)
+		lpgtest.Own(t, g)
 		if err != nil {
 			// Contract: on any error the graph is nil and the row count is
 			// not negative.

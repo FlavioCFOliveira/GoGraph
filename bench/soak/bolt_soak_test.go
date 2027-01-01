@@ -27,14 +27,12 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/goleak"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
@@ -69,7 +67,7 @@ func runBoltSoak(t *testing.T, conns, ops int) {
 	n := conns
 
 	// ── Build graph and engine ────────────────────────────────────────────────
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(t)
 	eng := cypher.NewEngine(g)
 
 	// Pre-seed the graph with two Person nodes via explicit transactions.
@@ -177,7 +175,7 @@ func runBoltSoak(t *testing.T, conns, ops int) {
 		t.Error("soak: Serve goroutine did not exit after shutdown")
 	}
 
-	goleak.VerifyNone(t)
+	verifyNoLeak(t, g)
 }
 
 // seedNodes pre-populates the engine with two Person nodes so MATCH returns

@@ -14,9 +14,8 @@ package exec
 //     emitted once, unchanged, so the row count never changes.
 //
 // The inner plan may hold more than one Argument leaf: a UNION body carries one
-// per branch, because an Argument re-emits its row once per Init and a single
-// instance therefore cannot feed two branches (exec.UnionAll initialises both
-// sides up front). Every leaf is seeded with the same row.
+// per branch, each a part of its own branch. Every leaf is seeded with the same
+// row.
 //
 // # Concurrency
 //
@@ -45,10 +44,10 @@ type CallSubquery struct {
 
 	ctx context.Context //nolint:containedctx // stored for per-Next ctx check
 
-	// seed is the copy of the current outer row every Argument re-emits. It is
-	// rewritten in place for each outer row: the inner plan is re-initialised
-	// before it reads the new row, and no inner operator reads a seed row after
-	// the Init that follows it.
+	// seed is the current outer row, which every Argument re-emits: the buffer of outer,
+	// valid because outer is pulled again only once the inner plan is exhausted for it.
+	// The inner plan is re-initialised before it reads the next one, and no inner
+	// operator reads a seed row after the Init that follows it.
 	seed     Row
 	haveSeed bool // true while the inner plan is being drained for seed
 	outerEOS bool
@@ -121,14 +120,10 @@ func (op *CallSubquery) Next(out *Row) (bool, error) {
 	}
 }
 
-// start copies outerRow into the seed, seeds every Argument with it, and
+// start seeds every Argument with outerRow, and
 // re-initialises the inner plan.
 func (op *CallSubquery) start(outerRow Row) error {
-	if cap(op.seed) < len(outerRow) {
-		op.seed = make(Row, len(outerRow))
-	}
-	op.seed = op.seed[:len(outerRow)]
-	copy(op.seed, outerRow)
+	op.seed = outerRow
 	for _, a := range op.args {
 		a.SetOuterRow(op.seed)
 	}

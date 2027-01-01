@@ -8,10 +8,13 @@ package cypher
 // row when Next is called:
 //
 //   - every row is read at the statement's one instant, and is exposed only after
-//     [lpg.Graph.CheckSnapshot] has proved the reads behind it exact, so a
-//     revocation ends the iteration with ErrSnapshotTooOld and never delivers an
-//     inexact row;
-//   - the row and byte caps are enforced as rows are produced, so a cap trip ends
+//     [lpg.Graph.CheckSnapshot] has proved the reads behind it exact, and the end
+//     of the rows is reported only after the same check, so a revocation ends the
+//     iteration with ErrSnapshotTooOld and never delivers an inexact row or a
+//     result that lacks some;
+//   - a plan that ends in a columnar operator is read in small batches that grow
+//     (streamed_chunks.go); the check above is still made for each row as it goes out;
+//   - the row and byte caps are enforced as rows are given out, so a cap trip ends
 //     the iteration after the rows below the cap (design decision D5);
 //   - the snapshot, the tree and the quota unit are released on exhaustion, on
 //     Close, or — for a Result its caller dropped — by the finalizer;
@@ -20,13 +23,17 @@ package cypher
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // DefaultMaxDeferredResults is the default of [EngineOptions.MaxDeferredResults]:
@@ -71,9 +78,9 @@ func (e *Engine) acquireDeferred() bool {
 //     a finalizer at an unpredictable time and counted in cypher.result.leaked.
 //   - Err may report an error after rows were returned: the statement's errors
 //     surface as they are met, a row or byte cap ends the iteration after the
-//     rows below it, and a snapshot revoked by the retention budget
-//     ([lpg.Graph.SetMVCCRetentionBudget]) ends it with an error matching
-//     [lpg.ErrSnapshotTooOld]. Every row returned before the error is exact.
+//     rows below it (the byte cap over the size of the values given so far, as data), and a snapshot revoked by the engine's undo retention
+//     budget ([lpg.Graph.BeginReadRevocable]) ends it with an error matching
+//     mvcc.ErrSnapshotTooOld. Every row returned before the error is exact.
 //   - RowAt accepts only the current row's index.
 //   - ctx governs the whole iteration, not only the call: cancelling it ends the
 //     iteration with ctx's error.
@@ -112,14 +119,52 @@ func (s *Session) RunAnyStreamed(ctx context.Context, query string, params map[s
 	return s.eng.RunStreamed(ctx, query, converted)
 }
 
+// RunAnyReadStreamed is [Session.RunAnyStreamed] for a caller that asked to read only. A
+// statement that would change data or the schema is refused with [ErrWriteInReadOnlyTx]
+// before any of it runs; EXPLAIN runs nothing, and passes. The plan decides, not the
+// words of the text, so a property named `set` is no write.
+//
+// A procedure is always taken for a reading one: none of the built-in procedures changes
+// data or the schema, and [procs.Signature] does not say whether one of the host does.
+func (s *Session) RunAnyReadStreamed(ctx context.Context, query string, params map[string]any) (*Result, error) {
+	converted, err := BindParams(params)
+	if err != nil {
+		return nil, err
+	}
+	if ir.IsDDL(query) && !ir.IsShow(query) {
+		return nil, ErrWriteInReadOnlyTx
+	}
+	// Only the write path runs CALL { … } IN TRANSACTIONS, also when its body reads.
+	if queryHasInTransactions(query) {
+		entry, _, err := s.eng.parseAndAnalyseContext(ctx, query)
+		if err == nil && entry.inTx != nil {
+			if entry.containsWrite && entry.planMode != parser.PlanModeExplain {
+				return nil, ErrWriteInReadOnlyTx
+			}
+			return s.RunInTx(ctx, query, converted)
+		}
+	}
+	if err := s.awaitOwnWrites(ctx); err != nil {
+		return nil, err
+	}
+	res, err := s.eng.RunStreamed(ctx, query, converted)
+	if errors.Is(err, ErrWriteInReadOnlyTx) {
+		return nil, ErrWriteInReadOnlyTx // without the advice for a caller of Run
+	}
+	return res, err
+}
+
 // runReadStreamed builds plan at a fresh revocable snapshot and returns a
 // streamed Result that owns the snapshot, the operator tree and the quota unit
 // the caller acquired. On any failure before the Result exists, every one of
 // them is released here.
-func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, plan ir.LogicalPlan, params map[string]expr.Value, queryReg expr.FunctionRegistry, memSt *memtrack.Stmt) (*Result, error) {
+func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value, now time.Time, memSt *memtrack.Stmt) (*Result, error) {
 	// The statement's memory account (rmp #3378) belongs to the lifecycle, which
 	// returns it after the operator tree closes.
 	life := &stmtLife{g: e.g, quota: &e.deferred, mem: memSt, memEntry: entry}
+	if e.memPool != nil {
+		life.open = (*poolMemory)(e)
+	}
 	life.own(e.g.BeginReadRevocable())
 	handedOff := false
 	defer func() {
@@ -128,19 +173,27 @@ func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, pla
 		}
 	}()
 	var hintNotes []Notification
-	op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, life.snap, nil, &hintNotes, nil, true)
+	op, cols, err := e.readPhysical(ctx, entry, params, now, &hintNotes, true, life, memSt)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", err)
 	}
 	// The tree runs under a context of its own, so releasing the Result cancels
 	// whatever work its operators have in flight.
-	opCtx, cancel := context.WithCancel(ctx)
-	life.cancel = cancel
+	// A kept tree has that context already ([Engine.treeFor]).
+	opCtx := life.ctx
+	if life.tree == nil {
+		opCtx, life.cancel = readfail.WithCancel(life.ctx)
+	}
+	if e.treeForTest != nil {
+		op = e.treeForTest(op)
+	}
 	rs := exec.Run(opCtx, op, cols)
 	life.rs = rs
-	r := newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
+	r := newResultWithLimit(rs, cols, e.maxResultRows, e.maxResultBytes)
 	r.life = life
+	life.chunks = newStreamChunks(rs, life, entry)
 	r.notifications = withHintNotes(entry.notifications, hintNotes)
+	r.guard(e)
 	handedOff = true
 	return r, nil
 }
@@ -153,14 +206,20 @@ func (r *Result) nextStreamed() bool {
 	if !r.direct {
 		// Box the row's entity cells BEFORE the validation below, so the reads
 		// behind them are covered by it (rmp #1825).
-		boxEntityCells(r.rs.Row())
+		boxEntityCells(r.curRow())
 	}
 	// No value leaves the statement lazy (rmp #3339): resolve before the
 	// validation below, which then covers the reads behind them too.
-	resolveLazyCells(r.rs.Row())
+	if err := r.resolveRowNodes(); err != nil {
+		r.rowsErr = err
+		r.endStream()
+		return false
+	}
 	if r.maxBytes > 0 {
-		r.streamBytes += estimateRowSize(r.rs.Row())
-		if r.streamBytes > r.maxBytes {
+		for _, v := range r.curRow() {
+			r.life.bytes += streamedValueSize(v)
+		}
+		if r.life.bytes > r.maxBytes {
 			r.rowsErr = ErrResultBytesExceeded
 			r.endStream()
 			return false
@@ -173,8 +232,78 @@ func (r *Result) nextStreamed() bool {
 		r.endStream()
 		return false
 	}
-	r.streamRows++
+	r.life.rows++
 	return true
+}
+
+// streamedValueSize returns what v counts for the byte cap of a streamed Result: its size
+// as data, [perValueOverhead] for each value and the bytes of its strings, keys, labels and
+// types. The cap bounds what the consumer is given over the whole stream. The rows are gone
+// by then, so what they took in memory ([expr.HeapSize], which counts for the results that
+// are kept) says nothing here, and would end a stream of maps or nodes several times too
+// early (rmp #4123). It allocates nothing.
+func streamedValueSize(v expr.Value) int64 {
+	switch x := v.(type) {
+	case expr.StringValue:
+		return perValueOverhead + int64(len(x))
+	case expr.ListValue:
+		n := perValueOverhead
+		for _, e := range x {
+			n += streamedValueSize(e)
+		}
+		return n
+	case expr.MapValue:
+		return streamedMapSize(x)
+	case expr.NodeValue:
+		return streamedNodeSize(&x)
+	case expr.RelationshipValue:
+		return streamedRelSize(&x)
+	case expr.PathValue:
+		n := perValueOverhead
+		for i := range x.Nodes {
+			n += streamedNodeSize(&x.Nodes[i])
+		}
+		for i := range x.Relationships {
+			n += streamedRelSize(&x.Relationships[i])
+		}
+		return n
+	}
+	return perValueOverhead
+}
+
+func streamedMapSize(m expr.MapValue) int64 {
+	n := perValueOverhead
+	for k, e := range m {
+		n += int64(len(k)) + streamedValueSize(e)
+	}
+	return n
+}
+
+func streamedNodeSize(v *expr.NodeValue) int64 {
+	n := perValueOverhead + streamedMapSize(v.Properties)
+	for _, l := range v.Labels {
+		n += int64(len(l))
+	}
+	return n
+}
+
+func streamedRelSize(v *expr.RelationshipValue) int64 {
+	return perValueOverhead + int64(len(v.Type)) + streamedMapSize(v.Properties)
+}
+
+// checkEnd validates the end of a streamed Result that its operator tree reports without an
+// error. The check of each row says nothing of the rows that did not come: a revoked snapshot no
+// longer holds what was deleted since, so the tree finds the end too early, and a read that failed
+// can make a filter drop the last rows. Such an end is an error, not a complete result (rmp #4078).
+func (r *Result) checkEnd() {
+	if r.life == nil || r.life.released || r.rowsErr != nil || r.err() != nil {
+		return
+	}
+	if err := r.life.check(); err != nil {
+		r.rowsErr = fmt.Errorf("cypher: %w", err)
+		return
+	}
+	r.life.ended = true
 }
 
 // endStream releases a streamed Result's lifecycle once its iteration has
@@ -203,6 +332,9 @@ func (r *Result) rsNext() (ok bool) {
 			ok = false
 		}
 	}()
+	if r.life.chunks != nil {
+		return r.nextChunked()
+	}
 	return r.rs.Next()
 }
 
@@ -238,7 +370,7 @@ func (r *Result) EntityAt(col int) (Entity, bool) {
 	if !r.direct || r.life == nil {
 		return Entity{}, false
 	}
-	row := r.rs.Row()
+	row := r.curRow()
 	if col < 0 || col >= len(row) {
 		return Entity{}, false
 	}
@@ -263,19 +395,19 @@ func (r *Result) CheckRow() error {
 		return r.rowsErr
 	}
 	if r.maxBytes > 0 {
-		// estimateRowSize counted each cell as one value; the boxed form also
-		// counts its property map and, for a relationship, its type.
-		for _, v := range r.rs.Row() {
+		// Next counted each cell as one value; the boxed form also counts its property
+		// map and, for a relationship, its type.
+		for _, v := range r.curRow() {
 			if c, ok := v.(*entityCell); ok {
-				r.streamBytes += perValueOverhead
+				r.life.bytes += perValueOverhead
 				if c.rel {
-					r.streamBytes += int64(len(c.typ))
+					r.life.bytes += int64(len(c.typ))
 				}
 			}
 		}
-		r.streamBytes += r.entityBytes
+		r.life.bytes += r.entityBytes
 		r.entityBytes = 0
-		if r.streamBytes > r.maxBytes {
+		if r.life.bytes > r.maxBytes {
 			r.rowsErr = ErrResultBytesExceeded
 			r.endStream()
 			return r.rowsErr

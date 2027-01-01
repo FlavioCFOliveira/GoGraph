@@ -36,8 +36,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // countVarGraph is the shared fixture:
@@ -52,7 +52,7 @@ import (
 // property, so a projection of one binds null in every row.
 func countVarGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range 10 {
 		k := fmt.Sprintf("a%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -176,6 +176,9 @@ func countVarRewriteVerdict(t *testing.T, q string) (candidates, rewritten int) 
 // ones, which no leaf pushdown can serve.
 func TestCountVarRewrite_SamePlanAsCountStar(t *testing.T) {
 	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	eng := NewEngine(countVarGraph(t))
 	cases := []struct {
 		name string
@@ -192,7 +195,7 @@ func TestCountVarRewrite_SamePlanAsCountStar(t *testing.T) {
 			name:        "bare_label_scan",
 			varQ:        `MATCH (n:A) RETURN count(n) AS c`,
 			strQ:        `MATCH (n:A) RETURN count(*) AS c`,
-			wantOp:      "LabelCountScan",
+			wantOp:      "PagedNodeCount", // the paged count leaf; the in-memory LabelCountScan is gone
 			preexisting: true,
 			want:        "10",
 		},
@@ -238,8 +241,7 @@ func TestCountVarRewrite_SamePlanAsCountStar(t *testing.T) {
 				t.Fatalf("the guard refused %q (%d of %d candidates rewritten), so it never "+
 					"became count(*)", tc.varQ, rewritten, cands)
 			}
-			// Process-global counter: only ever asserted to have MOVED, because sibling
-			// tests run in parallel and share it.
+			// A counter of the process, which runs nothing else.
 			before := countVarToCountStarCount.Load()
 			varPlan := explainOK(t, eng, tc.varQ)
 			if countVarToCountStarCount.Load() == before {

@@ -19,6 +19,7 @@ import (
 )
 
 func TestParallelAggregate_ColumnarWorkersAllocationsPerRow(t *testing.T) {
+	skipPooledAllocationGate(t)
 	const n = 8192 // eight morsels: enough for several workers, small enough to stay cheap
 	prev := runtime.GOMAXPROCS(4)
 	defer runtime.GOMAXPROCS(prev)

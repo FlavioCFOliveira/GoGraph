@@ -55,7 +55,7 @@ func TestOpenWithSyncLatency_DelaysCommitAndDirectoryFsync(t *testing.T) {
 		t.Errorf("Sync took %v, want at least the injected %v", got, d)
 	}
 	start = time.Now()
-	if err := w.MarkCheckpoint(w.DurableOffset()); err != nil {
+	if err := w.MarkCheckpoint(w.DurableOffset(), w.DurableOffset()); err != nil {
 		t.Fatalf("MarkCheckpoint: %v", err)
 	}
 	if got := time.Since(start); got < d {

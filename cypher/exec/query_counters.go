@@ -4,11 +4,8 @@ package exec
 //
 // A client needs to know what a write actually did: whether a MERGE created or
 // matched, how many properties a SET wrote, whether anything changed at all. The
-// engine could not answer that. The graph maintains four counters for the openCypher
-// TCK side-effect comparator ([lpg.Graph.SideEffectCounters]) but they are
-// GRAPH-scoped running totals with a snapshot/reset protocol, not per-statement
-// attribution, and they cover only nodes and relationships — not properties, labels or
-// schema objects.
+// engine could not answer that from graph-scoped running totals, which give no
+// per-statement attribution.
 //
 // # The counted set is openCypher's, not Bolt's
 //

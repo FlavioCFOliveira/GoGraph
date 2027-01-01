@@ -73,6 +73,13 @@ type RowBinder interface {
 	ReleaseRow()
 }
 
+// itemEvaluator is what a [RowBinder] implements to evaluate the items of its projection
+// that have no [ProjectionItem.Eval]: i is the position of the item. One value then stands
+// for the closures that a build would make for each item at each execution (rmp #4191).
+type itemEvaluator interface {
+	EvalItem(i int, row Row) (expr.Value, error)
+}
+
 // ProjectionItem describes a single column in a projection.  Eval is evaluated
 // against the input row; Alias names the resulting output column.
 type ProjectionItem struct {
@@ -90,15 +97,19 @@ type ProjectionItem struct {
 // Project is NOT safe for concurrent use.
 type Project struct {
 	child         Operator
-	ctx           context.Context //nolint:containedctx // stored for per-Next ctx check
+	ctx           context.Context //nolint:containedctx // looked at when the child ends
 	estimateValue func(expr.Value) int64
 	// rowBinder, when non-nil, builds one shared evaluation context per input row
 	// for the whole item list. nil leaves every item on its own per-item context.
 	// See [RowBinder] and [Project.WithRowBinder].
 	rowBinder RowBinder
+	// itemEval is rowBinder when it evaluates items too, nil otherwise.
+	itemEval itemEvaluator
+
+	reads ReadReleaser // nil for none; see [Project.WithReads]
 
 	items    []ProjectionItem
-	outBuf   Row // reusable output backing slice; len = len(items)
+	outBuf   Row // reusable output backing slice; len = len(items); nil after [giveRowOf]
 	inputRow Row // reusable scratch header for the child's row (see Next)
 
 	// maxRowBytes and estimateValue bound the estimated size of a single
@@ -135,6 +146,20 @@ func (op *Project) WithRowByteBudget(maxRowBytes int64, estimateValue func(expr.
 // Returns op for chaining; call before Init.
 func (op *Project) WithRowBinder(b RowBinder) *Project {
 	op.rowBinder = b
+	op.itemEval, _ = b.(itemEvaluator)
+	return op
+}
+
+// ReadReleaser holds what the expressions of a plan keep of the store between two reads.
+// ReleaseReads gives it back; the expressions may read again afterwards.
+type ReadReleaser interface{ ReleaseReads() }
+
+// WithReads makes Close release r, which the expressions of the plan read through. The
+// other operators of the plan may share r: they are closed with this one.
+//
+// Returns op for chaining; call before Init.
+func (op *Project) WithReads(r ReadReleaser) *Project {
+	op.reads = r
 	return op
 }
 
@@ -178,6 +203,9 @@ func (op *Project) Columns() []string {
 
 // Init initialises the operator and its child.
 func (op *Project) Init(ctx context.Context) error {
+	if op.outBuf == nil {
+		op.outBuf = make(Row, len(op.items))
+	}
 	op.ctx = ctx
 	return op.child.Init(ctx)
 }
@@ -186,10 +214,6 @@ func (op *Project) Init(ctx context.Context) error {
 // the result into out.  Returns (true, nil) when a projected row is available,
 // (false, nil) at end-of-stream, or (false, err) on evaluation or child error.
 func (op *Project) Next(out *Row) (bool, error) {
-	if err := op.ctx.Err(); err != nil {
-		return false, err
-	}
-
 	// Reuse op.inputRow across calls so &op.inputRow points into the already
 	// heap-allocated Project struct rather than forcing a fresh per-row scratch
 	// header onto the heap (the child's Next takes *Row by pointer through the
@@ -201,7 +225,7 @@ func (op *Project) Next(out *Row) (bool, error) {
 		return false, err
 	}
 	if !ok {
-		return false, nil
+		return false, op.ctx.Err()
 	}
 
 	// One shared binding context for the whole item list (see [RowBinder]); a
@@ -211,7 +235,12 @@ func (op *Project) Next(out *Row) (bool, error) {
 
 	var rowBytes int64
 	for i, item := range op.items {
-		v, err := item.Eval(op.inputRow)
+		var v expr.Value
+		if item.Eval != nil {
+			v, err = item.Eval(op.inputRow)
+		} else {
+			v, err = op.itemEval.EvalItem(i, op.inputRow)
+		}
 		if err != nil {
 			op.releaseRow()
 			return false, fmt.Errorf("exec: Project item %q eval: %w", item.Alias, err)
@@ -238,7 +267,11 @@ func (op *Project) Next(out *Row) (bool, error) {
 
 // Close releases resources and closes the child operator.
 func (op *Project) Close() error {
-	return op.child.Close()
+	err := op.child.Close()
+	if op.reads != nil {
+		op.reads.ReleaseReads()
+	}
+	return err
 }
 
 // rowCountHint forwards the child's upper-bound row count unchanged. Project is
@@ -253,3 +286,28 @@ func (op *Project) rowCountHint() (int, bool) {
 	}
 	return 0, false
 }
+
+// rowGiver is an operator that hands on a row it keeps, or the row of an operator below it.
+type rowGiver interface{ giveRow() }
+
+// giveRowOf makes op, the operator of a plan that was closed, let go of the last row of each
+// projection in it. The reader of the plan may still hold that row, straight from a Project or
+// through a Limit, and an idle plan must hold no value of an execution that ended. An operator that
+// is initialised again writes into a row of its own.
+func giveRowOf(op Operator) {
+	if g, ok := op.(rowGiver); ok {
+		g.giveRow()
+	}
+}
+
+func (op *Project) giveRow() {
+	op.outBuf, op.inputRow = nil, nil
+	giveRowOf(op.child)
+}
+
+func (op *Limit) giveRow()                  { giveRowOf(op.child) }
+func (op *Skip) giveRow()                   { giveRowOf(op.child) }
+func (op *Sort) giveRow()                   { giveRowOf(op.child) }
+func (op *Top) giveRow()                    { giveRowOf(op.child) }
+func (op *EagerAggregation) giveRow()       { giveRowOf(op.child) }
+func (op *GlobalAggregateAdapter) giveRow() { giveRowOf(op.child) }

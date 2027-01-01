@@ -15,13 +15,12 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestEngine_EmptyRelationshipTypeAndLabel_Rejected(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	drainRunInTx(t, eng, `CREATE (:A)-[:KNOWS]->(:B)`)
 	drainRunInTx(t, eng, `CREATE (:A)-[:LIKES]->(:B)`)

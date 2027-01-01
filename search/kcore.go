@@ -4,7 +4,10 @@ import (
 	"context"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // KCore computes the coreness number of every vertex in c via the
@@ -17,6 +20,11 @@ import (
 // peeling the lowest-degree vertex, recording its current degree as
 // its coreness, and decrementing the remaining degree of each of
 // its neighbours. Total time is O(V + E) via bucket-list peeling.
+//
+// c must be symmetric (built with [csr.CSR.BuildSymmetric]): the
+// degree of a vertex is its out-degree in c. On a directed CSR the
+// result is undefined (a directed 3-cycle yields coreness 1, not the
+// undirected coreness 2).
 //
 // Concurrency: KCore is safe to invoke concurrently on a shared CSR.
 func KCore[W any](c *csr.CSR[W]) []int {
@@ -113,4 +121,48 @@ func KCoreCtx[W any](ctx context.Context, c *csr.CSR[W]) ([]int, error) {
 		}
 	}
 	return coreness, nil
+}
+
+// KCoreStore is [KCoreCtx] over the undirected projection of the paged store
+// (the coreness of the graph with every relationship read in both
+// directions), built from src through filter and run under the shared budget (D11a).
+// The result is indexed by store node id.
+//
+// Working state reserved before the run: the degree, vertex-order,
+// position and coreness arrays (8n bytes each) and the degree buckets
+// (8·(maximum degree + 2) bytes).
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [KCoreCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func KCoreStore[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	budget *memtrack.Account) ([]int, error) {
+	var out []int
+	err := storeproj.Run(ctx, src, filter, storeproj.Undirected, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, _ := storeproj.Dims(c)
+			verts := c.VerticesSlice()
+			var maxDeg uint64
+			for v := uint64(0); v < n; v++ {
+				maxDeg = max(maxDeg, verts[v+1]-verts[v])
+			}
+			ws.Matrix(4, n, sizeInt)
+			ws.Array(maxDeg+2, sizeInt)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = KCoreCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

@@ -19,7 +19,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 )
 
-// code is [lpg.EncodeSlotLabel]: the on-slot encoding of a LabelID, biased by one
+// code is the deleted lpg.EncodeSlotLabel: the on-slot encoding of a LabelID, biased by one
 // so 0 can mean "this slot carries no relationship type".
 func code(labelID uint32) uint32 { return labelID + 1 }
 

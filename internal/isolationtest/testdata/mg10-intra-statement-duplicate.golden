@@ -27,7 +27,7 @@ starting permutation: s1w s2c s1rb
 step s1w: MATCH (a:K {v:'a'}), (b:K {v:'b'}) SET a.k = 'x', b.k = 'x' RETURN a.k AS a, b.k AS b
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "x" already exists
 step s2c: CREATE (n:K {k:'x', v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "x" already exists
+ERROR: serialization conflict
 step s1rb: ROLLBACK
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k  |v  

@@ -52,8 +52,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // wpsBaseSID is the first sid handed to the fixture's :P nodes. Large and
@@ -69,7 +68,7 @@ const wpsNodes = 4
 // under test or by an explicit setup — never by the fixture.
 func newWPSFixture(t *testing.T, n int) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := cypher.NewEngine(g)
 	for i := range n {
 		if _, err := e.RunAny(context.Background(), fmt.Sprintf(`CREATE (:P {sid:%d})`, wpsBaseSID+i), nil); err != nil {
@@ -161,6 +160,7 @@ type wpsCase struct {
 // "not supported in this evaluation context" error and no rows at all; the
 // sixteenth is declared a control in its own `why` and passes either way.
 func TestWritePathSubqueryAndPatternPredicate(t *testing.T) {
+	t.Parallel()
 	all := wpsNodes
 	const selfEdges = `MATCH (a:P) CREATE (a)-[:Z]->(a)`
 	// halfEdges gives a :Z self-edge to the FIRST TWO nodes only, so a case
@@ -355,12 +355,13 @@ func TestWritePathSubqueryAndPatternPredicate(t *testing.T) {
 }
 
 // TestWritePathSubquery_ExplicitTx pins the SAME three constructs on the OTHER
-// write entry point. Both reach the plan build through Engine.execUnderBarrier,
+// write entry point. Both reach the plan build through one function,
 // but by different callers — RunInTx commits per statement, an explicit
 // transaction's Exec does not — and only the autocommit one is exercised above.
 // A fix wired on one and not the other would pass every case in this file
 // except this one.
 func TestWritePathSubquery_ExplicitTx(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newWPSFixture(t, wpsNodes)
 
@@ -403,6 +404,7 @@ func TestWritePathSubquery_ExplicitTx(t *testing.T) {
 // self-edges make the two views agree once the statement commits — and fail
 // here, because these statements ask about a graph that only exists mid-flight.
 func TestWritePathSubquery_SeesOwnWrites(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		setup string
@@ -467,6 +469,7 @@ func TestWritePathSubquery_SeesOwnWrites(t *testing.T) {
 // closes. Measured: with the rewrites enabled these statements take them 4
 // times each (once per row) and 0 times with them disabled.
 func TestWritePathSubquery_AdjacencyRewriteAgrees(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ name, setup, q string }{
 		{"count_labelled_hop", "", `MATCH (a:P) CREATE (a)-[:Z]->(a) WITH a RETURN a.sid AS sid, COUNT { MATCH (a)-[:Z]->(:P) } AS c`},
 		{"count_typed_degree", "", `MATCH (a:P) CREATE (a)-[:Z]->(a) WITH a RETURN a.sid AS sid, COUNT { MATCH (a)-[:Z]->() } AS c`},
@@ -479,7 +482,7 @@ func TestWritePathSubquery_AdjacencyRewriteAgrees(t *testing.T) {
 	}
 	arm := func(t *testing.T, disable bool, setup, q string) []string {
 		t.Helper()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		e := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAdjacencyCountRewrites: disable})
 		for i := range wpsNodes {
 			if _, err := e.RunAny(context.Background(), fmt.Sprintf(`CREATE (:P {sid:%d})`, wpsBaseSID+i), nil); err != nil {

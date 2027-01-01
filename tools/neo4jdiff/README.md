@@ -32,7 +32,9 @@ directory.
   names and the same multiset of rows, or when both fail. Rows are rendered
   canonically (`internal/canon`): entities by labels/type and properties, never
   by identity; floats to 15 significant digits. Row order and error messages
-  are not compared.
+  are not compared. A sum of integers that leaves Int64 is counted as
+  `sumOverflows` and not as a divergence: Neo4j returns a float, GoGraph the exact
+  integer, or an error when the total does not fit.
 * **Crash isolation.** Each sequence runs in a child process. A GoGraph fault
   the runtime cannot recover (a stack overflow) kills only the child; the parent
   reports it as `gograph-crash` with the statement the child journalled.
@@ -49,6 +51,28 @@ cd tools/neo4jdiff
 go build -o /tmp/neo4jdiff .
 /tmp/neo4jdiff -password-file <file> -seed 3040 -sequences 300 -statements 8 \
   -budget 10m -out report.json -gograph-rev "$(git rev-parse HEAD)"
+```
+
+### The scope profile
+
+`-scope N` runs `N` statements of `internal/testfw/cyphergen`'s scope profile
+instead of Dinkel's: statements that bind, drop, shadow and reuse variables. Each
+goes to GoGraph, to Neo4j and to the reference evaluator, over the same small
+graphs, and each engine is compared with the evaluator by entity identity.
+
+| Verdict | Meaning |
+|---|---|
+| `DEFECT` | GoGraph differs, Neo4j agrees with the evaluator |
+| `DIALECT` | Neo4j differs, GoGraph agrees with the evaluator |
+| `EVALUATOR` | both differ: check the evaluator against openCypher 9 |
+
+Statements that Neo4j is known to answer otherwise than openCypher 9 are counted
+by reason and not listed (`ScopeQuery.Neo4jDiffers`). The run creates and deletes
+only nodes with its own label, so the database may hold other data; the default
+campaign deletes every node.
+
+```bash
+SCOPE=2000 NEO4J_PASSWORD_FILE=<file> make testfw-neo4jdiff
 ```
 
 ## Tests

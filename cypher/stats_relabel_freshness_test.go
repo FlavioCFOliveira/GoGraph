@@ -8,9 +8,8 @@ package cypher
 // # What was wrong
 //
 // [statsSnapshotFresh] screened a most-common-value count on Δ, the accumulated
-// write counter, and Δ is bumped from ONE place: the four
-// [recordStatsNodePropertyWrite] call sites in cypher/api.go, all on the node-property
-// write path. A `REMOVE p:Person` writes no property, so it passes none of them, and
+// write counter, and Δ is bumped on ONE path: the
+// node-property writes. A `REMOVE p:Person` writes no property, so it passes none of them, and
 // the snapshot stayed pristine by every counter it maintains while its MCV entry
 // became an arbitrary over-count. Measured at rmp #2785 on the seedStaleMCVGraph
 // shape, 990 of 1400 :Person rows taken out of the predicate by each of the four
@@ -69,6 +68,7 @@ func relabelHot(t *testing.T, e *Engine, keep int) {
 // The `fresh` row is the other direction and is not decoration. A screen that
 // demoted everything would satisfy every other row in this table.
 func TestStatsRelabelFreshness_EveryRouteThatInvalidatesTheMCVDemotes(t *testing.T) {
+	t.Parallel()
 	const (
 		hot  = 1000
 		cold = 400
@@ -102,7 +102,7 @@ func TestStatsRelabelFreshness_EveryRouteThatInvalidatesTheMCVDemotes(t *testing
 			e := seedMCVEngine(t, hot, cold)
 			tc.mutate(t, e)
 
-			src := liveResolver(e)
+			src := liveResolver(t, e)
 			st, ok := lookupStats(src, "Person", "grp")
 			if !ok {
 				t.Fatal("the (Person, grp) statistic vanished; this row has no subject")
@@ -150,6 +150,7 @@ func runRelabelRoute(t *testing.T, e *Engine, q string) {
 // surfaces against a demoted verdict. What is new at rmp #2785 is which mutations
 // produce that verdict, not how one is drawn.
 func TestStatsRelabelFreshness_TheRenderedFigureFollowsTheVerdict(t *testing.T) {
+	t.Parallel()
 	t.Run("relabelled", func(t *testing.T) {
 		e := seedMCVEngine(t, 1000, 400)
 		relabelHot(t, e, 10)
@@ -184,6 +185,7 @@ func TestStatsRelabelFreshness_TheRenderedFigureFollowsTheVerdict(t *testing.T) 
 // The premise is asserted rather than assumed, because a fixture that drifted over
 // the threshold would leave this gate passing while testing the opposite claim.
 func TestStatsRelabelFreshness_ARelabelInsideTheFiringRegionIsStillTrusted(t *testing.T) {
+	t.Parallel()
 	const (
 		hot     = 1000
 		cold    = 400
@@ -195,7 +197,7 @@ func TestStatsRelabelFreshness_ARelabelInsideTheFiringRegionIsStillTrusted(t *te
 	e := seedMCVEngine(t, hot, cold)
 	relabelHot(t, e, keep)
 
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	st, ok := lookupStats(src, "Person", "grp")
 	if !ok {
 		t.Fatal("the (Person, grp) statistic vanished; the fixture has no subject")
@@ -227,6 +229,7 @@ func TestStatsRelabelFreshness_ARelabelInsideTheFiringRegionIsStillTrusted(t *te
 // threshold. A formulation that took the larger of the two, or that screened them
 // separately, would pass every other row here.
 func TestStatsSnapshotFresh_TheDriftNumeratorArithmetic(t *testing.T) {
+	t.Parallel()
 	// The threshold is 0.09609375 of N, and N is the smaller of n0 and the live
 	// population when the latter is known.
 	for _, tc := range []struct {

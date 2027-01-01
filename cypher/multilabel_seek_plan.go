@@ -14,7 +14,7 @@ package cypher
 // recognises the label Selection over the scan as a seek leaf. The seek then probes
 // a label of the conjunction that has a covering index, and every posting must
 // carry ALL the conjunction's labels: the unguarded build's admit check
-// ([labelsAdmitFn]) and the snapshot-bound residual ([seekSnapshot.residualFor])
+// ([labelsAdmitFn]) and the snapshot-bound residual ([seekSnapshot])
 // both test each one. That intersects the seek's posting set with the labels'
 // bitmaps by membership probes — O(P·k) for P postings and k labels — rather than
 // materialising the k-way bitmap AND of label_intersect_plan.go, which costs

@@ -12,7 +12,9 @@ package server
 // second route to the same bypass.
 //
 // The fix:
-//   - a pre-auth RESET returns to NEGOTIATION (never READY);
+//   - a pre-auth RESET never reaches READY: since rmp #3713 RESET in
+//     NEGOTIATION/AUTHENTICATION answers FAILURE and the connection becomes
+//     DEFUNCT; an unauthenticated FAILED connection RESETs to NEGOTIATION;
 //   - RUN/BEGIN/ROUTE reject unless Session.authenticated is set;
 //   - a failed HELLO makes the connection DEFUNCT.
 //
@@ -74,7 +76,7 @@ func TestAuthBypass_ResetFirstDoesNotGrantReady(t *testing.T) {
 	ctx := context.Background()
 
 	// RESET-first against a rejecting handler must leave the session
-	// unauthenticated and in NEGOTIATION (never READY).
+	// unauthenticated and DEFUNCT (never READY): FAILURE and closure (#3713).
 	sess := newSession(newTestEngine(t), rejectAllAuthHandler(), "")
 	if sess.state != StateNegotiation {
 		t.Fatalf("pre-condition: fresh session state = %v, want NEGOTIATION", sess.state)
@@ -87,14 +89,14 @@ func TestAuthBypass_ResetFirstDoesNotGrantReady(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RESET: %v", err)
 	}
-	if !isSuccess(msgs) {
-		t.Fatalf("RESET response: got %#v, want a single SUCCESS", msgs)
+	if !isFailure(msgs) {
+		t.Fatalf("RESET response: got %#v, want a single FAILURE", msgs)
 	}
 	if sess.state == StateReady {
 		t.Fatal("BYPASS: RESET as the first message reached READY")
 	}
-	if sess.state != StateNegotiation {
-		t.Fatalf("state after RESET-first: got %v, want NEGOTIATION", sess.state)
+	if sess.state != StateDefunct {
+		t.Fatalf("state after RESET-first: got %v, want DEFUNCT", sess.state)
 	}
 	if sess.authenticated {
 		t.Fatal("BYPASS: RESET as the first message authenticated the session")
@@ -131,7 +133,9 @@ func TestAuthBypass_ResetFirstDoesNotGrantReady(t *testing.T) {
 }
 
 // resetFirstSession returns a session that has received a RESET as its first
-// message against a rejecting auth handler (still unauthenticated, NEGOTIATION).
+// message against a rejecting auth handler (still unauthenticated, DEFUNCT; the
+// serve loop would have closed the connection, so the handlers are the last
+// line of defence here).
 func resetFirstSession(t *testing.T) *Session {
 	t.Helper()
 	s := newSession(newTestEngine(t), rejectAllAuthHandler(), "")
@@ -186,36 +190,31 @@ func TestAuthBypass_FailedHelloIsDefunct(t *testing.T) {
 	}
 }
 
-// TestAuthBypass_GateOpensOnlyAfterHello proves the converse: after a pre-auth
-// RESET the gate is closed (RUN rejected), and a subsequent successful HELLO
-// authenticates and opens it (RUN succeeds). This guards against an over-broad
-// fix that would reject legitimate authenticated clients.
+// TestAuthBypass_GateOpensOnlyAfterHello proves the converse: before HELLO the
+// gate is closed (RUN rejected, a protocol error that closes the connection,
+// rmp #3717), and on a fresh connection a successful HELLO authenticates and
+// opens the gate (RUN succeeds). This guards against an over-broad fix that
+// would reject legitimate authenticated clients. (A RESET sent in NEGOTIATION
+// itself closes the connection since rmp #3713.)
 func TestAuthBypass_GateOpensOnlyAfterHello(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
 	sess := newSession(newTestEngine(t), acceptAdminAuthHandler(), "")
 
-	// RESET first → NEGOTIATION, unauthenticated.
-	if _, err := sess.HandleMessage(ctx, &proto.Reset{}); err != nil {
-		t.Fatalf("RESET: %v", err)
-	}
-	if sess.authenticated || sess.state != StateNegotiation {
-		t.Fatalf("after RESET-first: authenticated=%v state=%v, want false/NEGOTIATION", sess.authenticated, sess.state)
-	}
-
 	// RUN before HELLO is rejected.
 	if got, _ := sess.HandleMessage(ctx, &proto.Run{Query: "RETURN 1", Extra: map[string]interface{}{}}); !isFailure(got) {
 		t.Fatalf("RUN before HELLO: got %#v, want FAILURE", got)
 	}
 
-	// RESET clears FAILED back to NEGOTIATION (still unauthenticated).
-	if _, err := sess.HandleMessage(ctx, &proto.Reset{}); err != nil {
-		t.Fatalf("RESET after failed RUN: %v", err)
+	if sess.state != StateDefunct || sess.authenticated {
+		t.Fatalf("after RUN before HELLO: state %v authenticated %v, want DEFUNCT, false", sess.state, sess.authenticated)
 	}
-	if sess.state != StateNegotiation {
-		t.Fatalf("state after RESET: got %v, want NEGOTIATION", sess.state)
-	}
+
+	// A fresh connection. Its teardown closes the stream the final RUN leaves
+	// open, before the graph's cleanup waits for open transactions.
+	sess = newSession(newTestEngine(t), acceptAdminAuthHandler(), "")
+	defer sess.Close()
 
 	// A successful HELLO authenticates and reaches READY.
 	msgs, err := sess.HandleMessage(ctx, goodHello())

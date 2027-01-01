@@ -11,8 +11,7 @@ package cypher_test
 //
 // The fix adds a row counter to the write-only drain; when the counter exceeds
 // maxRows the loop sets r.rowsErr = ErrResultRowsExceeded and breaks.
-// commitUnderBarrier already treats a non-nil rowsErr as a failure and calls
-// rollbackUnderBarrier, so the atomic rollback is obtained for free.
+// The commit already treats a non-nil rowsErr as a failure and rolls back, so the atomic rollback is obtained for free.
 
 import (
 	"context"
@@ -20,19 +19,19 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestWriteOnlyCap_TripsErrResultRowsExceeded verifies that a write-only query
 // (no RETURN clause) whose write-iteration count exceeds MaxResultRows returns
 // ErrResultRowsExceeded and rolls back all mutations atomically.
 func TestWriteOnlyCap_TripsErrResultRowsExceeded(t *testing.T) {
+	t.Parallel()
 	const (
 		cap     = 10
 		creates = 50
 	)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: cap})
 
 	res, err := eng.RunInTx(context.Background(),
@@ -55,9 +54,10 @@ func TestWriteOnlyCap_TripsErrResultRowsExceeded(t *testing.T) {
 // write-only query the graph holds ZERO nodes — the partial mutations applied
 // before the cap tripped are fully rolled back inside the visibility barrier.
 func TestWriteOnlyCap_RollsBackAtomically(t *testing.T) {
+	t.Parallel()
 	const cap = 10
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: cap})
 
 	res, err := eng.RunInTx(context.Background(),
@@ -70,7 +70,7 @@ func TestWriteOnlyCap_RollsBackAtomically(t *testing.T) {
 	_ = res.Close()
 
 	// All mutations must have been rolled back; the live graph must be empty.
-	if n := liveNodeCount(g); n != 0 {
+	if n := liveNodeCount(t, g); n != 0 {
 		t.Fatalf("live graph holds %d nodes after write-only cap trip, want 0 (partial commit)", n)
 	}
 }
@@ -79,9 +79,10 @@ func TestWriteOnlyCap_RollsBackAtomically(t *testing.T) {
 // create count is at or below the cap commits normally (the cap does not
 // over-eagerly reject legitimate writes).
 func TestWriteOnlyCap_BelowCapCommits(t *testing.T) {
+	t.Parallel()
 	const cap = 50
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: cap})
 
 	res, err := eng.RunInTx(context.Background(),
@@ -96,7 +97,7 @@ func TestWriteOnlyCap_BelowCapCommits(t *testing.T) {
 	}
 	_ = res.Close()
 
-	if n := liveNodeCount(g); n != 10 {
+	if n := liveNodeCount(t, g); n != 10 {
 		t.Fatalf("live graph holds %d nodes, want 10 after successful sub-cap write", n)
 	}
 }

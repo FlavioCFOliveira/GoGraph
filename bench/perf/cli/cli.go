@@ -17,8 +17,16 @@
 // (compare, micro); 130 interrupted (the context was cancelled: records so
 // far are flushed and the stream ends with status "cancelled").
 //
+// Profiling: run -prof <dir> writes, per emitted record, the CPU profile of
+// the slice of the run that record ends, the allocs, mutex and block
+// profiles, runtime.MemStats in slices.tsv, and with -trace a runtime/trace
+// of every execution of one task invocation (see profile.go). It is off by
+// default; an unprofiled run is unchanged.
+//
 // Concurrency: Main and every exported function are safe for concurrent use;
-// they share no state.
+// they share no state, except that run -prof uses the process-wide CPU,
+// block and mutex profilers and tracer: a process profiles one run at a
+// time, and a second concurrent profiled run fails.
 package cli
 
 import (
@@ -29,6 +37,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -103,7 +112,8 @@ func NewRegistry() (*perf.Registry, error) {
 }
 
 const usage = `usage:
-  gograph-bench run -data <dir> -out <dir> [-set key=value]... <script.bench>
+  gograph-bench run -data <dir> -out <dir> [-set key=value]...
+                   [-prof <dir> [-blockrate ns] [-mutexfrac n] [-trace 'Task(key: value)']] <script.bench>
   gograph-bench parse [-set key=value]... <script.bench>
   gograph-bench list [-markdown]
   gograph-bench sample [-n K] -data <dir> -out <dir> [-set key=value]... [-proc-set i:key=value]...
@@ -237,6 +247,24 @@ func within(dir, path string) bool {
 	return err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
 }
 
+// resolved returns the absolute path that path leads to once the symbolic links of its existing
+// part are followed. The rest need not exist, so a refused directory is refused before it is made.
+func resolved(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	for dir, rest := path, ""; ; dir, rest = filepath.Dir(dir), filepath.Join(filepath.Base(dir), rest) {
+		target, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			return filepath.Join(target, rest), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(dir) == dir {
+			return "", err
+		}
+	}
+}
+
 // checkDirs enforces the storage rules: -data exists, -out is created, -out
 // is not inside -data, and they do not share a mount.
 func checkDirs(data, out string) (string, string, error) {
@@ -250,7 +278,7 @@ func checkDirs(data, out string) (string, string, error) {
 	if data, err = filepath.Abs(data); err != nil {
 		return "", "", fmt.Errorf("%w: -data: %w", ErrUsage, err)
 	}
-	if out, err = filepath.Abs(out); err != nil {
+	if out, err = resolved(out); err != nil {
 		return "", "", fmt.Errorf("%w: -out: %w", ErrUsage, err)
 	}
 	if within(data, out) {
@@ -278,11 +306,22 @@ func runCmd(ctx context.Context, args []string, stdout, stderr io.Writer) (err e
 	out := fs.String("out", "", "directory for the run's outputs (not on the data mount)")
 	var over sets
 	fs.Var(&over, "set", "override a header property: key=value (repeatable)")
+	var po profileOptions
+	fs.StringVar(&po.dir, "prof", "", "profile every record into this empty directory (not on the data mount)")
+	fs.IntVar(&po.blockRate, "blockrate", 0, "with -prof: runtime.SetBlockProfileRate in nanoseconds (0: block profile off)")
+	fs.IntVar(&po.mutexFrac, "mutexfrac", 0, "with -prof: runtime.SetMutexProfileFraction (0: mutex profile off)")
+	fs.StringVar(&po.trace, "trace", "", "with -prof: runtime/trace every execution of this task invocation, e.g. 'Name(key: value)'")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("%w: run: %w", ErrUsage, err)
 	}
 	if fs.NArg() != 1 {
 		return fmt.Errorf("%w: run takes one script; usage: see below", ErrUsage)
+	}
+	if po.dir == "" && (po.blockRate != 0 || po.mutexFrac != 0 || po.trace != "") {
+		return fmt.Errorf("%w: -blockrate, -mutexfrac and -trace need -prof", ErrUsage)
+	}
+	if po.blockRate < 0 || po.mutexFrac < 0 {
+		return fmt.Errorf("%w: -blockrate and -mutexfrac must not be negative", ErrUsage)
 	}
 	_, statErr := os.Stat(*out)
 	dataDir, outDir, err := checkDirs(*data, *out)
@@ -301,6 +340,23 @@ func runCmd(ctx context.Context, args []string, stdout, stderr io.Writer) (err e
 	if slices.ContainsFunc(over, func(o string) bool { return strings.HasPrefix(strings.TrimSpace(o), fixture.PropDataDir+"=") }) {
 		return fmt.Errorf("%w: %s is set by -data", ErrUsage, fixture.PropDataDir)
 	}
+	var prof *profiler
+	var target *traceTarget
+	if po.dir != "" {
+		dir, err := checkProfileDir(po.dir, dataDir)
+		if err != nil {
+			return err
+		}
+		prof = &profiler{dir: dir}
+		if po.trace != "" {
+			if target, err = parseTraceTarget(reg, po.trace); err != nil {
+				return err
+			}
+			if reg, err = traceRegistry(reg, target, prof); err != nil {
+				return err
+			}
+		}
+	}
 	s, src, plan, err := Load(reg, fs.Arg(0), append(slices.Clone(over), fixture.PropDataDir+"="+dataDir))
 	if err != nil {
 		return err
@@ -309,8 +365,26 @@ func runCmd(ctx context.Context, args []string, stdout, stderr io.Writer) (err e
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUsage, err)
 	}
+	var runSink perf.Sink = sink
+	if prof != nil {
+		stop, err := startProfiling(prof, &po, target, sink)
+		if err != nil {
+			return errors.Join(err, sink.Close(report.StatusFailed, err), fixture.Cleanup(dataDir))
+		}
+		defer stop()
+		runSink = profileSink{Sink: sink, p: prof}
+	}
 	var e perf.Engine
-	runErr := e.Run(ctx, plan, sink)
+	runErr := e.Run(ctx, plan, runSink)
+	if prof != nil {
+		runErr = errors.Join(runErr, prof.finish())
+		if target != nil && runErr == nil && prof.traces == 0 {
+			runErr = fmt.Errorf("-trace: no execution of %s ran", target.text)
+		}
+		if target != nil {
+			runErr = errors.Join(runErr, sink.Annotate("profile/trace", traceAnnotation{Traced: prof.traces, NotTraced: prof.skipped, Max: maxTraces}))
+		}
+	}
 	status := report.StatusOK
 	switch {
 	case runErr != nil && ctx.Err() != nil:
@@ -319,6 +393,31 @@ func runCmd(ctx context.Context, args []string, stdout, stderr io.Writer) (err e
 		status = report.StatusFailed
 	}
 	return errors.Join(runErr, sink.Close(status, runErr), fixture.Cleanup(dataDir))
+}
+
+// startProfiling records the profiled run in the header, sets the block and
+// mutex profile rates and opens the first slice. The returned function
+// restores the mutex fraction and turns the block profile off (its previous
+// rate cannot be read; 0 is the runtime's default).
+func startProfiling(p *profiler, po *profileOptions, target *traceTarget, sink *report.Sink) (func(), error) {
+	a := profileAnnotation{Dir: p.dir, BlockRate: po.blockRate, MutexFraction: po.mutexFrac, Notice: profileNotice}
+	if target != nil {
+		a.Trace = target.text
+	}
+	if err := sink.Annotate("profile", a); err != nil {
+		return nil, err
+	}
+	runtime.SetBlockProfileRate(po.blockRate)
+	prevMutex := runtime.SetMutexProfileFraction(po.mutexFrac)
+	restore := func() {
+		runtime.SetBlockProfileRate(0)
+		runtime.SetMutexProfileFraction(prevMutex)
+	}
+	if err := p.start(); err != nil {
+		restore()
+		return nil, err
+	}
+	return restore, nil
 }
 
 func parseCmd(args []string, stdout, stderr io.Writer) error {

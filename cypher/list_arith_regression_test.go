@@ -2,7 +2,7 @@ package cypher_test
 
 // Regression gate for #1788 (sprint 250): a '*' adjacent to an integer literal
 // inside a list literal or list/pattern comprehension was being rewritten by
-// the normalizeVarlenBounds parser pre-pass into a negative literal (intended
+// a pre-pass of the parser, since removed (rmp #4109), into a negative literal (intended
 // only for variable-length relationship range bounds [r*N..M]), silently
 // negating the multiplication result. The fix scopes that rewrite to
 // relationship-detail brackets (those preceded by '-'). These tests pin the
@@ -15,15 +15,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runScalar executes q on a fresh empty graph and returns fmt.Sprint of the
 // single named column in the first row.
 func runScalarCol(t *testing.T, q, col string) string {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	res, err := eng.Run(context.Background(), q, nil)
 	if err != nil {
@@ -41,6 +40,7 @@ func runScalarCol(t *testing.T, q, col string) string {
 }
 
 func TestListLiteralMultiplication_1788(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		query string
 		want  string
@@ -66,9 +66,10 @@ func TestListLiteralMultiplication_1788(t *testing.T) {
 }
 
 // TestVarlenBoundsStillWork_1788 guards that the relationship-range path the
-// normalizer was built to serve still parses and bound-checks after the fix.
+// pre-pass was built to serve still parses and bound-checks after the fix.
 func TestVarlenBoundsStillWork_1788(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	// Build a 4-node directed chain a->b->c->d.

@@ -12,8 +12,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCreate_MultipleLabels verifies that CREATE with two colon-separated
@@ -21,7 +20,7 @@ import (
 // indexes.
 func TestCreate_MultipleLabels(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -32,13 +31,7 @@ func TestCreate_MultipleLabels(t *testing.T) {
 	_ = drainRecords(t, res)
 
 	for _, label := range []string{"Person", "Employee"} {
-		lid, ok := g.Registry().Lookup(label)
-		if !ok {
-			t.Errorf("label %q not registered after CREATE", label)
-			continue
-		}
-		bm := g.NodeIndex().Intersect(uint32(lid))
-		if bm.IsEmpty() {
+		if len(portILabelled(t, g, label)) == 0 {
 			t.Errorf("no node with label %q in node index after CREATE", label)
 		}
 	}
@@ -48,7 +41,7 @@ func TestCreate_MultipleLabels(t *testing.T) {
 // with string, int64, float64, and bool property values.
 func TestCreate_AllPropertyTypes(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -68,7 +61,7 @@ func TestCreate_AllPropertyTypes(t *testing.T) {
 		found  bool
 	}
 	var snap propSnapshot
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		props := g.NodeProperties(key)
 		ns, ok := props["name"]
 		if !ok {
@@ -110,7 +103,7 @@ func TestCreate_AllPropertyTypes(t *testing.T) {
 // through a subsequent MATCH query and that the name property round-trips.
 func TestCreate_ThenMatchVerifies(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

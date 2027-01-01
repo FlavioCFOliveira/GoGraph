@@ -2,7 +2,7 @@ package parser
 
 // call_noparen_doubled_backtick_3181_test.go — rmp #3181.
 //
-// normalizeCallNoParen inserts "()" after the procedure name of an in-query
+// A rewrite of the text, until rmp #4109, inserted "()" after the procedure name of an in-query
 // CALL that omits it. Its name scanner stopped at the first closing backtick,
 // so the doubled backtick of `a``b` (openCypher 9, tag 1.0.0-M23,
 // grammar/basic-grammar.xml lines 773-780, EscapedSymbolicName: "Backticks are

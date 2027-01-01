@@ -79,7 +79,7 @@ func BenchmarkCountNodeVar(b *testing.B) {
 //
 //	go test -run=^$ -bench=BenchmarkCountAllNodes -benchmem -count=8 ./cypher/
 func BenchmarkCountAllNodes(b *testing.B) {
-	g := newBenchGraph()
+	g := newBenchGraph(b)
 	eng := cypher.NewEngine(g)
 	seedNodesOnly(b, eng, 2000)
 	const q = "MATCH (n) RETURN count(n)"

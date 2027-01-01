@@ -16,7 +16,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/script"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
@@ -43,11 +42,15 @@ func TestSameSeedBuildsIdenticalFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if a.Logical == 0 || a.Logical != b.Logical || len(a.Files) == 0 || !slices.Equal(a.Files, b.Files) {
+			// Two builds hold the same logical content in the same set of
+			// files. Their bytes differ: every paged store carries its own
+			// random store id (pagefile.CreateOptions.StoreID), so layout is
+			// controlled by copying one pristine build, never by rebuilding.
+			if a.Logical == 0 || a.Logical != b.Logical || len(a.Files) == 0 || !slices.Equal(fileNames(a), fileNames(b)) {
 				t.Fatalf("two builds differ:\n%+v\n%+v", a, b)
 			}
-			if a.Shards < 1 {
-				t.Fatalf("shards %d", a.Shards)
+			if a.PageSize < 1 {
+				t.Fatalf("page size %d", a.PageSize)
 			}
 			other := s
 			other.Seed++
@@ -65,11 +68,25 @@ func TestSameSeedBuildsIdenticalFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if f.Fingerprint().Logical != a.Logical || f.Dir() != "" {
+			t.Cleanup(func() {
+				if err := f.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if f.Fingerprint().Logical != a.Logical || f.Dir() != "" || f.Opened() != nil {
 				t.Fatalf("memory logical %016x, store %016x", f.Fingerprint().Logical, a.Logical)
 			}
 		})
 	}
+}
+
+// fileNames returns the names of fp's files.
+func fileNames(fp Fingerprint) []string {
+	names := make([]string, len(fp.Files))
+	for i, f := range fp.Files {
+		names[i] = f.Name
+	}
+	return names
 }
 
 func TestCopiedFixtureReopensWithTheSameLogical(t *testing.T) {
@@ -96,7 +113,8 @@ func TestCopiedFixtureReopensWithTheSameLogical(t *testing.T) {
 	if _, err := copyTree(f.Dir(), moved); err != nil {
 		t.Fatal(err)
 	}
-	o, err := store.OpenCtx(ctx, moved, store.Options[string, float64]{Codec: txn.NewStringCodec()})
+	// store.OpenCtx selects the paged engine from the directory's format.
+	o, err := store.OpenCtx(ctx, moved, StoreOptions(nil))
 	if err != nil {
 		t.Fatal(err)
 	}

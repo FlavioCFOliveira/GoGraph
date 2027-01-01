@@ -31,7 +31,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 )
 
 // TestDDL_CreateIndex_CommittedNeverReportsCanceled runs enough trials, with
@@ -61,7 +61,8 @@ func TestDDL_CreateIndex_CommittedNeverReportsCanceled(t *testing.T) {
 	}
 
 	for i := 0; i < trials; i++ {
-		eng, g, _ := newWALStoreEngine(t)
+		part := cypher.NewScope(t) // the trials do not hold 60 open stores
+		eng, _, _ := newWALStoreEngine(part)
 		drainOK(t, eng, `CREATE (:P {v: 1})`)
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -86,17 +87,16 @@ func TestDDL_CreateIndex_CommittedNeverReportsCanceled(t *testing.T) {
 		}
 		timer.Stop()
 
-		_, getErr := g.IndexManager().GetIndex("idx_p_v")
-		committed := getErr == nil
-		if committed {
+		// The engine's catalogue is the paged store's committed schema: the
+		// index is listed exactly when its DDL committed.
+		if portIHasIndex(eng, "idx_p_v") {
 			committedCount++
 			if errors.Is(drainErr, context.Canceled) {
 				falsePositives++
-				t.Errorf("trial %d: index committed (found in IndexManager) but reported context.Canceled: %v", i, drainErr)
+				t.Errorf("trial %d: index committed (found in the catalogue) but reported context.Canceled: %v", i, drainErr)
 			}
-		} else if !errors.Is(getErr, index.ErrIndexNotFound) {
-			t.Fatalf("trial %d: unexpected IndexManager.GetIndex error: %v", i, getErr)
 		}
+		part.End()
 	}
 
 	if committedCount == 0 {

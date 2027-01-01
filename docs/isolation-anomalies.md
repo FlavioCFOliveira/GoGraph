@@ -162,7 +162,11 @@ countable.
 ## Bounds are never silent
 
 Simple-cycle enumeration is exponential in the worst case, so it is bounded. When
-the bound is hit, `Report.Truncated` is set and the report renders
+the bound is hit, `Report.Truncated` is set and the report says that its list of
+cycles is not complete. The bound does not change the verdict: every forbidden
+phenomenon is also searched for without a bound, in polynomial time. Only when
+that search finds a closed walk of a forbidden shape that it cannot reduce to a
+simple cycle is `Report.Undecided` set; a report with no violation then renders
 **`VERDICT: INCONCLUSIVE`** rather than clean. A bound that quietly turned a large
 history into a clean verdict would be precisely the failure mode this package
 exists to remove.

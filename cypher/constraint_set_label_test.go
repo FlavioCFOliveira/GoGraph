@@ -57,15 +57,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newLabelConstraintEngine builds an in-memory engine and runs the supplied
 // setup statements, each in its own transaction.
 func newLabelConstraintEngine(t *testing.T, setup ...string) (*cypher.Engine, context.Context) {
 	t.Helper()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 	for _, q := range setup {
 		mustRunTx(t, ctx, eng, q)
@@ -128,6 +127,7 @@ func expectUniqueViolation(t *testing.T, ctx context.Context, eng *cypher.Engine
 // giving a node a constrained label whose property duplicates an existing
 // member's value must be refused, and the label must not stick.
 func TestSetLabel_DuplicateUnderUniqueConstraint_Refused(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConstraintEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Person {k:'a', email:'dup@example.com'})`,
@@ -158,6 +158,7 @@ func TestSetLabel_DuplicateUnderUniqueConstraint_Refused(t *testing.T) {
 // TestSetLabel_UniqueValue_Accepted is the positive control. Without it, a fix
 // that refused EVERY label write would satisfy the test above.
 func TestSetLabel_UniqueValue_Accepted(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConstraintEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Person {k:'a', email:'taken@example.com'})`,
@@ -179,6 +180,7 @@ func TestSetLabel_UniqueValue_Accepted(t *testing.T) {
 // TestRemoveLabel_ReleasesUniqueReservation: taking a node out of the constraint
 // frees its value, so a later legitimate claim is not refused by a phantom.
 func TestRemoveLabel_ReleasesUniqueReservation(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConstraintEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Person {k:'a', email:'shared@example.com'})`,
@@ -203,6 +205,7 @@ func TestRemoveLabel_ReleasesUniqueReservation(t *testing.T) {
 // value) and not by node, so releasing on behalf of a node that never carried the
 // label would hand away the reservation of whichever node genuinely holds it.
 func TestRemoveLabel_NonMember_ReleasesNothing(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConstraintEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Person {k:'a', email:'held@example.com'})`,
@@ -226,6 +229,7 @@ func TestRemoveLabel_NonMember_ReleasesNothing(t *testing.T) {
 // already in the value-set — reserved when the property was written — so a fix
 // that reserved unconditionally would refuse this.
 func TestSetLabel_AlreadyCarried_NotSelfDuplicate(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConstraintEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Person {k:'a', email:'self@example.com'})`,
@@ -249,6 +253,7 @@ func TestSetLabel_AlreadyCarried_NotSelfDuplicate(t *testing.T) {
 // reserved a value by adding a label and then rolled back must give it back, or
 // the value is reserved for ever by a transaction that never happened.
 func TestSetLabel_RolledBackTransaction_ReleasesReservation(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConstraintEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (b:Plain {k:'b', email:'rollback@example.com'})`,
@@ -294,6 +299,7 @@ func TestSetLabel_RolledBackTransaction_ReleasesReservation(t *testing.T) {
 // constrained property is outside the constraint, so any number of such nodes may
 // carry the label together. See the file doc for the source of this rule.
 func TestSetLabel_NullProperty_Unconstrained(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConstraintEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Plain {k:'a'})`,
@@ -319,6 +325,7 @@ func TestSetLabel_NullProperty_Unconstrained(t *testing.T) {
 // labels of which more than one is constrained: every one of them must be
 // enforced, and the second must be able to reject after the first has passed.
 func TestSetLabel_MultipleConstrainedLabels(t *testing.T) {
+	t.Parallel()
 	setup := []string{
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE CONSTRAINT staff_badge_uq ON (n:Staff) ASSERT n.badge IS UNIQUE`,
@@ -386,6 +393,7 @@ func TestSetLabel_MultipleConstrainedLabels(t *testing.T) {
 // uncommitted property write, which only a read through that transaction's view
 // can see.
 func TestSetLabel_SameTransactionCreateThenLabel(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConstraintEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Person {k:'a', email:'intx@example.com'})`,
@@ -421,6 +429,7 @@ func TestSetLabel_SameTransactionCreateThenLabel(t *testing.T) {
 // Each subtest carries its own positive control, because "refuse everything"
 // would otherwise pass.
 func TestMergeAction_SetLabel_EnforcesUnique(t *testing.T) {
+	t.Parallel()
 	const constraint = `CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`
 
 	t.Run("ON MATCH violates", func(t *testing.T) {
@@ -485,6 +494,7 @@ func TestMergeAction_SetLabel_EnforcesUnique(t *testing.T) {
 // MERGE, whose action path (cypher/exec/merge_pattern.go) is a third label-write
 // site distinct from both the SetLabels operator and the single-node MERGE.
 func TestMergePatternAction_SetLabel_EnforcesUnique(t *testing.T) {
+	t.Parallel()
 	setup := []string{
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Person {k:'a', email:'dup@example.com'})`,

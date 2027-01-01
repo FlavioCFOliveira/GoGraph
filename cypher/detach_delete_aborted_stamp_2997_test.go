@@ -25,12 +25,12 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestDetachDelete_RefusedOverArcCommittedAfterSnapshot(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		// abortedAppend runs an append onto the hub between the peer's commit and
@@ -43,7 +43,7 @@ func TestDetachDelete_RefusedOverArcCommittedAfterSnapshot(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 			eng := cypher.NewEngine(g)
 			defer func() { _ = eng.Close() }()
 			runAll(t, eng, "CREATE (:Hub {id:1}), (:X {id:1}), (:X {id:2})")
@@ -99,9 +99,7 @@ func TestDetachDelete_RefusedOverArcCommittedAfterSnapshot(t *testing.T) {
 					"want ErrSerializationConflict (rmp #2997)", delErr)
 			}
 
-			g.ReclaimNow()
-			g.ReclaimNow()
-			live, dead := adjacencyArcs(g)
+			live, dead := adjacencyArcs(t, g)
 			if dead != 0 {
 				t.Fatalf("%d adjacency entries touch a dead node after the DETACH DELETE "+
 					"(live arcs %d): a node delete committed beside a live arc (rmp #2997)", dead, live)

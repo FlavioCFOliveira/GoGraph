@@ -9,6 +9,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -88,10 +89,11 @@ func TestCSR_RoundTrip_PreservesEdges_10kIterations(t *testing.T) {
 		shape := roundtripShapes[idx]
 
 		g, err := shape.Build(adjlist.Config{})
+		defer lpgtest.Close(rt, g)
 		if err != nil {
 			rt.Fatalf("Build: %v", err)
 		}
-		a := g.AdjList()
+		a := lpgtest.ToAdjList(t, g)
 		c := csr.BuildFromAdjList(a)
 
 		adjEdges := collectAdjlistEdges(a)

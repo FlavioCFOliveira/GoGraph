@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestJSONL_TemporalRoundTrip pins the current export: a PropTemporal is written
@@ -18,7 +18,7 @@ import (
 // "string".
 func TestJSONL_TemporalRoundTrip(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	want := map[string]lpg.PropertyValue{
 		"date":   lpg.TemporalValue(lpg.Temporal{Kind: lpg.TemporalDate, Days: 18263}),
 		"dt":     lpg.TemporalValue(lpg.Temporal{Kind: lpg.TemporalDateTime, Seconds: 1_719_820_800, Offset: 3600, Zone: "Europe/Lisbon"}),
@@ -42,7 +42,8 @@ func TestJSONL_TemporalRoundTrip(t *testing.T) {
 			t.Errorf("export lacks %s:\n%s", needle, out)
 		}
 	}
-	got, _, err := jsonl.ReadWithProps(strings.NewReader(out), adjlist.Config{})
+	got, _, err := jsonl.ReadWithProps(strings.NewReader(out), lpg.Config{})
+	lpgtest.Own(t, got)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v", err)
 	}
@@ -78,7 +79,8 @@ func TestJSONL_LegacyTaggedStringImportsAsTemporal(t *testing.T) {
 		`{"type":"property","id":"n","key":"d","kind":"string","value":"\u00012020-01-02"}` + "\n" +
 		`{"type":"property","id":"n","key":"bad","kind":"string","value":"\u0001nope"}` + "\n" +
 		`{"type":"property","id":"n","key":"l","kind":"list","value":"[[\"string\",\"\\u000612:00\"]]"}` + "\n"
-	g, _, err := jsonl.ReadWithProps(strings.NewReader(old), adjlist.Config{})
+	g, _, err := jsonl.ReadWithProps(strings.NewReader(old), lpg.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v", err)
 	}

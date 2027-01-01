@@ -24,14 +24,15 @@ package audit352_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -51,29 +52,34 @@ const (
 var benchGraph *lpg.Graph[string, float64]
 
 func TestMain(m *testing.M) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	// The fixture is bulk-loaded into a paged store (fixture.OpenRecords):
+	// the same nodes, properties and KNOWS edges the in-memory seeding wrote
+	// one mutation at a time.
+	nodes := make([]fixture.Node, 0, nodeCount)
 	for i := 0; i < nodeCount; i++ {
-		key := fmt.Sprintf("n%d", i)
-		must(g.AddNode(key))
-		must(g.SetNodeLabel(key, "Person"))
-		must(g.SetNodeProperty(key, "firstName", lpg.StringValue(fmt.Sprintf("Person%d", i))))
-		// Small integer: 18..82. Inside staticuint64s — boxing is free.
-		must(g.SetNodeProperty(key, "age", lpg.Int64Value(int64(18+i%65))))
-		// Large integer: 100000..164999. Outside staticuint64s — boxing allocates.
-		must(g.SetNodeProperty(key, "salary", lpg.Int64Value(int64(100_000+i%65_000))))
-		// Selectivity dial: exactly i%100, so `bucket < K` selects K% of rows.
-		must(g.SetNodeProperty(key, "bucket", lpg.Int64Value(int64(i%100))))
+		nodes = append(nodes, fixture.Node{Key: fmt.Sprintf("n%d", i), Labels: []string{"Person"}, Properties: map[string]lpg.PropertyValue{
+			"firstName": lpg.StringValue(fmt.Sprintf("Person%d", i)),
+			// Small integer: 18..82.
+			"age": lpg.Int64Value(int64(18 + i%65)),
+			// Large integer: 100000..164999.
+			"salary": lpg.Int64Value(int64(100_000 + i%65_000)),
+			// Selectivity dial: exactly i%100, so `bucket < K` selects K% of rows.
+			"bucket": lpg.Int64Value(int64(i % 100)),
+		}})
 	}
+	edges := make([]fixture.Edge, 0, nodeCount*outDegree)
 	for i := 0; i < nodeCount; i++ {
 		src := fmt.Sprintf("n%d", i)
 		for k := 1; k <= outDegree; k++ {
-			dst := fmt.Sprintf("n%d", (i+k*stride)%nodeCount)
-			must(g.AddEdge(src, dst, 0))
-			_ = g.SetEdgeLabel(src, dst, "KNOWS")
+			edges = append(edges, fixture.Edge{Src: src, Dst: fmt.Sprintf("n%d", (i+k*stride)%nodeCount), Type: "KNOWS"})
 		}
 	}
-	benchGraph = g
-	os.Exit(m.Run())
+	f, err := fixture.OpenRecords(context.Background(), nodes, edges)
+	must(err)
+	benchGraph = f.Graph()
+	code := m.Run()
+	must(errors.Join(f.Close(), fixture.CloseShared()))
+	os.Exit(code)
 }
 
 func must(err error) {

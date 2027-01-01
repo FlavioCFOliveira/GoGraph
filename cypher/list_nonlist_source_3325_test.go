@@ -27,7 +27,7 @@ import (
 func TestNonListIterationSource3325(t *testing.T) {
 	t.Parallel()
 
-	eng := newEngine3040()
+	eng := newEngine3040(t)
 	mustRun3040(t, eng, "CREATE (:A {k: 1})-[:R]->(:A {k: 2})")
 	ctx := context.Background()
 
@@ -38,6 +38,9 @@ func TestNonListIterationSource3325(t *testing.T) {
 		"MATCH (n:A {k: 1}) RETURN [x IN n | x] AS v",
 		"MATCH ()-[r:R]->() RETURN [x IN r | x] AS v",
 		"MATCH p = (:A)-[:R]->() RETURN [x IN p | x] AS v",
+		// WITH keeps the kind of the variable it forwards (rmp #3801).
+		"MATCH (n:A {k: 1}) WITH n AS m RETURN [x IN m | x] AS v",
+		"MATCH p = (:A)-[:R]->() WITH p AS q RETURN [x IN q | x] AS v",
 		"RETURN any(x IN 1 WHERE x > 0) AS v",
 		"RETURN reduce(s = 0, x IN 'abc' | s) AS v",
 	}
@@ -56,7 +59,7 @@ func TestNonListIterationSource3325(t *testing.T) {
 	}
 
 	// The source's type is known only at run time: a parameter, a property, a
-	// WITH-forwarded graph element, or a function result.
+	// graph element a function returns, or another function result.
 	runtime := []struct {
 		name, query string
 		params      map[string]expr.Value
@@ -65,8 +68,8 @@ func TestNonListIterationSource3325(t *testing.T) {
 		{"param string", "RETURN [x IN $p | x] AS v", map[string]expr.Value{"p": expr.StringValue("abc")}},
 		{"param map", "RETURN [x IN $p | x] AS v", map[string]expr.Value{"p": expr.MapValue{"a": expr.IntegerValue(1)}}},
 		{"property", "MATCH (n:A {k: 1}) RETURN [x IN n.k | x] AS v", nil},
-		{"forwarded node", "MATCH (n:A {k: 1}) WITH n AS m RETURN [x IN m | x] AS v", nil},
-		{"forwarded path", "MATCH p = (:A)-[:R]->() WITH p AS q RETURN [x IN q | x] AS v", nil},
+		{"computed node", "MATCH (n:A {k: 1}) WITH coalesce(n, n) AS m RETURN [x IN m | x] AS v", nil},
+		{"computed path", "MATCH p = (:A)-[:R]->() WITH coalesce(p, p) AS q RETURN [x IN q | x] AS v", nil},
 		{"function result", "RETURN [x IN toString(1) | x] AS v", nil},
 		{"all", "RETURN all(x IN $p WHERE true) AS v", map[string]expr.Value{"p": expr.IntegerValue(1)}},
 		{"any", "RETURN any(x IN $p WHERE true) AS v", map[string]expr.Value{"p": expr.IntegerValue(1)}},

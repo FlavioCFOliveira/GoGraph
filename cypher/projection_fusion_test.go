@@ -16,7 +16,7 @@ package cypher
 //     number of contexts they built before — for the fast paths, none at all.
 //
 //  3. THE PER-EXPRESSION LAZY GATE SURVIVES. rmp #2388 pinned the gate as per
-//     EXPRESSION ([TestLazyRelationshipGateIsPerExpressionNotPerQuery]), so a body
+//     EXPRESSION, so a body
 //     mixing a field extractor with a scalar read of the same variable must NOT be
 //     collapsed onto one materialisation level. Fusion declines there, and the
 //     decline is asserted rather than assumed.
@@ -42,8 +42,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -53,8 +53,8 @@ import (
 // newFusionGraph returns the empty MULTIGRAPH every fixture in this file seeds:
 // multigraph, because one fixture creates two parallel relationships between one
 // endpoint pair and openCypher requires multigraph semantics for that.
-func newFusionGraph() *lpg.Graph[string, float64] {
-	return lpg.New[string, float64](adjlist.Config{})
+func newFusionGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	return lpgtest.StringFloat64(tb)
 }
 
 // fusionRelRows is the row count every counter assertion below is stated per. It
@@ -72,7 +72,7 @@ const fusionRelRows = 8
 // property (both of which map to Cypher null and so exercise the kind gating).
 func buildFusionRelGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := newFusionGraph()
+	g := newFusionGraph(t)
 	e := NewEngine(g)
 	for i := 0; i < n; i++ {
 		s := strconv.Itoa(i)
@@ -93,7 +93,7 @@ func buildFusionRelGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 // nowhere else: with identical sibling values the two are indistinguishable.
 func buildFusionParallelEdgeGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := newFusionGraph()
+	g := newFusionGraph(t)
 	e := NewEngine(g)
 	runWrite(t, e, `CREATE (a:P {nm:'a'}), (b:P {nm:'b'})`)
 	runWrite(t, e, `MATCH (a:P {nm:'a'}),(b:P {nm:'b'}) CREATE (a)-[:R {p_int:1, p_str:'one'}]->(b)`)
@@ -322,8 +322,8 @@ func TestProjectionFusionLeavesSingleItemAndFastPathsAlone(t *testing.T) {
 // 3. The per-expression lazy gate survives
 // ─────────────────────────────────────────────────────────────────────────────
 
-// TestProjectionFusionDeclinesWhenItWouldDemoteAnItem is the counterpart to
-// [TestLazyRelationshipGateIsPerExpressionNotPerQuery]. Each shape below mixes, in
+// TestProjectionFusionDeclinesWhenItWouldDemoteAnItem pins the gate per
+// expression. Each shape below mixes, in
 // ONE body, two uses of the SAME variable that want DIFFERENT materialisation
 // levels. Fusion must decline: the shared level would have to be the more eager of
 // the two, which is sound but measurably worse, and rmp #2388 bought that
@@ -471,7 +471,7 @@ func TestProjectionFusionNoLazyValueReachesAResultRow(t *testing.T) {
 // The assertion is on internal consistency, not on WHICH generation is observed:
 // which one a run sees is a race, and asserting it would be a flake.
 func TestProjectionFusionSharedContextMatchesOnePinnedSnapshot(t *testing.T) {
-	g := newFusionGraph()
+	g := newFusionGraph(t)
 	e := NewEngine(g)
 	runWrite(t, e, `CREATE (a:P {nm:'a'}), (b:P {nm:'b'})`)
 	runWrite(t, e, `MATCH (a:P {nm:'a'}),(b:P {nm:'b'}) CREATE (a)-[:R {v1:0, v2:0}]->(b)`)
@@ -921,16 +921,16 @@ func TestNewProjRowBinderDeclinesBelowTwoItems(t *testing.T) {
 	itemA := fusableProjItem{idx: 0, use: map[string]*nodeScalarUse{"r": fusionUse([]string{"a"}, nil)}}
 	itemB := fusableProjItem{idx: 1, use: map[string]*nodeScalarUse{"r": fusionUse([]string{"b"}, nil)}}
 
-	if b, fns := newProjRowBinder(nil, []fusableProjItem{itemA}, rs, nil, nil, nil, nil); b != nil || fns != nil {
-		t.Fatalf("a single-item body was fused (binder=%v, fns=%d)", b != nil, len(fns))
+	if b := newProjRowBinder(nil, []fusableProjItem{itemA}, rs, nil, nil, nil, nil); b != nil {
+		t.Fatalf("a single-item body was fused (%d items)", len(b.items))
 	}
-	if b, fns := newProjRowBinder(nil, nil, rs, nil, nil, nil, nil); b != nil || fns != nil {
-		t.Fatalf("an empty body was fused (binder=%v, fns=%d)", b != nil, len(fns))
+	if b := newProjRowBinder(nil, nil, rs, nil, nil, nil, nil); b != nil {
+		t.Fatalf("an empty body was fused (%d items)", len(b.items))
 	}
-	b, fns := newProjRowBinder(nil, []fusableProjItem{itemA, itemB}, rs, nil, nil, nil, nil)
-	if b == nil || len(fns) != 2 {
-		t.Fatalf("two mergeable items were NOT fused (binder=%v, fns=%d): the decline above would "+
-			"then prove nothing, because nothing fuses", b != nil, len(fns))
+	b := newProjRowBinder(nil, []fusableProjItem{itemA, itemB}, rs, nil, nil, nil, nil)
+	if b == nil || len(b.items) != 2 {
+		t.Fatalf("two mergeable items were NOT fused (binder=%v): the decline above would "+
+			"then prove nothing, because nothing fuses", b != nil)
 	}
 }
 

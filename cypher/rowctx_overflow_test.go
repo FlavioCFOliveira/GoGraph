@@ -21,8 +21,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // rowForms returns the same bindings held as a plan-time slot context, as an
@@ -59,7 +59,7 @@ func rowForms(b map[string]expr.Value) map[string]expr.RowContext {
 // q1, q2 and q3 labelled Q.
 func overflowFixture(t *testing.T) (*lpg.Graph[string, float64], expr.NodeValue, expr.NodeValue) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"hub", "q1", "q2", "q3", "r1"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatal(err)
@@ -75,9 +75,8 @@ func overflowFixture(t *testing.T) (*lpg.Graph[string, float64], expr.NodeValue,
 			t.Fatal(err)
 		}
 	}
-	m := g.AdjList().Mapper()
-	hub, _ := m.Lookup("hub")
-	q1, _ := m.Lookup("q1")
+	hub := lpgtest.NodeID(t, g, "hub")
+	q1 := lpgtest.NodeID(t, g, "q1")
 	return g, expr.NodeValue{ID: uint64(hub)}, expr.NodeValue{ID: uint64(q1)}
 }
 
@@ -96,8 +95,9 @@ func matchPatternAST(t *testing.T, text string) *ast.Pattern {
 // rewrites, which key by pattern variable names: the anchor must be found bound,
 // and a bound far variable must veto the rewrite, whichever form holds the name.
 func TestRowCtxOverflow_DegreeAndLabelledHop(t *testing.T) {
+	t.Parallel()
 	g, hub, q1 := overflowFixture(t)
-	view := g.ReadAt(nil)
+	view := portCView(t, g)
 	degPat := matchPatternAST(t, "(a)-[:K]->(b)")
 	hopPat := matchPatternAST(t, "(a)-[:K]->(b:Q)")
 
@@ -106,14 +106,14 @@ func TestRowCtxOverflow_DegreeAndLabelledHop(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: degree shape not recognised with a bound anchor", label)
 		}
-		if n, ok := sh.count(view, row, -1); !ok || n != 3 {
+		if n, ok := sh.count(view, nil, row, -1); !ok || n != 3 {
 			t.Errorf("%s: degree count = (%d, %v), want (3, true)", label, n, ok)
 		}
 		hs, ok := recogniseLabelledHopPattern(hopPat, nil, row)
 		if !ok {
 			t.Fatalf("%s: labelled-hop shape not recognised with a bound anchor", label)
 		}
-		if n, ok := hs.count(view, row, -1); !ok || n != 2 {
+		if n, ok := hs.count(view, nil, row, -1); !ok || n != 2 {
 			t.Errorf("%s: labelled-hop count = (%d, %v), want (2, true)", label, n, ok)
 		}
 	}
@@ -141,8 +141,9 @@ func TestRowCtxOverflow_DegreeAndLabelledHop(t *testing.T) {
 // bound endpoints by name and binds the pattern's own variables on a clone at
 // evaluation time.
 func TestRowCtxOverflow_PatternEvaluator(t *testing.T) {
+	t.Parallel()
 	g, hub, q1 := overflowFixture(t)
-	pe := newPatternEvaluator(g.ReadAt(nil), 0)
+	pe := newPatternEvaluator(portCView(t, g), 0)
 	q := parsePathPattern(t, "(a)-[:K]->(b:Q)")
 	for label, row := range rowForms(map[string]expr.Value{"a": hub, "b": q1}) {
 		v, err := pe.EvalPattern(context.Background(), q, row, nil)
@@ -151,7 +152,7 @@ func TestRowCtxOverflow_PatternEvaluator(t *testing.T) {
 		}
 	}
 	// b bound to a node the hub does not reach over :K.
-	r1, _ := g.AdjList().Mapper().Lookup("q3")
+	r1 := lpgtest.NodeID(t, g, "q3")
 	for label, row := range rowForms(map[string]expr.Value{"a": hub, "b": expr.NodeValue{ID: uint64(r1)}}) {
 		v, err := pe.EvalPattern(context.Background(), q, row, nil)
 		if err != nil || v != expr.BoolValue(false) {
@@ -174,6 +175,7 @@ func parsePathPattern(t *testing.T, text string) *ast.PathPattern {
 // names that no plan layout holds: the clone must see them, and the source row must
 // not, whether the name is new, held in a slot, or held in the overflow map.
 func TestRowCtxOverflow_CloneRowBindsEvalTimeNames(t *testing.T) {
+	t.Parallel()
 	layout := expr.NewRowLayout([]string{"a", "b"})
 	slots := []expr.Value{expr.IntegerValue(1), expr.IntegerValue(2)}
 	src := expr.NewRowContext(layout, slots)
@@ -215,6 +217,7 @@ func TestRowCtxOverflow_CloneRowBindsEvalTimeNames(t *testing.T) {
 // enumeration of every bound name: each bound name exactly once, sorted, from
 // slots and overflow alike, and no unbound slot.
 func TestRowCtxOverflow_OuterVarsEnumeration(t *testing.T) {
+	t.Parallel()
 	layout := expr.NewRowLayout([]string{"z", "a", "unbound", "m"})
 	row := expr.NewRowContext(layout, []expr.Value{expr.IntegerValue(1), expr.IntegerValue(2), nil, expr.IntegerValue(3)})
 	row.Set("b", expr.IntegerValue(4))             // overflow
@@ -233,7 +236,8 @@ func TestRowCtxOverflow_OuterVarsEnumeration(t *testing.T) {
 // TestRowCtxOverflow_ShowProjectionNames covers SHOW, whose WHERE and RETURN are
 // evaluated over yielded projection-output names held in the overflow map.
 func TestRowCtxOverflow_ShowProjectionNames(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	mustRun(t, eng, `CREATE CONSTRAINT uq FOR (n:P) REQUIRE n.k IS UNIQUE`)
 	mustRun(t, eng, `CREATE CONSTRAINT nn FOR (n:P) REQUIRE n.j IS NOT NULL`)
@@ -260,6 +264,7 @@ func TestRowCtxOverflow_ShowProjectionNames(t *testing.T) {
 // carries NO overflow map, so evaluating a variable over it performs no map
 // operation. Only an evaluation-time binding creates the map.
 func TestRowCtx_ResolvableShapesCarryNoOverflow(t *testing.T) {
+	t.Parallel()
 	schema := map[string]int{"a": 0, "b": 1, "c": 2}
 	row := exec.Row{expr.IntegerValue(1001), expr.IntegerValue(1002), expr.StringValue("s")}
 	bp := newRowBindPlan(newRowSchema(schema), nil, nil, nil)
@@ -296,7 +301,8 @@ func TestRowCtx_ResolvableShapesCarryNoOverflow(t *testing.T) {
 // kinds that need the engine: EXISTS and COUNT subqueries, a pattern comprehension
 // and a pattern predicate, each also with a variable that shadows a bound one.
 func TestRowContextFallbackKindsEngine(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	mustRun(t, eng, `CREATE (h:H {k: 1})-[:R]->(:T {v: 10}), (h)-[:R]->(:T {v: 20}), (:H {k: 2})`)
 	cases := []struct {

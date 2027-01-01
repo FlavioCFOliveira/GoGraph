@@ -40,35 +40,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // lostRmEngine builds an engine on the named wiring and runs setup, each
 // statement in its own autocommit transaction.
 func lostRmEngine(t *testing.T, walBacked bool, setup ...string) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
 	var eng *cypher.Engine
 	if walBacked {
-		wr, err := wal.Open(filepath.Join(t.TempDir(), "wal"))
-		if err != nil {
-			t.Fatalf("wal.Open: %v", err)
-		}
-		t.Cleanup(func() { _ = wr.Close() })
-		eng = cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
-			Codec:       txn.NewStringCodec(),
-			WeightCodec: txn.NewFloat64WeightCodec(),
-		}))
+		_, eng = portIOpenTemp(t, nil)
 	} else {
-		eng = cypher.NewEngine(g)
+		eng = cypher.NewEngine(lpgtest.StringFloat64(t))
 	}
 	for _, q := range setup {
 		if err := lostRmAutocommit(eng, q); err != nil {
@@ -232,6 +219,7 @@ func lostRmRun(t *testing.T, eng *cypher.Engine, s *lostRmShape, commitT bool) (
 // TestPropRemove_PeerRollbackDoesNotLoseACommittedWrite pins rmp #2943 with T
 // rolling back: P either was refused retryably or its write is the final state.
 func TestPropRemove_PeerRollbackDoesNotLoseACommittedWrite(t *testing.T) {
+	t.Parallel()
 	for _, walBacked := range []bool{false, true} {
 		for _, s := range lostRmShapes() {
 			t.Run(fmt.Sprintf("wal=%v/%s", walBacked, s.name), func(t *testing.T) {
@@ -259,6 +247,7 @@ func TestPropRemove_PeerRollbackDoesNotLoseACommittedWrite(t *testing.T) {
 // with T committing: two transactions that wrote the same object concurrently
 // may not both commit (first-updater-wins).
 func TestPropRemove_ConcurrentWritersOfOneObjectDoNotBothCommit(t *testing.T) {
+	t.Parallel()
 	for _, walBacked := range []bool{false, true} {
 		for _, s := range lostRmShapes() {
 			if !s.pWrites {
@@ -284,6 +273,7 @@ func TestPropRemove_ConcurrentWritersOfOneObjectDoNotBothCommit(t *testing.T) {
 // TestPropRemove_DisjointAndSelfWritesAreAccepted is the positive control: the
 // fix must not refuse writes snapshot isolation allows.
 func TestPropRemove_DisjointAndSelfWritesAreAccepted(t *testing.T) {
+	t.Parallel()
 	for _, walBacked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("wal=%v/different-nodes", walBacked), func(t *testing.T) {
 			eng := lostRmEngine(t, walBacked, `CREATE (:L {id: 1, s: 'a'}), (:L {id: 2, s: 'a'})`)

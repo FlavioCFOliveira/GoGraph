@@ -53,8 +53,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 type inEdgeCase struct {
@@ -89,7 +89,7 @@ type inEdgeOutcome struct {
 
 func inEdgeGraph(t *testing.T, withEdge bool) (*cypher.Engine, *lpg.Graph[string, float64]) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	q := "CREATE (:X {k: 'x'}), (:D {k: 'd'})"
 	if withEdge {
@@ -108,7 +108,7 @@ func keyOf(t *testing.T, g *lpg.Graph[string, float64], v string) (string, graph
 	t.Helper()
 	var keys []string
 	var ids []graph.NodeID
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
+	portIWalk(t, g, func(id graph.NodeID, key string) bool {
 		keys = append(keys, key)
 		ids = append(ids, id)
 		return true
@@ -193,17 +193,20 @@ func runInEdgeCase(t *testing.T, c inEdgeCase) inEdgeOutcome {
 		}
 	}
 
-	o.dDeleted = g.IsTombstoned(dID)
-	nbs, _ := g.AdjList().LoadEntry(xID)
-	for _, n := range nbs {
-		if n == dID {
-			o.edgeCommitted = true
-		}
-		if g.IsTombstoned(n) {
-			o.dangling = true
+	p := lpgtest.Project(t, g)
+	alive := func(id graph.NodeID) bool { _, ok := p.Resolve(id); return ok }
+	o.dDeleted = !alive(dID)
+	if alive(xID) {
+		for n := range p.CSR.NeighboursByID(xID) {
+			if n == dID {
+				o.edgeCommitted = true
+			}
+			if !alive(n) {
+				o.dangling = true
+			}
 		}
 	}
-	if !g.IsTombstoned(xID) && o.dDeleted && o.edgeCommitted {
+	if alive(xID) && o.dDeleted && o.edgeCommitted {
 		o.dangling = true
 	}
 	return o

@@ -4,10 +4,10 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/query"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // setupLabelIntersectionGraph builds a 2000-node graph with three
@@ -26,7 +26,7 @@ import (
 func setupLabelIntersectionGraph(tb testing.TB) (*lpg.Graph[int, int64], *csr.CSR[int64]) {
 	tb.Helper()
 
-	g := lpg.New[int, int64](adjlist.Config{})
+	g := lpgtest.IntInt64(tb)
 
 	for i := range 2000 {
 		if i < 1000 {
@@ -46,7 +46,7 @@ func setupLabelIntersectionGraph(tb testing.TB) (*lpg.Graph[int, int64], *csr.CS
 		}
 	}
 
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := lpgtest.CSR(tb, g)
 	return g, c
 }
 
@@ -78,7 +78,7 @@ func TestQuery_LabelIntersection(t *testing.T) {
 	t.Parallel()
 
 	g, c := setupLabelIntersectionGraph(t)
-	e := query.New(g, c)
+	e := query.New(t, g, c)
 
 	// Label ranges: A=[0,1000), B=[500,1500), C=[1000,2000)
 	rangeA := [2]int{0, 1000}

@@ -25,8 +25,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // recordInt reads an integer column from a result record, returning 0 when
@@ -89,7 +88,7 @@ func TestSEC14c_ConcurrentWriteRead_NoRace_NoPartialReads(t *testing.T) {
 		readsPerReader   = 64
 	)
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -247,7 +246,7 @@ func TestSEC14c_ConcurrentBeginWriters_SingleWriterSerialised(t *testing.T) {
 		commitsPerWriter = 8
 	)
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

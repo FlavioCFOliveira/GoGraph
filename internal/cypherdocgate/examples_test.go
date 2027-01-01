@@ -39,8 +39,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ---------------------------------------------------------------------------
@@ -229,10 +228,11 @@ var fixtures = map[string]fixture{
 // documented example that references $x must find x here.
 func commonParams() map[string]any {
 	return map[string]any{
-		"email": "a@example.com",
-		"name":  "Alice",
-		"age":   30,
-		"id":    1,
+		"email":  "a@example.com",
+		"emails": []any{"a@example.com", "b@example.com"},
+		"name":   "Alice",
+		"age":    30,
+		"id":     1,
 		// items is a list of maps because the bulk-ingest example reads
 		// item.sku and item.price from each element.
 		"items": []any{
@@ -255,7 +255,7 @@ func newEngine(t *testing.T, name string) (*cypher.Engine, map[string]any) {
 	if !ok {
 		t.Fatalf("unknown fixture %q; add it to fixtures or correct the gate:fixture directive", name)
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, s := range f.setup {
 		res, err := eng.RunInTxAny(context.Background(), s, nil)

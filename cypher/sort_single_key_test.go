@@ -14,15 +14,15 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newNamedNodeGraph creates a graph with nodes, each carrying a name property
 // from the provided slice. Node IDs are auto-generated as "ssk0", "ssk1", ….
 func newNamedNodeGraph(t *testing.T, names []string) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	for i, name := range names {
@@ -47,7 +47,7 @@ func newNamedNodeGraph(t *testing.T, names []string) *lpg.Graph[string, float64]
 // ages[i] is the age of the i-th node; names are auto-generated.
 func newAgedNodeGraph(t *testing.T, ages []int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	for i, age := range ages {
@@ -116,6 +116,7 @@ func collectIntCol(t *testing.T, res *cypher.Result, col string) []int64 {
 // TestSortSingleKey_StringASC verifies that ORDER BY n.name ASC produces
 // alphabetical order.
 func TestSortSingleKey_StringASC(t *testing.T) {
+	t.Parallel()
 	g := newNamedNodeGraph(t, []string{"Charlie", "Alice", "Eve", "Bob", "Diana"})
 	eng := cypher.NewEngine(g)
 
@@ -144,6 +145,7 @@ func TestSortSingleKey_StringASC(t *testing.T) {
 // TestSortSingleKey_StringDESC verifies that ORDER BY n.name DESC produces
 // reverse alphabetical order.
 func TestSortSingleKey_StringDESC(t *testing.T) {
+	t.Parallel()
 	g := newNamedNodeGraph(t, []string{"Charlie", "Alice", "Eve", "Bob", "Diana"})
 	eng := cypher.NewEngine(g)
 
@@ -172,6 +174,7 @@ func TestSortSingleKey_StringDESC(t *testing.T) {
 // TestSortSingleKey_IntASC verifies that ORDER BY n.age ASC produces numeric
 // ascending order.
 func TestSortSingleKey_IntASC(t *testing.T) {
+	t.Parallel()
 	g := newAgedNodeGraph(t, []int{30, 10, 50, 20, 40})
 	eng := cypher.NewEngine(g)
 
@@ -200,6 +203,7 @@ func TestSortSingleKey_IntASC(t *testing.T) {
 // TestSortSingleKey_IntDESC verifies that ORDER BY n.age DESC produces numeric
 // descending order.
 func TestSortSingleKey_IntDESC(t *testing.T) {
+	t.Parallel()
 	g := newAgedNodeGraph(t, []int{30, 10, 50, 20, 40})
 	eng := cypher.NewEngine(g)
 

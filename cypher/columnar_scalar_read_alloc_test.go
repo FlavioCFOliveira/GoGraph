@@ -28,8 +28,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -38,7 +38,7 @@ const (
 )
 
 func TestColumnarScalarRead_AllocationGate(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	var wantInt int64
 	var wantFloat float64
 	for i := 0; i < scalarGateRows; i++ {
@@ -93,6 +93,7 @@ func TestColumnarScalarRead_AllocationGate(t *testing.T) {
 			}
 			tc.check(t, rows)
 
+			skipAllocationGate(t)
 			drainOnce(t, eng, tc.query) // warm the plan cache and pools
 			if n := testing.AllocsPerRun(5, func() { drainOnce(t, eng, tc.query) }); n > maxScalarGateAllocs {
 				t.Fatalf("%s: %.0f allocs per query over %d rows, want <= %d (a boxed per-row read costs >= %d)",

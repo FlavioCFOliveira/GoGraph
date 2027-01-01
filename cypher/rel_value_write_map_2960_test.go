@@ -85,6 +85,7 @@ func cases2960() (refuse, store []value2960) {
 }
 
 func TestRelValueInWriteMap_2960(t *testing.T) {
+	t.Parallel()
 	refuse, store := cases2960()
 	for engName, mk := range enginesB2() {
 		for _, c := range refuse {

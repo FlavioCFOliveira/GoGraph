@@ -92,7 +92,7 @@ linters:
       #
       # The rules that remain below were kept for the same reason inverted: each
       # removes far more than its directives ever carried (G115 _test.go 594,
-      # errcheck Close _test.go 321, internal/sim/ 309, cypher/ 285,
+      # errcheck Close _test.go 321, cypher/ 285,
       # forcetypeassert _test.go 269, graph/ 240, search/ 169, unnamedResult
       # 152), so there the blanket is the right instrument and the per-site
       # directives under it were the redundant half.
@@ -187,13 +187,6 @@ linters:
       - linters: [gosec]
         path: "^search/"
         text: "G115"
-      # gosec G115 in internal/sim/: the DST search oracle casts between dense node
-      # indices and graph.NodeID when building CSRs and collecting reachable sets;
-      # the indices are bounded by the modelled node count, which fits addressable
-      # memory. Mirrors the search/ and graph/ bounded-conversion exclusions.
-      - linters: [gosec]
-        path: "^internal/sim/"
-        text: "G115"
       # gocritic whyNoLint: three directives whose justification is deliberately
       # NOT an inline suffix. whyNoLint only recognises an explanation written
       # after the directive on the same line, so a justification that needs a
@@ -262,23 +255,6 @@ linters:
       - linters: [errcheck]
         path: "^examples/.*\\.go"
         text: "Error return value of `fmt\\.Fprint(f|ln)?` is not checked"
-      # gocritic hugeParam: internal/sim's SimConfig is an immutable setup
-      # snapshot (~248 B) passed by VALUE on purpose — the deterministic
-      # simulator copies it once at construction (NewSimulator / trace / the
-      # scenario test helpers) so a run can never alias and mutate shared
-      # config. The one-time copy is negligible; pass-by-pointer would buy
-      # nothing and invite aliasing bugs in the harness.
-      - linters: [gocritic]
-        path: "^internal/sim/"
-        text: "hugeParam: cfg is heavy"
-      # revive unexported-return: internal/sim.SimStore.Config returns the
-      # package-internal simStoreConfig deliberately — it exists only so the
-      # in-package crash loop can reopen the store with the SAME durable layout
-      # (sim.go maybeCrash). The type is not meant to be constructed by callers,
-      # so exporting it would widen the surface for no benefit.
-      - linters: [revive]
-        path: "^internal/sim/simstore\\.go"
-        text: "unexported-return"
       # revive exported (stutter): store/wal.WALFile is the deliberately
       # descriptive name of the minimal open-handle interface a Writer needs
       # (the OpenFS/SimDisk seam). Renaming to wal.File would be less clear at

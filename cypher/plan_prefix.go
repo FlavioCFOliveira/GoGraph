@@ -149,12 +149,15 @@ func (e *Engine) runExplainPrefixed(
 	// the plan the cache holds (entry.containsWrite), not by re-scanning the query
 	// text, so the answer is the structural one.
 	if entry.containsWrite {
-		node := e.logicalPlanNode(entry, params)
+		node, err := e.logicalPlanNode(entry, params)
+		if err != nil {
+			return nil, err
+		}
 		return newPlanResult(planColumns(entry.plan), &node, parser.PlanModeExplain), nil
 	}
 
 	queryReg := newNowAwareRegistry(e.reg, time.Now())
-	// A SNAPSHOT, not the visibility barrier — the same choice
+	// A SNAPSHOT, and no lock — the same choice
 	// [Engine.explainPhysical] makes (rmp #2304): EXPLAIN reads the same label
 	// cardinalities and index metadata Run reads to choose a plan, and Run takes
 	// no lock. An explicit read transaction supplies its own instant instead.
@@ -171,7 +174,7 @@ func (e *Engine) runExplainPrefixed(
 	// measures nothing, so these are the only figures it has to publish.
 	est := planEstimatesFor(entry.plan)
 	var hintNotes []Notification
-	op, cols, err := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, snap, est, &hintNotes, nil, false)
+	op, cols, err := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, snap, est, &hintNotes, nil, false, nil)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", err)
 	}
@@ -233,13 +236,15 @@ func (e *Engine) runProfilePrefixed(
 // does NOT re-derive the plan from the IR: a second derivation is exactly the
 // class of defect rmp #2222 removed, where a rendered plan named an access path
 // the engine did not take.
-func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.Value) exec.PlanNode {
+func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.Value) (exec.PlanNode, error) {
 	var (
 		root  exec.PlanNode
 		have  bool
 		stack []*exec.PlanNode // stack[d] is the node most recently opened at depth d
 	)
-	e.explainInputsFor(entry, params).walk(func(l planLine) {
+	in := e.explainInputsFor(entry, params)
+	defer in.close()
+	in.walk(func(l planLine) {
 		n := exec.PlanNode{Name: l.text}
 		d := l.depth()
 		if d == 0 || !have {
@@ -261,9 +266,9 @@ func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.V
 		stack = append(stack[:d], child)
 	}, params)
 	if !have {
-		return exec.PlanNode{Name: "(empty)"}
+		root.Name = "(empty)"
 	}
-	return root
+	return root, in.readErr()
 }
 
 // depth reports how deep in the plan tree the line sits, with the root at 0.
@@ -274,7 +279,7 @@ func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.V
 // ("   " or "│  ") at every other level, and gives the root — and only the
 // root — an empty connector. So a line with an empty connector is the root, and
 // any other line sits one level below the number of three-rune groups its
-// prefix carries.
+// prefix carries, unless it is too deep to be indented and carries its level.
 //
 // Deriving it keeps the walk untouched: the tree and table renderers are
 // unaffected by this file existing.
@@ -285,6 +290,9 @@ func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.V
 func (l *planLine) depth() int {
 	if l.connector == "" {
 		return 0
+	}
+	if l.level > 0 {
+		return l.level
 	}
 	return utf8.RuneCountInString(l.prefix)/3 + 1
 }
@@ -309,7 +317,7 @@ func planColumns(plan ir.LogicalPlan) []string {
 // no-execution guarantee expressed in the Result itself and not merely upheld by
 // the code above.
 func newPlanResult(cols []string, node *exec.PlanNode, mode parser.PlanMode) *Result {
-	r := newResult(exec.Run(context.Background(), exec.NewArgument(), nil), cols, nil, nil, nil)
+	r := newResult(exec.Run(context.Background(), exec.NewArgument(), nil), cols)
 	r.matOn = true
 	r.matRowLen = len(cols)
 	r.matRecords = 0

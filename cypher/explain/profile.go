@@ -321,7 +321,7 @@ func FormatReport(r ProfileReport) string {
 	rows := make([]row, len(r.Operators))
 	for i, op := range r.Operators {
 		rows[i] = row{
-			name:    op.Name,
+			name:    clip(op.Name),
 			est:     exec.EstRowsCell(op.Est),
 			rows:    fmt.Sprintf("%d", op.Rows),
 			dbhits:  exec.DbHitsCell(int64(op.DbHits), op.DbHitsKnown),

@@ -13,7 +13,7 @@ package cypher_test
 // Pre-fix: TestDeleteParallelEdgeInstance_DeleteT2_LeavesT1 and the same-type
 // case FAIL (the wrong instance survives). Post-fix: all pass.
 //
-// Layer: short. In-memory multigraph engine (lpgMutatorAdapter path) — the
+// Layer: short. In-memory multigraph engine — the
 // helpers inMemParallelEdgeEngine / mustRunWrite / keyNode live in
 // byhandle_edge_prop_mutation_test.go.
 
@@ -174,11 +174,11 @@ func TestDeleteParallelEdgeInstance_DeletedRowView_IsBoundInstance(t *testing.T)
 // adjacency slot, its stable handle, and its own per-handle type — so neither
 // sibling is lost and the removed one comes back with its own identity (rmp
 // #2018, ACID-Atomicity). The failure is triggered by a SchemaValidator that
-// rejects the trailing SET, so the whole statement rolls back inside the
-// visibility barrier via the write-query undo log.
+// rejects the trailing SET, so the whole statement rolls back through the
+// storage transaction's undo records.
 func TestDeleteParallelEdgeInstance_RollbackRestoresExactInstance(t *testing.T) {
-	eng, g, w, _ := walEngineWithGraph(t)
-	defer w.Close()
+	t.Parallel()
+	eng, g, _ := walEngineWithGraph(t)
 
 	seedTwoDistinctlyTypedParallelEdges(t, eng)
 

@@ -2,10 +2,10 @@ package funcs
 
 // math_funcs.go — extended math built-ins for the Cypher function registry (task-266).
 //
-// Adds: exp, log, log10, sin, cos, tan, asin, acos, atan, atan2,
+// Adds: ceil, floor, round, exp, log, log10, sin, cos, tan, asin, acos, atan, atan2,
 //       degrees, radians, pi, e, rand.
 //
-// All single-argument trig/exp/log functions accept Integer or Float,
+// All single-argument functions here accept Integer or Float,
 // promote Integer to Float, and return FloatValue. NULL propagates.
 
 import (
@@ -52,6 +52,12 @@ func unaryFloatFn(name string, f func(float64) float64) expr.BuiltinFn {
 }
 
 var (
+	// ceil, floor and round return a Float for an Integer too (openCypher 9,
+	// mathematical functions: "Returns: A Float").
+	fnCeil  = unaryFloatFn("ceil", math.Ceil)
+	fnFloor = unaryFloatFn("floor", math.Floor)
+	fnRound = unaryFloatFn("round", math.Round)
+
 	fnExp     = unaryFloatFn("exp", math.Exp)
 	fnLog     = unaryFloatFn("log", math.Log)
 	fnLog10   = unaryFloatFn("log10", math.Log10)

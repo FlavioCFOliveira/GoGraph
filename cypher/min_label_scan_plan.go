@@ -64,6 +64,7 @@ package cypher
 
 import (
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -247,8 +248,14 @@ func buildMinLabelScanIfEnabled(
 	// Scan the chosen (minimum-cardinality) label, binding the node at the next
 	// free schema slot — identical to what the default NodeByLabelScan build
 	// leaves — BEFORE newRowPredicate snapshots the schema.
-	schema[nodeVar] = schemaWidth(schema)
-	scanOp := exec.NewNodeByLabelScan(chosen, &execLabelAdapter{labelSrc: labelSrc})
+	bopts.bindLeaf(sel, schema, nodeVar)
+	var scanOp exec.Operator
+	if ps := pagedOf(lw.g); ps != nil {
+		scanOp = exec.NewPagedLabelScan(ps, []string{chosen}) // task 3451
+		bopts.handNodes(scanOp, nodeVar, lw.g)
+	} else {
+		scanOp = exec.NewNodeByLabelScan(chosen, &execLabelAdapter{labelSrc: labelSrc})
+	}
 	claimMinLabelLeaf(bopts, scanOp, chosen)
 
 	// Residual LabelPredicate covers exactly the labels NOT scanned, so the row
@@ -289,8 +296,8 @@ const minLabelResidualMemoMaxEntries = 256
 // between executions as cardinalities change; each choice has its own stable
 // predicate.
 //
-// Safe for concurrent use: the map is a sync.Map and every stored value is
-// immutable.
+// Safe for concurrent use: the map is a sync.Map, and a stored value only gains
+// predicates, each stored once and immutable.
 type minLabelResidualMemo struct {
 	m       sync.Map // *ir.Selection -> *minLabelResiduals
 	entries atomic.Int64
@@ -298,9 +305,11 @@ type minLabelResidualMemo struct {
 
 // minLabelResiduals is the residual predicate for every candidate scan label of
 // one Selection, in candidate order (scan label, then the written extra labels).
+// Each is stored when its label is first chosen: all of them take memory with the
+// square of the number of labels, 400 MB for 5,000 (rmp #4131).
 type minLabelResiduals struct {
 	chosen []string
-	preds  []*ast.LabelPredicate
+	preds  []atomic.Pointer[ast.LabelPredicate]
 }
 
 // residual returns the residual LabelPredicate for sel re-anchored on chosen,
@@ -312,7 +321,7 @@ func (m *minLabelResidualMemo) residual(sel *ir.Selection, nodeVar, chosen strin
 	}
 	if v, ok := m.m.Load(sel); ok {
 		//nolint:forcetypeassert // the memo is unexported and stores only *minLabelResiduals
-		if p := v.(*minLabelResiduals).find(chosen); p != nil {
+		if p := v.(*minLabelResiduals).find(nodeVar, chosen, residual); p != nil {
 			return p
 		}
 		return newResidualLabelPredicate(nodeVar, residual)
@@ -326,46 +335,40 @@ func (m *minLabelResidualMemo) residual(sel *ir.Selection, nodeVar, chosen strin
 		m.entries.Add(1)
 	}
 	//nolint:forcetypeassert // LoadOrStore returns a value of the memo, which stores only *minLabelResiduals
-	if p := actual.(*minLabelResiduals).find(chosen); p != nil {
+	if p := actual.(*minLabelResiduals).find(nodeVar, chosen, residual); p != nil {
 		return p
 	}
 	return newResidualLabelPredicate(nodeVar, residual)
 }
 
-// find returns the residual for chosen, or nil.
-func (r *minLabelResiduals) find(chosen string) *ast.LabelPredicate {
-	for i, c := range r.chosen {
-		if c == chosen {
-			return r.preds[i]
-		}
+// find returns the residual for chosen, made of the labels residual the first
+// time, or nil when chosen is no candidate.
+func (r *minLabelResiduals) find(nodeVar, chosen string, residual []string) *ast.LabelPredicate {
+	i := slices.Index(r.chosen, chosen)
+	if i < 0 {
+		return nil
 	}
-	return nil
+	if p := r.preds[i].Load(); p != nil {
+		return p
+	}
+	r.preds[i].CompareAndSwap(nil, newResidualLabelPredicate(nodeVar, residual))
+	return r.preds[i].Load()
 }
 
-// newMinLabelResiduals derives the residual of every candidate of sel, in the
-// order and with the labels [pickMinLabel] produces for each choice.
+// newMinLabelResiduals returns the candidates of sel in the order of
+// [pickMinLabel], with no residual yet.
 func newMinLabelResiduals(sel *ir.Selection) (*minLabelResiduals, bool) {
-	nodeVar, scanLabel, extra, ok := pickMinLabelShape(sel)
+	_, scanLabel, extra, ok := pickMinLabelShape(sel)
 	if !ok {
 		return nil, false
 	}
 	candidates := make([]string, 0, len(extra)+1)
 	candidates = append(candidates, scanLabel)
 	candidates = append(candidates, extra...)
-	out := &minLabelResiduals{
+	return &minLabelResiduals{
 		chosen: candidates,
-		preds:  make([]*ast.LabelPredicate, len(candidates)),
-	}
-	for i := range candidates {
-		residual := make([]string, 0, len(candidates)-1)
-		for j, lbl := range candidates {
-			if j != i {
-				residual = append(residual, lbl)
-			}
-		}
-		out.preds[i] = newResidualLabelPredicate(nodeVar, residual)
-	}
-	return out, true
+		preds:  make([]atomic.Pointer[ast.LabelPredicate], len(candidates)),
+	}, true
 }
 
 // newResidualLabelPredicate builds the residual label test of the re-anchor.

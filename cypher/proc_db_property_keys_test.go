@@ -31,7 +31,7 @@ import (
 // zero rows on a graph with no nodes or properties.
 func TestProcDbPropertyKeys_Empty(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(),
@@ -78,7 +78,7 @@ func propertyKeysInUse(t *testing.T, eng *cypher.Engine) map[string]struct{} {
 // the result is asserted as a set.
 func TestProcDbPropertyKeys_AfterCreatingNodes(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g) // installs the index.Manager and wires PropertyKeys
 
 	for _, n := range []string{"alice", "bob", "inception"} {
@@ -118,7 +118,7 @@ func TestProcDbPropertyKeys_AfterCreatingNodes(t *testing.T) {
 // still borne by a surviving node ("name") remains listed.
 func TestProcDbPropertyKeys_DroppedAfterDelete(t *testing.T) {
 	t.Parallel()
-	g := newProcTestGraph()
+	g := newProcTestGraph(t)
 	eng := cypher.NewEngine(g)
 
 	for _, n := range []string{"alice", "bob"} {

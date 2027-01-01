@@ -133,8 +133,7 @@ func TestMapperCodec_RoundTrip(t *testing.T) {
 // String keys land in the v1 layout (Pairs, raw UTF-8 — byte-identical
 // to the pre-codec writer), so they are read via ReadMapperString and
 // compared as strings. Every other key type lands in the v2 layout
-// (RawPairs, codec-encoded bytes) and is decoded through codec, exactly
-// as ApplyMapperToGraphWithCodec does during recovery.
+// (RawPairs, codec-encoded bytes) and is decoded through codec.
 func roundTripKeys[N comparable](t *testing.T, codec txn.Codec[N], keys []N) {
 	t.Helper()
 	m := graph.NewMapper[N]()

@@ -1,7 +1,6 @@
 package adjlist
 
 import (
-	"context"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -58,26 +57,5 @@ func TestAdjList_LoadEntry_AllPaths(t *testing.T) {
 	nb, ws = a.LoadEntry(graph.NodeID(uint64(a.MaxNodeID()) + 1<<20))
 	if nb != nil || ws != nil {
 		t.Fatalf("LoadEntry(huge) = (%v, %v), want (nil, nil)", nb, ws)
-	}
-}
-
-// TestAdjList_Compact_PreservesObservableState confirms Compact leaves
-// every observable property of the graph unchanged — order, size, and
-// edge membership — while it right-sizes the backing arrays underneath.
-func TestAdjList_Compact_PreservesObservableState(t *testing.T) {
-	t.Parallel()
-	a := New[string, int](Config{})
-	mustAddEdge(t, a, "a", "b", 1)
-	beforeOrder := a.Order()
-	beforeSize := a.Size()
-	a.Compact(context.Background())
-	if a.Order() != beforeOrder {
-		t.Fatalf("Compact changed Order: %d -> %d", beforeOrder, a.Order())
-	}
-	if a.Size() != beforeSize {
-		t.Fatalf("Compact changed Size: %d -> %d", beforeSize, a.Size())
-	}
-	if !a.HasEdge("a", "b") {
-		t.Fatal("Compact removed a live edge")
 	}
 }

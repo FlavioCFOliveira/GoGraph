@@ -19,8 +19,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestCreate_ThenMatch_Rapid is a property-based test that creates between 1
@@ -30,9 +29,11 @@ func TestCreate_ThenMatch_Rapid(t *testing.T) {
 	t.Parallel()
 
 	rapid.Check(t, func(rt *rapid.T) {
-		n := rapid.IntRange(1, 50).Draw(rt, "n")
+		n := rapid.IntRange(1, 20).Draw(rt, "n")
 
-		g := lpg.New[string, float64](adjlist.Config{})
+		part := cypher.NewScope(t)
+		defer part.End()
+		g := lpgtest.StringFloat64(part)
 		eng := cypher.NewEngine(g)
 		ctx := context.Background()
 

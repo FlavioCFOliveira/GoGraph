@@ -18,7 +18,7 @@ package mvcc
 // a timestamp, set its bit, failed to advance `oldest`, and stayed INVISIBLE for the
 // life of the process. Writes kept succeeding; readers never saw them.
 //
-// internal/sim caught it, but as NODE LOSS against its oracle (21 nodes expected, 15
+// the former deterministic simulator (removed in rmp #3723) caught it, but as NODE LOSS against its oracle (21 nodes expected, 15
 // present) in a full-stack crash-recovery scenario — a symptom that looks nothing
 // like a clock defect and took a bisect over four commits to attribute. These tests
 // state the mechanism directly, so the next regression is named rather than

@@ -6,27 +6,42 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // Matching is the result of [HopcroftKarp].
 //
 // Matching is safe for concurrent reads.
 type Matching struct {
-	// MatchL maps each left vertex to its matched right vertex or
-	// -1 if unmatched.
+	// MatchL maps each left vertex (index in [0, nLeft)) to its matched
+	// right vertex, or ^graph.NodeID(0) if unmatched.
 	MatchL []graph.NodeID
-	// MatchR is the symmetric map from right to left.
+	// MatchR is the symmetric map from right vertex (index in
+	// [0, MaxNodeID)) to its matched left vertex, or ^graph.NodeID(0) if
+	// unmatched.
 	MatchR []graph.NodeID
 	// Size is the number of matched edges.
 	Size int
 }
 
 // HopcroftKarp computes a maximum-cardinality matching on the
-// bipartite graph captured by c. The first nLeft NodeIDs are
-// assumed to form the left partition; the rest form the right
-// partition. Edges should point from left to right (the algorithm
-// follows c's adjacency for the left vertices).
+// bipartite graph derived from c and nLeft:
+//
+//   - the left side is the NodeIDs [0, nLeft);
+//   - the right side is a separate copy of every NodeID [0, MaxNodeID);
+//   - every arc u→v of c with u < nLeft is an edge between left u and
+//     right v; out-arcs of NodeIDs at or above nLeft are ignored.
+//
+// The two sides are independent roles: an arc whose destination is
+// below nLeft is accepted, and that NodeID can then be matched once as
+// a left vertex and once as a right vertex. When the left NodeIDs are
+// [0, nLeft) and every arc runs from them to NodeIDs at or above nLeft,
+// this is the ordinary bipartite matching of that graph. Passing
+// nLeft = MaxNodeID matches every NodeID's out-arcs against a copy of
+// all NodeIDs, which suits CSRs whose partition is not a dense id range.
 //
 // Complexity O(E * sqrt(V)).
 func HopcroftKarp[W any](c *csr.CSR[W], nLeft int) Matching {
@@ -176,4 +191,45 @@ func dfsAugment(src graph.NodeID, matchL, matchR []graph.NodeID, dist []int, ver
 		}
 	next:
 	}
+}
+
+// HopcroftKarpStore is [HopcroftKarpCtx] over the outgoing projection of the
+// paged store, built from src through filter and run under the shared budget (D11a).
+// The left side is the store node ids [0, nLeft) and the right side a copy of
+// every id, with the same arc rules as [HopcroftKarp].
+//
+// Working state reserved before the run: the right matching (8n bytes) and,
+// per left node, the left matching and BFS layer (8 bytes each) and the DFS
+// stack and BFS queue, grown by append; nLeft is capped at n for sizing.
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [HopcroftKarpCtx] (an nLeft outside [0, MaxNodeID] wraps [ErrInvalidInput]).
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func HopcroftKarpStore[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	budget *memtrack.Account, nLeft int) (Matching, error) {
+	var out Matching
+	err := storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, _ := storeproj.Dims(c)
+			left := min(uint64(max(nLeft, 0)), n)
+			ws.Array(n, sizeInt)
+			ws.Array(left, 2*sizeInt)
+			ws.Grown(left, elemSize[hkFrame]()+sizeInt)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = HopcroftKarpCtx(ctx, c, nLeft)
+			return rerr
+		})
+	if err != nil {
+		return Matching{}, err
+	}
+	return out, nil
 }

@@ -3,15 +3,17 @@ package cypher_test
 // seek_set_mixed_key_types_2954_test.go — regression gate for rmp #2954.
 //
 // The key-set seek (seek_set_plan.go) replaces the Selection that carries a
-// disjunction of equalities on one property, so its answer is the answer. It
-// probed the string hash index for every string key and SKIPPED every other
-// key, on the premise that a key the index cannot hold matches nothing. That
+// disjunction of equalities on one property, so its answer is the answer. Over the
+// in-memory index of that time it probed the string hash index for every string
+// key and SKIPPED every other key, on the premise that a key the index cannot hold matches nothing. That
 // premise is false: a string hash index holds only the string-valued nodes, so
 // a node whose property is the integer 5 is simply absent from it while
 // `n.s = 5` is TRUE for it. Measured at 25999b58, `n.s = 5 OR n.s = 'v1'` lost
 // the nodes holding 5 and 5.0 (openCypher 9: 5 = 5.0 is true across the numeric
 // types), and `n.s = true OR n.s = 'v1'` lost the node holding true; the
 // UNWIND-correlated form, whose pushed hint the seek also serves, lost them too.
+// The paged index holds the values of every kind, so the seek now serves each of
+// these sets (rmp #4215), and must find those nodes.
 //
 // Each shape runs with a hash index and with a btree index, in memory and on
 // the WAL engine and the engine recovered from its log (with its indexes), and
@@ -20,35 +22,28 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 const seed2954 = `UNWIND range(1, 100) AS i CREATE (:L {id: i, s: 'v' + toString(i)})`
 
-// mixed2954 holds the non-string values the string index cannot hold, and the
+// mixed2954 holds values that are no strings, and the
 // string '5', which must NOT equal the integer 5.
 const mixed2954 = `CREATE (:L {id: 201, s: 5}), (:L {id: 202, s: 5.0}), (:L {id: 203, s: true}), (:L {id: 204, s: '5'}), (:M {id: 301, s: 5})`
 
 type case2954 struct {
 	name, where string
 	want        []string
-	// seek marks the all-string control, where the key-set seek must still fire.
-	seek bool
 }
 
 var cases2954 = []case2954{
-	{name: "all strings (control)", where: `n.s = 'v1' OR n.s = 'v2'`, want: []string{"1", "2"}, seek: true},
+	{name: "all strings (control)", where: `n.s = 'v1' OR n.s = 'v2'`, want: []string{"1", "2"}},
 	{name: "integer and string", where: `n.s = 5 OR n.s = 'v1'`, want: []string{"1", "201", "202"}},
 	{name: "string and integer", where: `n.s = 'v1' OR n.s = 5`, want: []string{"1", "201", "202"}},
 	{name: "float and string", where: `n.s = 5.0 OR n.s = 'v1'`, want: []string{"1", "201", "202"}},
@@ -86,14 +81,12 @@ func check2954(t *testing.T, eng, ref *cypher.Engine, kind string) {
 		if scan := run2954(t, ref, q); !slices.Equal(scan, c.want) {
 			t.Errorf("%s: scan engine %q\n got %v\nwant %v", c.name, q, scan, c.want)
 		}
-		if c.seek && kind == "hash" {
-			plan, err := eng.ExplainLogical(q, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(plan, "NodeByIndexSeekSet") {
-				t.Errorf("%s: the key-set seek must still serve an all-string set:\n%s", c.name, plan)
-			}
+		plan, err := eng.ExplainLogical(q, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(plan, "NodeByIndexSeekSet") {
+			t.Errorf("%s: no key-set seek over a %s index:\n%s", c.name, kind, plan)
 		}
 	}
 	// The UNWIND-correlated form: the key set reaches the seek as a pushed hint.
@@ -110,54 +103,34 @@ func check2954(t *testing.T, eng, ref *cypher.Engine, kind string) {
 // scanRef2954 seeds the fixture on an engine with no index, the scan arm.
 func scanRef2954(t *testing.T) *cypher.Engine {
 	t.Helper()
-	ref := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	ref := cypher.NewEngine(lpgtest.StringFloat64(t))
 	run2954(t, ref, seed2954)
 	run2954(t, ref, mixed2954)
 	return ref
 }
 
 func TestSeekSetMixedKeyTypes_2954(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"hash", "btree"} {
 		ddl := `CREATE INDEX l_s FOR (n:L) ON (n.s) OPTIONS {indexType: '` + kind + `'}`
 		t.Run(kind+"/memory", func(t *testing.T) {
-			eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 			for _, q := range []string{seed2954, mixed2954, ddl} {
 				run2954(t, eng, q)
 			}
 			check2954(t, eng, scanRef2954(t), kind)
 		})
 		t.Run(kind+"/wal/recovered", func(t *testing.T) {
-			dir := t.TempDir()
-			w, err := wal.Open(filepath.Join(dir, "wal"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-				if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-					t.Errorf("wal.Close: %v", err)
-				}
-			})
-			st := txn.NewStoreWithOptions[string, float64](lpg.New[string, float64](adjlist.Config{}), w,
-				txn.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()})
-			eng := cypher.NewEngineWithStore(st)
+			st := portINewStore(t, store.Options[string, float64]{})
+			eng := st.eng
 			// The index exists before the mixed values are written, so the
 			// write-path index maintenance is exercised as well as the backfill.
 			for _, q := range []string{seed2954, ddl, mixed2954} {
 				run2954(t, eng, q)
 			}
 			check2954(t, eng, scanRef2954(t), kind)
-			if err := w.Close(); err != nil {
-				t.Fatal(err)
-			}
-			rec, err := recovery.Open[string, float64](dir, recovery.Options[string, float64]{
-				Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			check2954(t, cypher.NewEngineWithOptions(rec.Graph, cypher.EngineOptions{
-				RecoveredIndexes: cypher.IndexDefsFromRecovery(rec.Indexes),
-			}), scanRef2954(t), kind)
+			st.Reopen()
+			check2954(t, st.eng, scanRef2954(t), kind)
 		})
 	}
 }

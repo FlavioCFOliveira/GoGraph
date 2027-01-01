@@ -12,14 +12,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildStar constructs a directed star with one hub and nSpokes spokes.
 func buildStar(tb testing.TB, nSpokes int) (*lpg.Graph[string, float64], *cypher.Engine) {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 
 	hub := "hub"
 	if err := g.AddNode(hub); err != nil {
@@ -47,6 +47,7 @@ func buildStar(tb testing.TB, nSpokes int) (*lpg.Graph[string, float64], *cypher
 
 // TestExpandStar_HubOutgoing confirms that the hub has exactly nSpokes outgoing neighbours.
 func TestExpandStar_HubOutgoing(t *testing.T) {
+	t.Parallel()
 	const nSpokes = 4
 	_, eng := buildStar(t, nSpokes)
 	ctx := context.Background()
@@ -80,6 +81,7 @@ func TestExpandStar_HubOutgoing(t *testing.T) {
 
 // TestExpandStar_HubNoIncoming confirms the hub has zero incoming edges.
 func TestExpandStar_HubNoIncoming(t *testing.T) {
+	t.Parallel()
 	_, eng := buildStar(t, 4)
 	ctx := context.Background()
 
@@ -96,6 +98,7 @@ func TestExpandStar_HubNoIncoming(t *testing.T) {
 
 // TestExpandStar_SpokeOutgoing confirms a spoke has zero outgoing edges.
 func TestExpandStar_SpokeOutgoing(t *testing.T) {
+	t.Parallel()
 	_, eng := buildStar(t, 4)
 	ctx := context.Background()
 

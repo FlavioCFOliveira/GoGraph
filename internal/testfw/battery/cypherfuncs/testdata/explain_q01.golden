@@ -1,0 +1,15 @@
+-- MATCH (n:Person {name: 'p3'}) RETURN n.id
+-- ExplainTable
++-----------------------+----------+------+
+| Operator              | Est.Rows | Vars |
++-----------------------+----------+------+
+| ProduceResults        |        - | n.id |
+| └─ Projection         |        - | n.id |
+|    └─ NodeByIndexSeek |        - | n    |
++-----------------------+----------+------+
+
+-- ExplainLogical
+ProduceResults
+└─ Projection
+   └─ NodeByIndexSeek
+

@@ -7,7 +7,7 @@
 //
 // A relationship's type is resolved per slot: a by-handle record is
 // authoritative for its slot, else the slot's label column, else the pair's
-// overflow list (lpg's slotCarriesTypeAsOf). The public pair-level read,
+// overflow list. The public pair-level read,
 // lpg.ReadView.EdgeLabels, returns only the column and overflow union, so a
 // relationship typed by handle alone — every relationship store/bulkimport and
 // store/txn create — was invisible to the pattern evaluator's type gate, and
@@ -110,9 +110,7 @@ func RegisterSlotCell(fn SlotCellFunc) {
 // towards dstID that carries the stable handle, as view — an *lpg.ReadView, or
 // an *lpg.Graph for the stored state, of any instantiation — sees it. ok is
 // false when no such slot exists: handle 0, a handle of another pair, or an
-// entry without a label column. The cell is what lpg.ReadView's
-// ForEachSlotRelTypeByID takes to name the types of a relationship without a
-// by-handle type record. It allocates nothing.
+// entry without a label column. It allocates nothing.
 //
 // A missing registration is a programming error and panics.
 //

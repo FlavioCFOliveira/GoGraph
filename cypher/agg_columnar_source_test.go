@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // aggSourceQueries are the aggregate shapes whose read subtree the #2655
@@ -41,12 +41,12 @@ var aggSourceQueries = []struct {
 	{"sumavg", `MATCH (n:P) WHERE n.age > 10 RETURN sum(n.big) AS s, avg(n.score) AS a`,
 		[]string{"ColumnarProject", "ColumnarFilter"}},
 	{"expand_count_star", `MATCH (a:P)-[:K]->(b:P) WHERE b.age > 10 RETURN count(*) AS c`,
-		[]string{"CountRows", "ColumnarFilter", "columnarExpand"}},
+		[]string{"CountRows", "ColumnarFilter", "columnarPagedExpand"}},
 	// Likewise normalised by #2657: b is bound by a non-optional ir.Expand.
 	{"expand_count_var", `MATCH (a:P)-[:K]->(b:P) WHERE b.age > 10 RETURN count(b) AS c`,
-		[]string{"CountRows", "ColumnarFilter", "columnarExpand"}},
+		[]string{"CountRows", "ColumnarFilter", "columnarPagedExpand"}},
 	{"expand_grouped", `MATCH (a:P)-[:K]->(b:P) WHERE b.age > 10 RETURN b.name AS nm, count(*) AS c`,
-		[]string{"ColumnarProject", "ColumnarFilter", "columnarExpand"}},
+		[]string{"ColumnarProject", "ColumnarFilter", "columnarPagedExpand"}},
 }
 
 // TestAggColumnarSource_PlansColumnarUnderAggregate pins the defect #2655 closed:
@@ -140,7 +140,7 @@ func TestAggColumnarSource_DifferentialAgainstRowBuild(t *testing.T) {
 				t.Fatalf("%q does not plan the columnar chain, so this arm is not the one "+
 					"under test:\n%s", q, colPlan)
 			}
-			if strings.Contains(rowPlan, "ColumnarFilter") || strings.Contains(rowPlan, "columnarExpand") {
+			if strings.Contains(rowPlan, "ColumnarFilter") || strings.Contains(rowPlan, "columnarPagedExpand") {
 				t.Fatalf("the decline seam did not take effect for %q; both arms are the "+
 					"columnar plan:\n%s", q, rowPlan)
 			}
@@ -212,15 +212,17 @@ func TestAggColumnarSource_YieldsToAccessPaths(t *testing.T) {
 	})
 
 	t.Run("min_label_reanchor", func(t *testing.T) {
-		// Q is a third of P, so the re-anchor moves the scan to Q.
+		// Q is a third of P. The paged planner serves the conjunction with its
+		// label-intersection scan (task 3531), which dominates the min-label
+		// re-anchor and orders the AND by ascending cardinality, so it leads with Q.
 		eng := NewEngine(g)
 		const q = `MATCH (n:P:Q) WHERE n.age > 10 RETURN count(n) AS c`
 		plan := explainOK(t, eng, q)
 		if strings.Contains(plan, "ColumnarFilter") {
-			t.Fatalf("the columnar chain pre-empted the min-label re-anchor (#2077/#2133):\n%s", plan)
+			t.Fatalf("the columnar chain pre-empted the label access path (#2077/#2133):\n%s", plan)
 		}
-		if !strings.Contains(plan, "[Q]") {
-			t.Fatalf("expected the scan to be re-anchored on the smaller label Q:\n%s", plan)
+		if !strings.Contains(plan, "NodeByLabelScan [Q∩P]") {
+			t.Fatalf("expected the label-intersection scan led by the smaller label Q:\n%s", plan)
 		}
 	})
 }
@@ -262,7 +264,7 @@ func TestColumnarAggPreProjection_RowByteBudgetParity(t *testing.T) {
 		listLen = 20000 // 16 + 20000*16 = 320016 estimated bytes
 		ceiling = 100000
 	)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < nodes; i++ {
 		k := fmt.Sprintf("p%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -343,7 +345,7 @@ func TestColumnarAggPreProjection_RowByteBudgetParity(t *testing.T) {
 // rows to the boxed fallback.
 func aggDiffGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	const n = 240
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("n%d", i)
@@ -377,11 +379,8 @@ func aggDiffGraph(t *testing.T) *lpg.Graph[string, float64] {
 		src := fmt.Sprintf("n%d", i)
 		for d := 1; d <= 3; d++ {
 			dst := fmt.Sprintf("n%d", (i+d*11)%n)
-			if err := g.AddEdge(src, dst, float64(d)); err != nil {
+			if err := g.AddEdgeLabeled(src, dst, float64(d), "K"); err != nil {
 				t.Fatalf("AddEdge: %v", err)
-			}
-			if err := g.SetEdgeLabel(src, dst, "K"); err != nil {
-				t.Fatal(err)
 			}
 		}
 	}

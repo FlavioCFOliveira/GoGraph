@@ -15,17 +15,12 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // drainQuery runs query to completion and returns the terminal error, if any
@@ -70,7 +65,7 @@ func countScalar(t *testing.T, eng *cypher.Engine, query string) int64 {
 // between an already-connected pair is stored and independently readable.
 func TestCypher_ParallelEdge_Succeeds(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	for _, q := range []string{
@@ -91,41 +86,12 @@ func TestCypher_ParallelEdge_Succeeds(t *testing.T) {
 	}
 }
 
-// walGuardStoreOpts returns the store/recovery options shared by the
-// WAL-backed parallel-edge tests.
-func walGuardStoreOpts() txn.Options[string, float64] {
-	return txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	}
-}
-
-func walGuardRecOpts() recovery.Options[string, float64] {
-	return recovery.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	}
-}
-
 // TestCypher_ParallelEdge_WAL_Durable proves two parallel edges created
-// through the WAL-backed engine both survive a close/reopen cycle.
+// through the durable engine both survive a close/reopen cycle.
 func TestCypher_ParallelEdge_WAL_Durable(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	walPath := filepath.Join(dir, "wal")
-
-	w1, err := wal.Open(walPath)
-	if err != nil {
-		t.Fatalf("open1 wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w1.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	g1 := lpg.New[string, float64](adjlist.Config{})
-	store1 := txn.NewStoreWithOptions[string, float64](g1, w1, walGuardStoreOpts())
-	eng1 := cypher.NewEngineWithStore(store1)
+	st := portINewStore(t, store.Options[string, float64]{})
+	eng1 := st.eng
 
 	for _, q := range []string{
 		`CREATE (a:W {k:'a'}), (b:W {k:'b'})`,
@@ -136,21 +102,8 @@ func TestCypher_ParallelEdge_WAL_Durable(t *testing.T) {
 			t.Fatalf("query %q: %v", q, err)
 		}
 	}
-	if err := w1.Close(); err != nil {
-		t.Fatalf("w1.Close: %v", err)
-	}
-
-	res, err := recovery.Open[string, float64](dir, walGuardRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	w2, err := wal.Open(walPath)
-	if err != nil {
-		t.Fatalf("open2 wal.Open: %v", err)
-	}
-	defer func() { _ = w2.Close() }()
-	store2 := txn.NewStoreWithOptions[string, float64](res.Graph, w2, walGuardStoreOpts())
-	eng2 := cypher.NewEngineWithStore(store2)
+	st.Reopen()
+	eng2 := st.eng
 
 	if n := countScalar(t, eng2, `MATCH (:W {k:'a'})-[rel]->(:W {k:'b'}) RETURN count(rel) AS c`); n != 2 {
 		t.Fatalf("recovered total edges = %d, want 2", n)

@@ -5,8 +5,6 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 	"github.com/FlavioCFOliveira/GoGraph/search/community"
 )
@@ -39,14 +37,12 @@ func TestFraudDetection_KHopTriangleLeiden(t *testing.T) {
 		fraudNode = 0
 	)
 
-	a := adjlist.New[int, struct{}](adjlist.Config{})
+	var a arcs
 
 	addClique := func(lo, hi int) {
 		for i := lo; i <= hi; i++ {
 			for j := i + 1; j <= hi; j++ {
-				if err := a.AddEdge(i, j, struct{}{}); err != nil {
-					t.Fatalf("AddEdge(%d,%d): %v", i, j, err)
-				}
+				a.add(i, j)
 			}
 		}
 	}
@@ -57,26 +53,20 @@ func TestFraudDetection_KHopTriangleLeiden(t *testing.T) {
 
 	// Bridge edges connecting adjacent clusters.
 	for _, e := range [][2]int{{c0End, c1Start}, {c1End, c2Start}} {
-		if err := a.AddEdge(e[0], e[1], struct{}{}); err != nil {
-			t.Fatalf("AddEdge bridge (%d,%d): %v", e[0], e[1], err)
-		}
+		a.add(e[0], e[1])
 	}
 
-	c := csr.BuildFromAdjList(a).BuildSymmetric() // the clusters are undirected
+	c := a.csr().BuildSymmetric() // the clusters are undirected
 
 	// --- k-hop BFS (depth ≤ 2) from fraudNode ---
-	fraudID, ok := a.Mapper().Lookup(fraudNode)
-	if !ok {
-		t.Fatalf("fraudNode %d not interned", fraudNode)
-	}
+	fraudID := graph.NodeID(fraudNode) // denseCSR: a node's id is its key
 
 	khop := make(map[int]struct{})
 	bfsErr := search.BFSCtx(context.Background(), c, fraudID, func(id graph.NodeID, depth int) bool {
 		if depth > 2 {
 			return false
 		}
-		key, _ := a.Mapper().Resolve(id)
-		khop[key] = struct{}{}
+		khop[int(id)] = struct{}{}
 		return true
 	})
 	if bfsErr != nil {
@@ -97,11 +87,7 @@ func TestFraudDetection_KHopTriangleLeiden(t *testing.T) {
 	}
 	// Every node inside cluster 0 must participate in at least one triangle.
 	for n := c0Start; n <= c0End; n++ {
-		id, idOK := a.Mapper().Lookup(n)
-		if !idOK {
-			t.Errorf("node %d not in mapper", n)
-			continue
-		}
+		id := graph.NodeID(n)
 		if int(id) >= len(perNode) || perNode[id] == 0 {
 			t.Errorf("node %d (cluster 0) has zero triangles", n)
 		}

@@ -29,6 +29,11 @@ type Stats[T any] struct {
 	n0 int64
 	b  int // histogram bucket count B, mirrored for the certified 1/B error term
 
+	// sampled reports that the bundle was built from a page sample of the
+	// store: MCV counts and histogram depths are estimates scaled to n0, not
+	// exact counts, and the NDV sketch is a lower bound (task 3443).
+	sampled bool
+
 	// dirty is Δ: the number of property writes to this (label, property) since
 	// the build, bumped O(1) on the write path. deletes counts the subset that
 	// removed or overwrote a value — the direction that makes NDV over-estimate,
@@ -46,19 +51,38 @@ type Input[T any] struct {
 	Generation uint64
 	LabelCount int64 // N0: the exact live count of the label at build time
 	Buckets    int   // the histogram target bucket count B
+	// Sampled reports that the estimators were built from a sample, so the
+	// MCV counts are scaled estimates rather than exact counts.
+	Sampled bool
 }
 
 // NewStats assembles a Stats from freshly-built estimators. The dirty and delete
 // counters start at zero.
 func NewStats[T any](in Input[T]) *Stats[T] {
 	return &Stats[T]{
-		NDV:   in.NDV,
-		MCV:   in.MCV,
-		hists: in.Histograms,
-		g0:    in.Generation,
-		n0:    in.LabelCount,
-		b:     in.Buckets,
+		NDV:     in.NDV,
+		MCV:     in.MCV,
+		hists:   in.Histograms,
+		g0:      in.Generation,
+		n0:      in.LabelCount,
+		b:       in.Buckets,
+		sampled: in.Sampled,
 	}
+}
+
+// Sampled reports whether the statistic was built from a page sample of the
+// store, so its MCV counts and histogram depths are scaled estimates rather
+// than exact counts, and its NDV a lower bound of the population's.
+func (s *Stats[T]) Sampled() bool { return s.sampled }
+
+// AsSampled returns a new Stats sharing s's immutable estimators and stamps,
+// marked [Stats.Sampled], with its dirty and delete counters at s's current
+// values. s is unchanged. It is called before the statistic is published.
+func (s *Stats[T]) AsSampled() *Stats[T] {
+	out := &Stats[T]{NDV: s.NDV, MCV: s.MCV, hists: s.hists, g0: s.g0, n0: s.n0, b: s.b, sampled: true}
+	out.dirty.Store(s.dirty.Load())
+	out.deletes.Store(s.deletes.Load())
+	return out
 }
 
 // Histogram returns the histogram for domain d and true when one exists.

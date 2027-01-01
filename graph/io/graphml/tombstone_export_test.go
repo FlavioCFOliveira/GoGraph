@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestGraphML_TombstonedNodeNotExported is the regression gate for the
@@ -21,7 +21,7 @@ import (
 func TestGraphML_TombstonedNodeNotExported(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	for _, n := range []string{"a", "b", "dead"} {
 		if err := g.AddNode(n); err != nil {
 			t.Fatalf("AddNode(%q): %v", n, err)
@@ -41,9 +41,7 @@ func TestGraphML_TombstonedNodeNotExported(t *testing.T) {
 	if err := g.SetNodeProperty("a", "name", lpg.StringValue("alpha")); err != nil {
 		t.Fatalf("SetNodeProperty(a): %v", err)
 	}
-	if err := g.RemoveNode("dead"); err != nil {
-		t.Fatalf("g.RemoveNode(\"dead\"): %v", err)
-	}
+	lpgtest.DetachDelete(t, g, "dead")
 
 	var buf bytes.Buffer
 	if err := graphml.WriteWithProps(&buf, g); err != nil {
@@ -67,19 +65,20 @@ func TestGraphML_TombstonedNodeNotExported(t *testing.T) {
 	}
 
 	imported, _, err := graphml.ReadWithProps(bytes.NewReader(buf.Bytes()))
+	lpgtest.Own(t, imported)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v", err)
 	}
-	if got, want := imported.LiveOrder(), g.LiveOrder(); got != want {
+	if got, want := lpgtest.Order(t, imported), lpgtest.Order(t, g); got != want {
 		t.Fatalf("LiveOrder after round trip = %d, want %d", got, want)
 	}
-	if _, ok := imported.AdjList().Mapper().Lookup("dead"); ok {
+	if _, ok := lpgtest.Project(t, imported).Lookup("dead"); ok {
 		t.Fatal("deleted node resurrected by export→import round trip")
 	}
-	if !imported.AdjList().HasEdge("a", "b") {
+	if !lpgtest.HasEdge(t, imported, "a", "b") {
 		t.Fatal("live edge (a)->(b) lost in round trip")
 	}
-	if imported.AdjList().HasEdge("a", "dead") || imported.AdjList().HasEdge("dead", "b") {
+	if lpgtest.HasEdge(t, imported, "a", "dead") || lpgtest.HasEdge(t, imported, "dead", "b") {
 		t.Fatal("incident edge of the deleted node resurrected by round trip")
 	}
 }
@@ -90,13 +89,11 @@ func TestGraphML_TombstonedNodeNotExported(t *testing.T) {
 func TestGraphML_DeleteThenRecreateExportsOnce(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	if err := g.AddNode("dead"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
-	if err := g.RemoveNode("dead"); err != nil {
-		t.Fatalf("g.RemoveNode(\"dead\"): %v", err)
-	}
+	lpgtest.DetachDelete(t, g, "dead")
 	if err := g.AddNode("dead"); err != nil {
 		t.Fatalf("re-AddNode: %v", err)
 	}
@@ -111,10 +108,11 @@ func TestGraphML_DeleteThenRecreateExportsOnce(t *testing.T) {
 	}
 
 	imported, _, err := graphml.ReadWithProps(bytes.NewReader(buf.Bytes()))
+	lpgtest.Own(t, imported)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v", err)
 	}
-	if got, want := imported.LiveOrder(), uint64(1); got != want {
+	if got, want := lpgtest.Order(t, imported), uint64(1); got != want {
 		t.Fatalf("LiveOrder after round trip = %d, want %d", got, want)
 	}
 }
@@ -126,7 +124,7 @@ func TestGraphML_DeleteThenRecreateExportsOnce(t *testing.T) {
 func TestGraphML_OnlyTombstonedNodesExportsEmptyGraph(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	for _, n := range []string{"x", "y"} {
 		if err := g.AddNode(n); err != nil {
 			t.Fatalf("AddNode(%q): %v", n, err)
@@ -135,12 +133,8 @@ func TestGraphML_OnlyTombstonedNodesExportsEmptyGraph(t *testing.T) {
 	if err := g.AddEdge("x", "y", 1); err != nil {
 		t.Fatalf("AddEdge: %v", err)
 	}
-	if err := g.RemoveNode("x"); err != nil {
-		t.Fatalf("g.RemoveNode(\"x\"): %v", err)
-	}
-	if err := g.RemoveNode("y"); err != nil {
-		t.Fatalf("g.RemoveNode(\"y\"): %v", err)
-	}
+	lpgtest.DetachDelete(t, g, "x")
+	lpgtest.DetachDelete(t, g, "y")
 
 	var buf bytes.Buffer
 	if err := graphml.WriteWithProps(&buf, g); err != nil {
@@ -152,10 +146,11 @@ func TestGraphML_OnlyTombstonedNodesExportsEmptyGraph(t *testing.T) {
 	}
 
 	imported, edges, err := graphml.ReadWithProps(bytes.NewReader(buf.Bytes()))
+	lpgtest.Own(t, imported)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v", err)
 	}
-	if got := imported.LiveOrder(); got != 0 {
+	if got := lpgtest.Order(t, imported); got != 0 {
 		t.Fatalf("LiveOrder after round trip = %d, want 0", got)
 	}
 	if edges != 0 {

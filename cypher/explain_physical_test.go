@@ -8,15 +8,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // seedPeople builds a graph of n :P nodes whose age cycles over buckets, which is
 // the shape that makes an equi-join on age worth substituting a hash join for.
 func seedPeople(t *testing.T, n, buckets int) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	for i := 0; i < n; i++ {
 		r, err := eng.RunInTx(context.Background(),
@@ -45,6 +44,9 @@ func seedPeople(t *testing.T, n, buckets int) *Engine {
 // planner increments, and requires the rendering to agree with it.
 func TestExplainPhysical_AgreesWithRuntimeCounters(t *testing.T) {
 	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 
 	t.Run("hash join substitution is rendered as a join, never as a product", func(t *testing.T) {
 		t.Parallel()

@@ -34,9 +34,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const (
@@ -135,7 +134,7 @@ func runWalkReentryStress(t *testing.T, read func() error, write func(i int) (do
 // every walked node costs the re-entering callbacks their full set of lookups.
 func reentry2897Graph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range n {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -159,65 +158,6 @@ func internFresh(g *lpg.Graph[string, float64], limit int) func(i int) (bool, er
 			return true, nil
 		}
 		return false, g.AddNode(fmt.Sprintf("w%d", i))
-	}
-}
-
-// TestMutatorWalkNodeIDs_CallbackMayReenterMapper drives WalkNodeIDs on both
-// mutator adapters with the callback shape its consumers use: resolve the id
-// back to its key, and the key back to its id (merge_search.go and
-// create_node.go seedGlobalNodeCounter).
-func TestMutatorWalkNodeIDs_CallbackMayReenterMapper(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name string
-		mk   func(g *lpg.Graph[string, float64]) interface {
-			WalkNodeIDs(func(graph.NodeID) bool)
-			ResolveNodeLabel(graph.NodeID) (string, bool)
-			ResolveNodeID(string) (graph.NodeID, bool)
-		}
-	}{
-		{"lpgMutatorAdapter", func(g *lpg.Graph[string, float64]) interface {
-			WalkNodeIDs(func(graph.NodeID) bool)
-			ResolveNodeLabel(graph.NodeID) (string, bool)
-			ResolveNodeID(string) (graph.NodeID, bool)
-		} {
-			return &lpgMutatorAdapter{g: g}
-		}},
-		{"walMutatorAdapter", func(g *lpg.Graph[string, float64]) interface {
-			WalkNodeIDs(func(graph.NodeID) bool)
-			ResolveNodeLabel(graph.NodeID) (string, bool)
-			ResolveNodeID(string) (graph.NodeID, bool)
-		} {
-			return &walMutatorAdapter{g: g}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g := reentry2897Graph(t, 4096)
-			m := tc.mk(g)
-			runWalkReentryStress(t, func() error {
-				var err error
-				visited := 0
-				m.WalkNodeIDs(func(id graph.NodeID) bool {
-					key, ok := m.ResolveNodeLabel(id)
-					if !ok {
-						err = fmt.Errorf("walked id %d does not resolve", id)
-						return false
-					}
-					back, ok := m.ResolveNodeID(key)
-					if !ok || back != id {
-						err = fmt.Errorf("key %q of id %d resolves to %d (ok=%v)", key, id, back, ok)
-						return false
-					}
-					visited++
-					return true
-				})
-				if err == nil && visited < 4096 {
-					err = fmt.Errorf("walk visited %d nodes, want at least 4096", visited)
-				}
-				return err
-			}, internFresh(g, 400_000))
-		})
 	}
 }
 

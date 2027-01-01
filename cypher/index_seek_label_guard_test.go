@@ -23,8 +23,7 @@ package cypher_test
 // assumption that membership in a label-scoped index implies the label. An index is
 // a CANDIDATE source and over-reports: removing a label leaves the node's entries in
 // that label's property indexes behind. The label SCAN never had this problem
-// because it resolves through lpg's snapshot-aware LabelBitmapAsOf, which filters
-// the over-reporting bitmap; the seek bypassed that path entirely.
+// because it resolved through the graph's labels at the snapshot; the seek bypassed that path entirely.
 //
 // So the seek now carries a residual per-candidate label check, and a rewrite that
 // cannot obtain one DECLINES rather than emitting candidates it cannot qualify.
@@ -34,6 +33,7 @@ import "testing"
 // TestIndexSeek_LabelGuard_CommittedRemovalIsRespected is the reproduction. It fails
 // against the pre-fix build with `count = 1` and a self-contradictory row.
 func TestIndexSeek_LabelGuard_CommittedRemovalIsRespected(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, uniqueSetup...)
 	t1, t2 := beginTwo(t, ctx, eng)
 
@@ -92,6 +92,7 @@ func TestIndexSeek_LabelGuard_CommittedRemovalIsRespected(t *testing.T) {
 //
 // Before the fix this returned one row whose labels(n) was the EMPTY LIST.
 func TestIndexSeek_LabelGuard_RowIsSelfConsistent(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, uniqueSetup...)
 	t1, t2 := beginTwo(t, ctx, eng)
 	if err := execInTx(t1, `MATCH (b:Person {k:'b'}) REMOVE b:Person`); err != nil {
@@ -129,6 +130,7 @@ func TestIndexSeek_LabelGuard_RowIsSelfConsistent(t *testing.T) {
 // Without it, "no wrong answers" would be satisfied by a fix that stopped using the
 // index at all — or worse, by one that dropped correct rows.
 func TestIndexSeek_LabelGuard_StillSeeksWhenSound(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Person {k:'a', email:'a@x'})`,

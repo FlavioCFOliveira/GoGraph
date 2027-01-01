@@ -6,8 +6,6 @@ package cypher
 // cypher/exec/shortest_path_elem.go.
 
 import (
-	"strings"
-
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 )
 
@@ -17,7 +15,8 @@ import (
 type elemPredicateSplit struct {
 	// node holds the `all/none(x IN nodes(p) WHERE φ(x))` conjuncts.
 	node ast.Expression
-	// rel holds the `all/none(x IN relationships(p) WHERE φ(x))` conjuncts.
+	// rel holds the `all/none(x IN relationships(p) WHERE φ(x))` conjuncts, and those
+	// over the relationship-list variable, which is the same list.
 	rel ast.Expression
 	// rest holds every other conjunct, evaluated on the whole path.
 	rest ast.Expression
@@ -33,8 +32,8 @@ type elemPredicateSplit struct {
 // or empty), into per-element and whole-path conjuncts.
 //
 // A conjunct is per-element when it is `all(x IN nodes(p) WHERE φ)`,
-// `none(x IN nodes(p) WHERE φ)`, or the same over relationships(p), with p the
-// path variable itself, and φ is element-local: it references neither the path
+// `none(x IN nodes(p) WHERE φ)`, or the same over relationships(p) or relVar, with p
+// the path variable itself, and φ is element-local: it references neither the path
 // variable nor the relationship-list variable, and is built only from
 // expression forms whose variable references are fully visible (no
 // subquery, pattern, comprehension or reduce) and from deterministic,
@@ -89,10 +88,10 @@ const (
 // [splitShortestPathElemPredicates].
 func elemConjunctKind(c ast.Expression, pathVar, relVar string) elemKind {
 	fn, ok := c.(*ast.FunctionInvocation)
-	if !ok || len(fn.Namespace) != 0 || len(fn.Args) != 1 || fn.Distinct {
+	if !ok || len(fn.Args) != 1 || fn.Distinct {
 		return elemKindNone
 	}
-	if name := strings.ToLower(fn.Name); name != "all" && name != "none" {
+	if name := fn.Builtin(); name != "all" && name != "none" {
 		return elemKindNone
 	}
 	lc, ok := fn.Args[0].(*ast.ListComprehension)
@@ -102,15 +101,18 @@ func elemConjunctKind(c ast.Expression, pathVar, relVar string) elemKind {
 	if lc.Variable == "" || lc.Variable == pathVar || (relVar != "" && lc.Variable == relVar) {
 		return elemKindNone
 	}
+	if v, isVar := lc.Source.(*ast.Variable); isVar && relVar != "" && v.Name == relVar && elemLocal(lc.Predicate, pathVar, relVar) {
+		return elemKindRel
+	}
 	src, ok := lc.Source.(*ast.FunctionInvocation)
-	if !ok || len(src.Namespace) != 0 || len(src.Args) != 1 || src.Distinct {
+	if !ok || len(src.Args) != 1 || src.Distinct {
 		return elemKindNone
 	}
 	if v, vok := src.Args[0].(*ast.Variable); !vok || v.Name != pathVar {
 		return elemKindNone
 	}
 	var kind elemKind
-	switch strings.ToLower(src.Name) {
+	switch src.Builtin() {
 	case "nodes":
 		kind = elemKindNode
 	case "relationships":
@@ -155,7 +157,7 @@ func elemExprOK(e ast.Expression, varOK func(string) bool) bool {
 	case *ast.UnaryOp:
 		return elemExprOK(n.Operand, varOK)
 	case *ast.FunctionInvocation:
-		if len(n.Namespace) != 0 || n.Distinct || n.CountStar || !elemDeterministicFunc(n.Name) {
+		if len(n.Namespace) != 0 || n.Distinct || n.CountStar || !elemDeterministicFunc(n) {
 			return false
 		}
 		for _, a := range n.Args {
@@ -190,14 +192,17 @@ func elemExprOK(e ast.Expression, varOK func(string) bool) bool {
 	return false
 }
 
-// elemDeterministicFunc reports whether a built-in function may appear in an
+// elemDeterministicFunc reports whether a function call may appear in an
 // element-local φ. The pruned search evaluates φ once per element and input
 // row, whereas the whole-path search evaluates it once per element per
 // candidate path; the two agree only for a function whose result depends on
 // its arguments alone. Aggregates are rejected by the caller's flags and are
 // invalid in WHERE anyway.
-func elemDeterministicFunc(name string) bool {
-	switch strings.ToLower(name) {
+func elemDeterministicFunc(fn *ast.FunctionInvocation) bool {
+	if fn.Volatile {
+		return false
+	}
+	switch fn.Builtin() {
 	case "rand", "randomuuid":
 		return false
 	}

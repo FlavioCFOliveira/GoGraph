@@ -4,12 +4,14 @@ package lpg
 //
 // # What a session is, and why the module needs the concept at all
 //
-// Until this file, GoGraph had transactions and no sessions. That was enough while
-// a commit became visible before it was acknowledged — but the commit frontier is
-// CONTIGUOUS, so a commit at instant T stays invisible while any earlier allocated
-// timestamp is still in flight, and [Graph.ApplyVersioned] returns before T
-// publishes. The caller is then told its write committed and its very next
-// transaction can start BELOW T.
+// Since rmp #4148 no commit is acknowledged before it is visible, so a caller sees its own commits,
+// and those it was told of, without a session. A Session keeps that promise by name for one caller,
+// also for a commit of which it learned only through [Session.Observe]. What follows is why it was
+// made.
+//
+// The commit frontier is CONTIGUOUS, so a commit at instant T stays invisible while any earlier
+// allocated timestamp is still in flight, and a commit used to return before T was visible. Its caller
+// was then told that its write committed, and its very next transaction could start BELOW T.
 //
 // Two symptoms were measured at the sprint-334 head, with twelve writers on
 // DISJOINT keys — no contention by construction:
@@ -28,26 +30,11 @@ package lpg
 // is a property of a CLIENT's sequence of operations and there is nothing else for it
 // to be a property of.
 //
-// # Where the wait lives, and what it does not cost
-//
-// PostgreSQL and Memgraph both publish a commit before returning from it, so their
-// committer waits. GoGraph does not: that wait is on every earlier in-flight commit,
-// which is the convoy rmp #2302 and rmp #2193 removed to make writes scale. Instead
-// the session carries its commit instant as a FLOOR and its NEXT operation waits for
-// the frontier to reach it ([mvcc.Clock.AwaitVisible]).
-//
-//   - a writer that does not immediately read never waits at all;
-//   - a session whose commit is already visible pays one atomic load;
-//   - the snapshot is still taken at a contiguous frontier point, so it can never
-//     observe a state no serial order produced. A snapshot pinned ABOVE the frontier
-//     could, which is why the floor is a wait and not an assignment.
-//
 // # The guarantee, stated
 //
 // Within one Session, every operation observes every commit that Session has already
-// made. Across two Sessions nothing is promised beyond snapshot isolation, which is
-// the same contract a connection gives in any client-server database — and the
-// reason the type is exported rather than hidden.
+// made. Across two Sessions, and without one, every operation observes every commit that was
+// acknowledged before it began.
 //
 // A Session is NOT a transaction. It holds no locks, pins no versions, and costs
 // nothing to keep open.
@@ -90,6 +77,15 @@ func (s *Session[N, W]) Graph() *Graph[N, W] { return s.g }
 // the guarantee forward, and so a test can assert what a session pinned.
 func (s *Session[N, W]) Floor() uint64 { return s.floor.Load() }
 
+// Observe records that this session committed at ts through a path that does not
+// record it itself — a storage backend's own write transaction (the paged engine's
+// Cypher write path, sprint 382 task 3450) — so its next operation waits for ts to
+// become visible. A ts of zero (nothing committed) is ignored. It never moves the
+// floor backwards.
+//
+// Safe for concurrent use.
+func (s *Session[N, W]) Observe(ts uint64) { s.observe(ts) }
+
 // observe records that this session committed at ts, so its next operation waits for
 // ts to become visible. It never moves the floor backwards.
 func (s *Session[N, W]) observe(ts uint64) {
@@ -103,10 +99,18 @@ func (s *Session[N, W]) observe(ts uint64) {
 
 // await blocks until this session's own commits are visible, or ctx finishes.
 func (s *Session[N, W]) await(ctx context.Context) error {
-	if !s.g.mvccArmed {
+	floor := s.floor.Load()
+	if floor == 0 {
 		return nil
 	}
-	return s.g.mvccClock.AwaitVisible(ctx, s.floor.Load())
+	// The backend's frontier first: a store-backed graph keeps an armed
+	// in-memory clock that its commits never advance (the paged engine
+	// publishes on its own clock), so waiting on that clock would block the
+	// session's next operation forever (rmp #3490).
+	if bf, ok := s.g.backend.(BackendFrontier); ok {
+		return bf.AwaitVisible(ctx, floor)
+	}
+	return nil
 }
 
 // Await blocks until the visible frontier has reached this session's floor, so a
@@ -170,8 +174,8 @@ func (s *Session[N, W]) ApplyVersioned(fn func(WriteTx) error) error {
 	return s.ApplyVersionedCtx(context.Background(), fn)
 }
 
-// ApplyVersionedCtx is [Session.ApplyVersioned] with both the frontier wait and the
-// barrier acquisition bounded by ctx.
+// ApplyVersionedCtx is [Session.ApplyVersioned] with the frontier wait, the
+// opening and the commit of the transaction bounded by ctx.
 //
 // Safe for concurrent use; each goroutine should use its own session.
 func (s *Session[N, W]) ApplyVersionedCtx(ctx context.Context, fn func(WriteTx) error) error {
@@ -179,12 +183,9 @@ func (s *Session[N, W]) ApplyVersionedCtx(ctx context.Context, fn func(WriteTx) 
 		return err
 	}
 	ts, err := s.g.applyVersionedInstant(ctx, fn)
-	// Observed BEFORE the error is returned, and unconditionally. A transaction whose
-	// closure returned an error still PUBLISHES at the lpg layer — that is the
-	// rolled-back-statement path, where the undo log has physically restored the
-	// stored value and the chain nets out (see [Graph.endWrite]). Its instant is a
-	// real published instant, so a session that skipped it would be free to start its
-	// next operation below a commit it made.
+	// Observed before the error is returned. ts is zero when the transaction
+	// committed nothing (fn failed, it was abandoned, or the commit failed),
+	// and observe never moves the floor backwards.
 	s.observe(ts)
 	return err
 }

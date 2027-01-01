@@ -19,14 +19,26 @@
 //     optional per-statement limit, reserves from the Pool only what exceeds its
 //     current reservation, and returns everything when it closes.
 //   - [Local] is one operator, or one worker of a parallel operator. It counts in
-//     plain integers and draws from its Stmt in CHUNKS — 256 KiB, doubling to
-//     8 MiB — so no shared atomic is touched per row. Its first [LocalSlack] bytes
-//     are not reported at all, so an operator that stays small (a point lookup's
-//     result, a one-group aggregation) never touches the Stmt or the Pool.
+//     plain integers and draws from its Stmt in CHUNKS, so no shared atomic is
+//     touched per row. Its first [LocalSlack] bytes are not reported at all, so an
+//     operator that stays small (a point lookup's result, a one-group aggregation)
+//     never touches the Stmt or the Pool. The first chunk is what the Local then
+//     holds; every later one doubles the grant, up to 8 MiB at a time. A statement
+//     of thousands of small operators is so charged for what they hold, not for a
+//     chunk each (rmp #4008).
 //
 // The design follows Neo4j's LocalMemoryTracker / MemoryPoolImpl split (insight
 // only: GPLv3) and ClickHouse's untracked-memory batching
 // (src/Common/CurrentMemoryTracker.cpp, max_untracked_memory).
+//
+// # Budget
+//
+// A store with a page cache wraps its Pool in a [Budget] (sprint 382 D17a): the
+// page cache's bytes are reserved once at open, and the shared remainder bounds
+// the Pool, which RAM-metadata structures also draw from through their
+// [Account]s. Statements see no difference. [Budget.Publish] exports the
+// per-consumer usage and refusals as memtrack.budget.* metrics; refusals are
+// counted with atomics on the refusal path only.
 //
 // # Growth never waits
 //
@@ -39,8 +51,8 @@
 // # Precision
 //
 // The bound is approximate by design: each Local may hold up to [LocalSlack]
-// unreported bytes and up to one chunk of granted-but-unused bytes. Both are
-// bounded per Local, so the overshoot of a Pool is bounded by
+// unreported bytes and, as granted but unused, as much as it holds, up to MaxChunk.
+// Both are bounded per Local, so the overshoot of a Pool is bounded by
 // (LocalSlack + MaxChunk) per live Local.
 package memtrack
 
@@ -65,9 +77,6 @@ var ErrPoolExhausted = errors.New("cypher: memory pool exhausted")
 var ErrStatementExceeded = errors.New("cypher: statement memory limit exceeded")
 
 const (
-	// MinChunk is the first grant a Local draws from its Stmt once it outgrows
-	// LocalSlack.
-	MinChunk int64 = 256 << 10
 	// MaxChunk caps the doubling of a Local's grants.
 	MaxChunk int64 = 8 << 20
 	// LocalSlack is the number of bytes a Local counts without reporting them.
@@ -88,6 +97,10 @@ type Pool struct {
 	_    [56]byte // keep used alone on its cache line
 
 	limit int64 // > 0 enforced; <= 0 tracks without refusing
+
+	// refused counts statement reservations refused with ErrPoolExhausted (at
+	// admission or during execution); touched only on the refusal path.
+	refused atomic.Uint64
 
 	waiting atomic.Int64 // len(queue), read without mu on the release path
 	mu      sync.Mutex
@@ -118,6 +131,12 @@ func (p *Pool) Used() int64 { return p.used.Load() }
 
 // Waiting returns the number of statements queued for admission.
 func (p *Pool) Waiting() int64 { return p.waiting.Load() }
+
+// Refused returns the number of statement reservations refused with
+// [ErrPoolExhausted] since NewPool: admissions refused at once or after their
+// wait, and grabs refused during execution. Metadata [Account] refusals are
+// counted by their account, not here.
+func (p *Pool) Refused() uint64 { return p.refused.Load() }
 
 // tryReserve adds n to used when the result stays within the limit, or
 // unconditionally when the Pool only tracks.
@@ -280,6 +299,9 @@ func (p *Pool) Begin(ctx context.Context, reserve int64, wait time.Duration, stm
 		}
 		start := time.Now()
 		if err := p.admit(ctx, reserve, wait); err != nil {
+			if errors.Is(err, ErrPoolExhausted) {
+				p.refused.Add(1)
+			}
 			return ctx, nil, err
 		}
 		waited = time.Since(start)
@@ -324,6 +346,29 @@ type Stmt struct {
 func (s *Stmt) grab(need, chunk int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	got, err := s.grabLocked(need, chunk)
+	if err != nil {
+		if errors.Is(err, ErrPoolExhausted) {
+			s.pool.refused.Add(1)
+		}
+		if s.refused == nil {
+			s.refused = err
+		}
+	}
+	return got, err
+}
+
+// tryGrab grants need bytes and reports whether it did. A refusal leaves no trace: it is of
+// memory that the statement goes on without.
+func (s *Stmt) tryGrab(need int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.grabLocked(need, need)
+	return err == nil
+}
+
+// grabLocked is grab without the record of a refusal. The caller holds s.mu.
+func (s *Stmt) grabLocked(need, chunk int64) (int64, error) {
 	if s.closed {
 		// A statement that has finished no longer accounts; nothing is reserved
 		// on its behalf, so nothing can leak.
@@ -353,14 +398,10 @@ func (s *Stmt) grab(need, chunk int64) (int64, error) {
 		s.peak = max(s.peak, nu)
 		return amt, nil
 	}
-	err := ErrStatementExceeded
 	if poolShort && (s.limit <= 0 || s.used+need <= s.limit) {
-		err = ErrPoolExhausted
+		return 0, ErrPoolExhausted
 	}
-	if s.refused == nil {
-		s.refused = err
-	}
-	return 0, err
+	return 0, ErrStatementExceeded
 }
 
 // giveBack returns n granted bytes, and to the Pool whatever the statement no
@@ -475,9 +516,10 @@ func (l *Local) draw() error {
 		return nil
 	}
 	need := l.used - l.granted
-	// Chunks run 256 KiB, 512 KiB, 1 MiB, … up to MaxChunk: each one is the grant
-	// so far plus MinChunk, so the grant doubles without a field of its own.
-	chunk := max(min(l.granted+MinChunk, MaxChunk), need)
+	// The first chunk is need, more than LocalSlack; each later one is the grant so
+	// far, up to MaxChunk. The draws grow with the logarithm of the bytes, then with
+	// their number divided by MaxChunk.
+	chunk := max(min(l.granted, MaxChunk), need)
 	got, err := l.s.grab(need, chunk)
 	if err != nil {
 		return err
@@ -487,9 +529,41 @@ func (l *Local) draw() error {
 	return nil
 }
 
+// TryGrow is [Local.Grow] for memory that the owner can do without: a refusal reports false,
+// charges nothing, and is no refusal of the statement.
+func (l *Local) TryGrow(n int64) bool {
+	if l.used+n > l.limit && l.s != nil {
+		need := l.used + n - l.granted
+		if !l.s.tryGrab(need) {
+			return false
+		}
+		l.granted += need
+		l.limit = l.granted
+	}
+	l.used += n
+	return true
+}
+
+// StatementLimit returns the limit of the statement the Local is bound to, 0 for none.
+func (l *Local) StatementLimit() int64 {
+	if l.s == nil {
+		return 0
+	}
+	return l.s.limit
+}
+
 // Shrink records that the owner released n bytes. The grant is kept for reuse
 // until [Local.Close].
 func (l *Local) Shrink(n int64) { l.used -= n }
+
+// Trim returns to the statement what the Local was granted and does not use.
+func (l *Local) Trim() {
+	if n := l.granted - max(l.used, 0); l.s != nil && n > 0 {
+		l.s.giveBack(n)
+		l.granted -= n
+		l.limit = max(l.granted, LocalSlack)
+	}
+}
 
 // Close returns the Local's grant to its statement and zeroes its count. The
 // Local stays bound and may grow again.

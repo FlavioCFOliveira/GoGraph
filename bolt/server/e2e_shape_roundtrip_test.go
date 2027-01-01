@@ -38,7 +38,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
@@ -50,7 +50,7 @@ import (
 // t.Cleanup.
 func newShapeRoundtripDriver(t *testing.T) neo4j.DriverWithContext {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	addr := startTestServerWithEngine(t, eng, server.Options{ConnTimeout: 10 * time.Second})
 
@@ -117,11 +117,12 @@ func testShapeRoundtrip(
 
 	cfg := adjlist.Config{}
 	g, err := tc.shape.Build(cfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("shape.Build: %v", err)
 	}
 
-	adj := g.AdjList()
+	adj := lpgtest.Project(t, g)
 	wantNodes := adj.Order()
 	// Storage is a directed multigraph: every arc a shape's Build inserts is
 	// one stored relationship, and no arc is mirrored. Neighbours yields every
@@ -129,16 +130,12 @@ func testShapeRoundtrip(
 	// relationships the Cypher CREATE below emits.
 	var arcCount uint64
 
-	// Collect all node integers (internal IDs resolve via mapper).
-	maxID := uint64(adj.MaxNodeID())
+	// Collect all node integers in ascending store-id order.
 	nodes := make([]int, 0, wantNodes)
-	for id := uint64(0); id <= maxID; id++ {
-		v, ok := adj.Mapper().Resolve(graph.NodeID(id))
-		if !ok {
-			continue
-		}
+	adj.Walk(func(_ graph.NodeID, v int) bool {
 		nodes = append(nodes, v)
-	}
+		return true
+	})
 
 	// Build a stable index: node integer → 0-based position for variable naming.
 	nodeIdx := make(map[int]int, len(nodes))

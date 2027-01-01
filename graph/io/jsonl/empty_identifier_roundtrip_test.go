@@ -7,6 +7,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestJSONL_EmptyIdentifierRoundtrip is the regression guard for rmp #2043.
@@ -83,7 +84,7 @@ func TestJSONL_EmptyIdentifierRoundtrip(t *testing.T) {
 	// A property whose key is the empty string round-trips with its value.
 	t.Run("empty_property_key", func(t *testing.T) {
 		t.Parallel()
-		g := lpg.New[string, int64](adjlist.Config{})
+		g := lpgtest.StringInt64(t)
 		if err := g.AddNode("n"); err != nil {
 			t.Fatalf("AddNode(n): %v", err)
 		}
@@ -100,7 +101,8 @@ func TestJSONL_EmptyIdentifierRoundtrip(t *testing.T) {
 			t.Fatalf("empty property key not serialised as present empty value:\n%s", out)
 		}
 
-		h, _, err := jsonl.ReadWithProps(strings.NewReader(out), adjlist.Config{})
+		h, _, err := jsonl.ReadWithProps(strings.NewReader(out), lpg.Config{})
+		lpgtest.Own(t, h)
 		if err != nil {
 			t.Fatalf("ReadWithProps: %v", err)
 		}

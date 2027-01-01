@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -14,10 +14,11 @@ import (
 // the parallel pull path, which reads the in-edge structure of the CSR.
 func BenchmarkPageRank_PowerLaw50KSymmetric(b *testing.B) {
 	g, err := shapegen.BarabasiAlbert(50000, 8, 7).Build(adjlist.Config{})
+	lpgtest.Own(b, g)
 	if err != nil {
 		b.Fatalf("BarabasiAlbert.Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(b, g).BuildSymmetric()
 	opts := PageRankOptions{Damping: 0.85, MaxIterations: 30, Tolerance: 1e-6}
 	b.ReportAllocs()
 	b.ResetTimer()

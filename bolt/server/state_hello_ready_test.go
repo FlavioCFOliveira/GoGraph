@@ -5,8 +5,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 )
@@ -54,7 +53,7 @@ func TestHelloReady_BothOutcomes(t *testing.T) {
 
 	t.Run("failure_wrong_credentials_to_failed", func(t *testing.T) {
 		t.Parallel()
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		eng := cypher.NewEngine(g)
 		auth := BasicAuthHandler{
 			Validate: func(_, _ string) error { return ErrAuthFailed },
@@ -108,8 +107,8 @@ func TestHelloReady_BothOutcomes(t *testing.T) {
 		if _, ok := msgs[0].(*proto.Failure); !ok {
 			t.Fatalf("expected *proto.Failure, got %T", msgs[0])
 		}
-		if sess.state != StateFailed {
-			t.Fatalf("state after illegal HELLO: got %v, want FAILED", sess.state)
+		if sess.state != StateDefunct {
+			t.Fatalf("state after illegal HELLO: got %v, want DEFUNCT (protocol error, rmp #3717)", sess.state)
 		}
 	})
 }

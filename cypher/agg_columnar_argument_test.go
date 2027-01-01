@@ -34,13 +34,23 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runAggRows runs query and returns one line per result row listing every column in
 // cols, sorted so row order is irrelevant.
 func runAggRows(t *testing.T, g *lpg.Graph[string, float64], query string, cols ...string) []string {
+	t.Helper()
+	out, err := tryAggRows(t, g, query, cols...)
+	if err != nil {
+		t.Fatalf("Err(%q): %v", query, err)
+	}
+	return out
+}
+
+// tryAggRows is [runAggRows] that returns the error the rows end with.
+func tryAggRows(t *testing.T, g *lpg.Graph[string, float64], query string, cols ...string) (out []string, _ error) {
 	t.Helper()
 	eng := cypher.NewEngine(g)
 	res, err := eng.Run(context.Background(), query, nil)
@@ -48,7 +58,6 @@ func runAggRows(t *testing.T, g *lpg.Graph[string, float64], query string, cols 
 		t.Fatalf("Run(%q): %v", query, err)
 	}
 	defer res.Close()
-	var out []string
 	for res.Next() {
 		rec := res.Record()
 		line := ""
@@ -57,16 +66,13 @@ func runAggRows(t *testing.T, g *lpg.Graph[string, float64], query string, cols 
 		}
 		out = append(out, line)
 	}
-	if err := res.Err(); err != nil {
-		t.Fatalf("Err(%q): %v", query, err)
-	}
 	sort.Strings(out)
-	return out
+	return out, res.Err()
 }
 
 // assertArgColumnarMatchesFallback asserts that an aggregation whose argument is the
-// bare property `n.<prop>` (the columnar-eligible shape) returns exactly what the
-// same aggregation returns with the argument wrapped in coalesce(x, x) — an exact
+// bare property `n.<prop>` (the columnar-eligible shape) returns exactly the rows or
+// the error that the same aggregation returns with the argument wrapped in coalesce(x, x) — an exact
 // identity that forces the whole aggregation onto the boxed row path.
 //
 // aggTemplate must contain exactly one %s placeholder for the argument expression,
@@ -80,13 +86,13 @@ func assertArgColumnarMatchesFallback(
 ) []string {
 	t.Helper()
 	arg := "n." + prop
-	columnar := runAggRows(t, g,
+	columnar, columnarErr := tryAggRows(t, g,
 		"MATCH (n) RETURN "+groupClause+fmt.Sprintf(aggTemplate, arg), cols...)
-	fallback := runAggRows(t, g,
+	fallback, fallbackErr := tryAggRows(t, g,
 		"MATCH (n) RETURN "+groupClause+fmt.Sprintf(aggTemplate, "coalesce("+arg+", "+arg+")"), cols...)
-	if fmt.Sprint(columnar) != fmt.Sprint(fallback) {
-		t.Fatalf("columnar != row fallback for %q\n  columnar: %v\n  fallback: %v",
-			fmt.Sprintf(aggTemplate, arg), columnar, fallback)
+	if fmt.Sprint(columnar, columnarErr) != fmt.Sprint(fallback, fallbackErr) {
+		t.Fatalf("columnar != row fallback for %q\n  columnar: %v, error %v\n  fallback: %v, error %v",
+			fmt.Sprintf(aggTemplate, arg), columnar, columnarErr, fallback, fallbackErr)
 	}
 	return columnar
 }
@@ -105,7 +111,7 @@ func absent() *lpg.PropertyValue { return nil }
 // node, which is how the NULL-argument branch is exercised.
 func gArg(t *testing.T, groups int, vals ...*lpg.PropertyValue) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i, v := range vals {
 		k := fmt.Sprintf("n%03d", i)
 		if err := g.AddNode(k); err != nil {
@@ -319,7 +325,7 @@ func indexOf(s, sub string) int {
 func TestColumnarAggArgument_CrossBatchTypeChange(t *testing.T) {
 	t.Parallel()
 	const per = 4200 // > DefaultChunkCapacity (4096), so at least two batches
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < per; i++ {
 		k := fmt.Sprintf("i%05d", i)
 		if err := g.AddNode(k); err != nil {
@@ -332,7 +338,7 @@ func TestColumnarAggArgument_CrossBatchTypeChange(t *testing.T) {
 			t.Fatalf("SetNodeProperty v: %v", err)
 		}
 	}
-	for i := 0; i < per; i++ {
+	for i := 0; i < 100; i++ { // all of them in the second batch
 		k := fmt.Sprintf("f%05d", i)
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -359,7 +365,7 @@ func TestColumnarAggArgument_CrossBatchTypeChange(t *testing.T) {
 // rather than merely taken.
 func TestColumnarAggArgument_RelationshipPropertyArgument(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 4; i++ {
 		if err := g.AddNode(fmt.Sprintf("n%d", i)); err != nil {
 			t.Fatalf("AddNode: %v", err)

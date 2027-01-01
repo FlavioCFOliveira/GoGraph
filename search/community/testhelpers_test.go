@@ -4,8 +4,8 @@ import (
 	"math"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // nmi computes the Normalised Mutual Information between two
@@ -75,12 +75,12 @@ func nmi(labels1, labels2 []int, k1, k2 int) float64 {
 // PlantedPartition or LFR graph and returns a NodeID-indexed slice
 // aligned with the CSR's MaxNodeID(). Slots that carry no mapping
 // (ghost NodeIDs created by shard packing) remain -1.
-func groundTruth(g *lpg.Graph[int, int64], a *adjlist.AdjList[int, int64], n int) []int {
+func groundTruth(g *lpg.Graph[int, int64], a *lpgtest.Projection[int, int64], n int) []int {
 	gt := make([]int, n)
 	for i := range gt {
 		gt[i] = -1
 	}
-	a.Mapper().Walk(func(id graph.NodeID, key int) bool {
+	a.Walk(func(id graph.NodeID, key int) bool {
 		prop, ok := g.GetNodeProperty(key, "block_id")
 		if ok {
 			v, ok2 := prop.Int64()

@@ -30,8 +30,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // memoQueries covers the three call sites that consult the memo and the gates
@@ -76,7 +76,7 @@ func planCacheKeyFor(q string) string {
 
 func buildMemoGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	seed := NewEngine(g)
 	runWrite(t, seed, `CREATE (a:Person {name:'a', age: 41, nick:'ax'}),
 	                         (b:Person {name:'b', age: 22}),
@@ -98,6 +98,7 @@ func buildMemoGraph(t *testing.T) *lpg.Graph[string, float64] {
 // analysed expressions is identical every time, so the table is COMPLETE after the
 // first execution and no later execution may miss.
 func TestNodeScalarUseMemoIsConsulted(t *testing.T) {
+	t.Parallel()
 	g := buildMemoGraph(t)
 
 	for _, q := range memoQueries {
@@ -143,6 +144,7 @@ func TestNodeScalarUseMemoIsConsulted(t *testing.T) {
 // what the unmemoised code would have produced, and that no consumer wrote to it.
 // Either failure shows up as the same inequality.
 func TestNodeScalarUseMemoValueIsNotMutated(t *testing.T) {
+	t.Parallel()
 	g := buildMemoGraph(t)
 
 	for _, q := range memoQueries {
@@ -184,6 +186,7 @@ func TestNodeScalarUseMemoValueIsNotMutated(t *testing.T) {
 // bailout=false. Without this the two tests could pass while the bailout state —
 // the one the nulling call sites gate on — was never memoised at all.
 func TestNodeScalarUseMemoObservesBothBailoutStates(t *testing.T) {
+	t.Parallel()
 	g := buildMemoGraph(t)
 
 	seen := map[bool]string{}
@@ -234,6 +237,7 @@ func TestNodeScalarUseMemoObservesBothBailoutStates(t *testing.T) {
 // #2390 made that shape's residual stable, so it stopped exercising synthesis and
 // the test was retargeted rather than left to pass vacuously.
 func TestNodeScalarUseMemoIsBoundedForSynthesisedPredicates(t *testing.T) {
+	t.Parallel()
 	g := seedHubGraph(t)
 	// The far-endpoint label push (rmp #3333) absorbs the swap's synthesised
 	// label Selection into the mirror Expand, so the analyser would never see it;
@@ -284,6 +288,7 @@ func TestNodeScalarUseMemoIsBoundedForSynthesisedPredicates(t *testing.T) {
 // re-checks the shared value against a fresh analysis in case a concurrent
 // double-compute stored a divergent one.
 func TestNodeScalarUseMemoConcurrentExecutions(t *testing.T) {
+	t.Parallel()
 	g := buildMemoGraph(t)
 	e := NewEngine(g)
 	const q = `MATCH (n:Person) WHERE n.age > 10 AND n.nick IS NULL RETURN n.name AS name`
@@ -334,6 +339,7 @@ func TestNodeScalarUseMemoConcurrentExecutions(t *testing.T) {
 // analyses correctly rather than silently skipping the analysis. A nil memo must
 // mean "compute it", never "there is nothing to compute".
 func TestNodeScalarUseMemoAbsentFallsBackToTheAnalysis(t *testing.T) {
+	t.Parallel()
 	predExpr := &ast.BinaryOp{
 		Operator: ">",
 		Left:     &ast.Property{Receiver: &ast.Variable{Name: "n"}, Key: "age"},

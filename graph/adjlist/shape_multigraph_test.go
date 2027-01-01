@@ -6,6 +6,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -20,10 +21,11 @@ func TestAdjList_Multigraph_ParallelDigon(t *testing.T) {
 		t.Run("", func(t *testing.T) {
 			t.Parallel()
 			g, err := shapegen.ParallelDigon(k).Build(adjlist.Config{})
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("ParallelDigon(%d) Build: %v", k, err)
 			}
-			a := g.AdjList()
+			a := lpgtest.ToAdjList(t, g)
 
 			if got := a.Size(); got != uint64(k) {
 				t.Errorf("k=%d: Size = %d, want %d", k, got, k)
@@ -52,10 +54,11 @@ func TestAdjList_Multigraph_RemoveOneOfMany(t *testing.T) {
 
 	const k = 5
 	g, err := shapegen.ParallelDigon(k).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("ParallelDigon(%d) Build: %v", k, err)
 	}
-	a := g.AdjList()
+	a := lpgtest.ToAdjList(t, g)
 
 	must(t).E(a.RemoveEdge(0, 1))
 

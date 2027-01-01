@@ -4,41 +4,37 @@ package expr
 // cache (improvement I6, task #1237).
 //
 // These are white-box tests (package expr) so they can drive the unexported
-// regexCache directly: count compilations through the compileFn seam, assert
+// regexCache directly: count compilations, assert
 // the boundedness invariant, and verify match/invalid-pattern semantics match
 // the previous regexp.MatchString behaviour. End-to-end behaviour through
 // Eval(`=~`) is covered alongside, using the shared cache.
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 )
 
-// countingCompiler wraps regexp.Compile and counts invocations so a test can
-// assert that a repeated pattern compiles only once.
-func countingCompiler(n *int32) func(string) (*regexp.Regexp, error) {
-	return func(p string) (*regexp.Regexp, error) {
-		atomic.AddInt32(n, 1)
-		return regexp.Compile(p)
-	}
+// get is [regexCache.compile] under the default limit, for a statement without one.
+func (c *regexCache) get(pattern string) (*regexp.Regexp, error) {
+	re, _, err := c.compile(nil, pattern, DefaultMaxRegexSize)
+	return re, err
 }
 
 // TestRegexCache_RepeatedPatternCompilesOnce verifies AC #1: evaluating the
 // same pattern many times triggers exactly one compilation.
 func TestRegexCache_RepeatedPatternCompilesOnce(t *testing.T) {
-	var compiles int32
 	c := newRegexCache(8)
-	c.compileFn = countingCompiler(&compiles)
 
 	const pattern = "^h.*o$"
 	for i := 0; i < 100; i++ {
-		re, err := c.compile(pattern)
+		re, err := c.get(pattern)
 		if err != nil {
 			t.Fatalf("unexpected compile error: %v", err)
 		}
@@ -46,7 +42,7 @@ func TestRegexCache_RepeatedPatternCompilesOnce(t *testing.T) {
 			t.Fatalf("expected pattern %q to match %q", pattern, "hello")
 		}
 	}
-	if got := atomic.LoadInt32(&compiles); got != 1 {
+	if got := c.compiles; got != 1 {
 		t.Fatalf("compile count = %d, want 1 (pattern must compile once)", got)
 	}
 	if c.len() != 1 {
@@ -58,13 +54,11 @@ func TestRegexCache_RepeatedPatternCompilesOnce(t *testing.T) {
 // also cached (compiled once) and consistently returns its compile error, so a
 // repeatedly evaluated hostile pattern is not recompiled per row.
 func TestRegexCache_InvalidPatternCompilesOnce(t *testing.T) {
-	var compiles int32
 	c := newRegexCache(8)
-	c.compileFn = countingCompiler(&compiles)
 
 	const bad = "[" // never compiles
 	for i := 0; i < 50; i++ {
-		re, err := c.compile(bad)
+		re, err := c.get(bad)
 		if err == nil {
 			t.Fatalf("expected compile error for %q", bad)
 		}
@@ -72,7 +66,7 @@ func TestRegexCache_InvalidPatternCompilesOnce(t *testing.T) {
 			t.Fatalf("expected nil regexp for invalid pattern, got %v", re)
 		}
 	}
-	if got := atomic.LoadInt32(&compiles); got != 1 {
+	if got := c.compiles; got != 1 {
 		t.Fatalf("compile count = %d, want 1 (invalid pattern must compile once)", got)
 	}
 }
@@ -86,7 +80,7 @@ func TestRegexCache_Bounded(t *testing.T) {
 	for i := 0; i < capacity*10; i++ {
 		// Each pattern is distinct and valid.
 		p := "^x" + strconv.Itoa(i) + "$"
-		if _, err := c.compile(p); err != nil {
+		if _, err := c.get(p); err != nil {
 			t.Fatalf("unexpected compile error for %q: %v", p, err)
 		}
 		if sz := c.len(); sz > capacity {
@@ -107,7 +101,7 @@ func TestRegexCache_NonPositiveCapacityClamped(t *testing.T) {
 			t.Fatalf("capacity %d clamped to %d, want 1", cap, c.capacity)
 		}
 		for i := 0; i < 10; i++ {
-			if _, err := c.compile("^a" + strconv.Itoa(i) + "$"); err != nil {
+			if _, err := c.get("^a" + strconv.Itoa(i) + "$"); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 		}
@@ -118,7 +112,7 @@ func TestRegexCache_NonPositiveCapacityClamped(t *testing.T) {
 }
 
 // TestRegexCache_MatchesMatchString verifies AC #3: cached results are
-// identical to regexp.MatchString for both valid and invalid patterns.
+// identical to those of regexp, over the whole subject, for both valid and invalid patterns.
 func TestRegexCache_MatchesMatchString(t *testing.T) {
 	cases := []struct {
 		pattern string
@@ -134,9 +128,10 @@ func TestRegexCache_MatchesMatchString(t *testing.T) {
 	}
 	c := newRegexCache(8)
 	for _, tc := range cases {
-		wantMatched, wantErr := regexp.MatchString(tc.pattern, tc.subject)
+		_, wantErr := regexp.Compile(tc.pattern)
+		wantMatched := wantErr == nil && regexp.MustCompile(`\A(?:`+tc.pattern+`)\z`).MatchString(tc.subject)
 
-		re, err := c.compile(tc.pattern)
+		re, err := c.get(tc.pattern)
 		switch {
 		case wantErr != nil:
 			if err == nil {
@@ -158,9 +153,7 @@ func TestRegexCache_MatchesMatchString(t *testing.T) {
 // the lock may compile more than once, but the cache must still settle to one
 // entry).
 func TestRegexCache_ConcurrentSamePattern(t *testing.T) {
-	var compiles int32
 	c := newRegexCache(8)
-	c.compileFn = countingCompiler(&compiles)
 
 	const pattern = "^foo[0-9]+bar$"
 	var wg sync.WaitGroup
@@ -169,7 +162,7 @@ func TestRegexCache_ConcurrentSamePattern(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 200; i++ {
-				re, err := c.compile(pattern)
+				re, err := c.get(pattern)
 				if err != nil {
 					t.Errorf("unexpected error: %v", err)
 					return
@@ -185,7 +178,7 @@ func TestRegexCache_ConcurrentSamePattern(t *testing.T) {
 	}
 	// Compilation count is bounded by goroutines racing the initial miss;
 	// it must be small and never per-call (200*64 = 12800 calls).
-	if got := atomic.LoadInt32(&compiles); got > 64 {
+	if got := c.compiles; got > 64 {
 		t.Fatalf("compile count = %d, want <= 64 (one per racing goroutine at most)", got)
 	}
 }
@@ -204,7 +197,7 @@ func TestRegexCache_ConcurrentDistinctPatterns(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 500; i++ {
 				p := fmt.Sprintf("^p%d_%d$", base, i)
-				if _, err := c.compile(p); err != nil {
+				if _, err := c.get(p); err != nil {
 					t.Errorf("unexpected error for %q: %v", p, err)
 					return
 				}
@@ -223,7 +216,7 @@ func TestRegexCache_ConcurrentDistinctPatterns(t *testing.T) {
 }
 
 // TestEval_RegexMatch_EndToEnd verifies the `=~` operator through Eval (using
-// the shared cache) preserves match and invalid-pattern (NULL) semantics.
+// the shared cache) matches the whole subject and raises the error of an invalid pattern.
 func TestEval_RegexMatch_EndToEnd(t *testing.T) {
 	mkStr := func(v string) *ast.StringLiteral { return &ast.StringLiteral{Value: v} }
 	mkRegex := func(subject, pattern string) *ast.BinaryOp {
@@ -239,8 +232,9 @@ func TestEval_RegexMatch_EndToEnd(t *testing.T) {
 		{"match", "hello", "h.*o", BoolValue(true)},
 		{"no_match", "hello", "^z", BoolValue(false)},
 		{"anchored_match", "abc123", "^abc[0-9]+$", BoolValue(true)},
-		{"invalid_pattern_null", "anything", "[", Null},
-		{"another_invalid_null", "x", "a(b", Null},
+		{"invalid_pattern", "anything", "[", nil},
+		{"another_invalid", "x", "a(b", nil},
+		{"closes_the_anchoring_group", "a", "a)|(b", nil},
 		// openCypher `=~` is an anchored full-string match (Java
 		// Matcher.matches()), so an empty pattern matches ONLY the empty
 		// string. "x" =~ "" is therefore false — Go's unanchored MatchString
@@ -255,6 +249,13 @@ func TestEval_RegexMatch_EndToEnd(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := Eval(mkRegex(tc.subject, tc.pattern), RowContext{}, nil, nullRegStub{})
+			if tc.want == nil {
+				var ee *EvalError
+				if !errors.As(err, &ee) || !strings.HasPrefix(ee.Msg, "ArgumentError:") || strings.Contains(ee.Msg, `\A`) {
+					t.Fatalf("%q =~ %q: got %v, error %v, want an ArgumentError that names the pattern", tc.subject, tc.pattern, got, err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("Eval error: %v", err)
 			}

@@ -43,6 +43,7 @@ package cypher
 // non-selective or small-population range keeps today's NodeByLabelScan+Filter.
 
 import (
+	"context"
 	"math"
 	"strings"
 
@@ -54,6 +55,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 const (
@@ -138,22 +140,44 @@ type boundNumericRange interface {
 }
 
 // numericRangePred is the extracted numeric range predicate on a single node
-// property: the float64 bounds and their inclusivity. An absent bound (nil) is
-// unbounded on that side. A bound that came from an integer or a parameter is
-// already coerced to float64 (the unified numeric order). The original AST
-// operand is preserved in loVal/hiVal so the executed NodeByIndexRangeScan
-// receives an inclusive superset bound (see [tryNumericRangeSeek]).
+// property: the bounds and their inclusivity. An absent bound (nil) is
+// unbounded on that side. Each bound keeps the operand exactly as written
+// (numericBound.exact) beside its float64 image (numericBound.value).
 type numericRangePred struct {
 	lo      *numericBound // nil = unbounded below
 	hi      *numericBound // nil = unbounded above
 	propKey string
 }
 
-// numericBound is one endpoint of a numeric range: the float64 value and
+// numericBound is one endpoint of a numeric range: the operand exactly as
+// written (an expr.IntegerValue or expr.FloatValue), its float64 image, and
 // whether the bound is inclusive.
+//
+// value orders bounds against each other and feeds the float64-keyed counts;
+// it is lossy above 2^53, where distinct integers share one image. exact is
+// what every seek and exact count is given: the paged index compares under
+// exact openCypher ordering, so a bound rounded to float64 would exclude the
+// integer it was written as (9007199254740993 rounds to 9007199254740992.0,
+// and 9007199254740993 > 9007199254740992.0).
 type numericBound struct {
+	exact   expr.Value
 	value   float64
 	include bool
+}
+
+// prop returns b's exact operand in stored property form.
+func (b *numericBound) prop() lpg.PropertyValue {
+	if n, ok := b.exact.(expr.IntegerValue); ok {
+		return lpg.Int64Value(int64(n))
+	}
+	return lpg.Float64Value(b.value)
+}
+
+// sameExact reports whether a and b are the same exact operand, so that the
+// range [a, b] is the single point a. Equal float64 images are not enough
+// above 2^53.
+func (b *numericBound) sameExact(o *numericBound) bool {
+	return b.exact.Kind() == o.exact.Kind() && expr.IsTruthy(b.exact.Equal(o.exact))
 }
 
 // buildRangeSeekIfEnabled is the gated entry point: it returns no range seek
@@ -178,7 +202,7 @@ func buildRangeSeekIfEnabled(
 	g *lpg.ReadView[string, float64],
 	params map[string]expr.Value,
 ) (exec.Operator, bool) {
-	if bopts == nil || !bopts.rangeSeekEnabled {
+	if bopts == nil || !bopts.rangeSeekEnabled || bopts.seekDeclined != nil && bopts.seekDeclined == sel {
 		return nil, false
 	}
 	// No registered index covers this Selection at the current catalog epoch, so
@@ -186,8 +210,15 @@ func buildRangeSeekIfEnabled(
 	if bopts.selectionUncovered(sel, idxMgr) {
 		return nil, false
 	}
-	return tryBuildRangeSeekChild(sel, schema, idxMgr, g, params,
-		bopts.prefixSeekEnabled, bopts.bitmapIntersectEnabled, bopts.pendingIdx, bopts.idxSnap, bopts.hints)
+	op, ok := tryBuildRangeSeekChild(bopts.context(), sel, idxMgr, g, params,
+		bopts.prefixSeekEnabled, bopts.bitmapIntersectEnabled, bopts.hints)
+	if !ok {
+		return nil, false
+	}
+	nodeVar, _, _ := scanLeafNodeVar(sel.Child) // a label scan, or there is no range seek
+	bopts.handNodes(op, nodeVar, g)
+	bopts.bindLeaf(sel, schema, nodeVar)
+	return op, true
 }
 
 // tryBuildRangeSeekChild attempts to build a NodeByIndexRangeScan to replace
@@ -197,10 +228,10 @@ func buildRangeSeekIfEnabled(
 // range, no covering bound string btree exists, or the range is not a selective
 // win.
 //
-// On success the returned operator emits one column (the node) bound to the
-// scan's node variable at the next free schema slot — identical to what
-// NodeByLabelScan would bind — so the original predicate Filter the caller
-// stacks on top reads the node from the same column.
+// On success the returned operator emits one column, the node. The caller binds it to
+// the scan's node variable at the next free schema slot — identical to what
+// NodeByLabelScan would bind — so the original predicate Filter it stacks on top
+// reads the node from the same column.
 // prefixSeek admits the STARTS WITH prefix rewrite (#2127); when false the
 // predicate is not recognised at all and the plan is byte-identical to the one
 // built before that change. intersectSeek admits composing several indexed
@@ -222,28 +253,14 @@ func labelBitmapOf(g *lpg.ReadView[string, float64], label string) func() *roari
 	return func() *roaring64.Bitmap { return src.ResolveLabelBitmap(label) }
 }
 
-// pending is the enclosing write transaction's unflushed index delta (rmp
-// #2814), threaded rather than read off bopts because every function in this file
-// takes its inputs explicitly. It reaches the two bound-btree lookups
-// [findBoundStringBTree] and [findBoundNumericBTree], which are the single funnels
-// through which this whole family — string range, prefix, numeric range and the
-// multi-property intersection — obtains an index.
-//
-// The range family retains the original predicate as a residual Filter, so a stale
-// index here cannot FABRICATE a row the way the equality seek can; it can still
-// LOSE one, when the value the transaction has already written into the graph is in
-// range but the index still holds the out-of-range value it replaced. That is the
-// same defect, one direction of it, and the same decline closes it.
 func tryBuildRangeSeekChild(
+	ctx context.Context,
 	sel *ir.Selection,
-	schema map[string]int,
 	idxMgr *index.Manager,
 	g *lpg.ReadView[string, float64],
 	params map[string]expr.Value,
 	prefixSeek bool,
 	intersectSeek bool,
-	pending *pendingIndexDelta,
-	snap seekSnapshot,
 	hints *hintState,
 ) (exec.Operator, bool) {
 	if idxMgr == nil || g == nil || sel.PredicateExpr == nil {
@@ -279,38 +296,25 @@ func tryBuildRangeSeekChild(
 	// shipped gate, and the residual Filter is retained as always, so a declined
 	// composition falls straight through to the single-property paths below.
 	if intersectSeek && hint == nil {
-		if op, ok := tryIndexIntersectionSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, prefixSeek, pending); ok {
-			return rangeScanAtSnapshot(op, snap), true
+		if op, ok := tryIndexIntersectionSeek(ctx, sel, idxMgr, g, lblScan, nodeVar, params, prefixSeek); ok {
+			return op, true
 		}
 	}
 	// Try the string-btree path first (a string range over a string-typed
 	// index). When the predicate is not a string range — typically a numeric
 	// range n.age > 30 — fall through to the unified numeric companion.
-	if op, ok := tryStringRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, prefixSeek, pending, hint); ok {
+	if op, ok := tryStringRangeSeek(ctx, sel, idxMgr, g, lblScan, nodeVar, params, prefixSeek, hint); ok {
 		hints.claim(hintIdx)
-		return rangeScanAtSnapshot(op, snap), true
+		return op, true
 	}
-	op, ok := tryNumericRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, pending, hint)
+	op, ok := tryNumericRangeSeek(ctx, sel, idxMgr, g, lblScan, nodeVar, params, hint)
 	if !ok {
-		return nil, false
+		if op, ok = tryConjunctSeek(ctx, sel, idxMgr, g, lblScan.Label, nodeVar, params, prefixSeek, hint); !ok {
+			return nil, false
+		}
 	}
 	hints.claim(hintIdx)
-	return rangeScanAtSnapshot(op, snap), true
-}
-
-// rangeScanAtSnapshot makes a range, prefix or intersection scan built above ask,
-// after its lookups, whether the index described the reader's snapshot, and emit
-// the label scan it replaced when it did not (rmp #2937). Every one of them is
-// built with the label restriction of the scan leaf it replaces, which is that
-// fallback, and keeps the original predicate as the residual Filter the caller
-// stacks on top, which refines it. The range family cannot fabricate a row
-// through a stale index — the Filter reads the snapshot — but it loses one when a
-// peer's commit has moved a node the snapshot still holds in range out of it.
-func rangeScanAtSnapshot(op exec.Operator, snap seekSnapshot) exec.Operator {
-	if rs, ok := op.(*exec.NodeByIndexRangeScan); ok && snap.guarded() {
-		rs.AtSnapshot(snap.proof, snap.startTS)
-	}
-	return op
+	return op, true
 }
 
 // tryStringRangeSeek builds a NodeByIndexRangeScan over a bound string btree
@@ -318,15 +322,14 @@ func rangeScanAtSnapshot(op exec.Operator, snap seekSnapshot) exec.Operator {
 // in-range count is a selective win. See [tryBuildRangeSeekChild] for the
 // shared preconditions (label scan, residual filter).
 func tryStringRangeSeek(
+	ctx context.Context,
 	sel *ir.Selection,
-	schema map[string]int,
 	idxMgr *index.Manager,
 	g *lpg.ReadView[string, float64],
 	lblScan *ir.NodeByLabelScan,
 	nodeVar string,
 	params map[string]expr.Value,
 	prefixSeek bool,
-	pending *pendingIndexDelta,
 	hint *planHint,
 ) (exec.Operator, bool) {
 	pred, ok := extractStringRangePred(sel.PredicateExpr, nodeVar, params, prefixSeek)
@@ -334,7 +337,7 @@ func tryStringRangeSeek(
 		return nil, false
 	}
 
-	sub, ok := findBoundStringBTree(idxMgr, lblScan.Label, pred.propKey, pending)
+	sub, ok := findBoundStringBTree(idxMgr, lblScan.Label, pred.propKey)
 	if !ok {
 		return nil, false
 	}
@@ -352,7 +355,16 @@ func tryStringRangeSeek(
 		}
 	}
 	var countFn func(budget uint64) (uint64, bool)
-	if pred.hi != nil {
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3456): the in-range count is the paged index's, at
+		// the reader's snapshot, over the exact string bounds.
+		lo, okLo := pagedStringRangeBound(pred.lo)
+		hi, okHi := pagedStringRangeBound(pred.hi)
+		if !okLo || !okHi {
+			return nil, false
+		}
+		countFn = pagedRangeCountFn(ctx, ps, lblScan.Label, pred.propKey, lo, hi)
+	} else if pred.hi != nil {
 		hiKey := ""
 		if sv, okSv := pred.hi.Value.(expr.StringValue); okSv {
 			hiKey = string(sv)
@@ -361,7 +373,7 @@ func tryStringRangeSeek(
 	} else {
 		countFn = func(b uint64) (uint64, bool) { return sub.RangeCountFrom(loKey, b) }
 	}
-	if hint == nil && !rangeCountWinsFn(g, lblScan.Label, countFn) {
+	if hint == nil && !rangeCountWinsFn(ctx, g, lblScan.Label, countFn) {
 		return nil, false
 	}
 
@@ -376,9 +388,16 @@ func tryStringRangeSeek(
 	// The label the replaced scan leaf carried must still restrict the result
 	// (rmp #2423): the residual Selection filter re-checks the PROPERTY, never the
 	// label, so without this the scan admits nodes that lost it.
-	op := exec.NewNodeByIndexRangeScan(exec.NewStringRangeIndex(sub), loB, hiB).
-		RestrictToLabel(labelBitmapOf(g, lblScan.Label))
-	schema[nodeVar] = schemaWidth(schema)
+	//
+	// The paged engine (task 3455) reads its range through the paged index, whose
+	// recheck guarantees the label (D9a), so it needs no label bitmap.
+	var op *exec.NodeByIndexRangeScan
+	if ps := pagedOf(g); ps != nil {
+		op = pagedRangeScan(ps, lblScan.Label, pred.propKey, loB, hiB)
+	} else {
+		op = exec.NewNodeByIndexRangeScan(exec.NewStringRangeIndex(sub), loB, hiB).
+			RestrictToLabel(labelBitmapOf(g, lblScan.Label))
+	}
 	return op, true
 }
 
@@ -391,12 +410,13 @@ func tryStringRangeSeek(
 // exclusive), which only makes the gate marginally more conservative; the
 // residual Selection Filter re-checks every row regardless.
 func rangeCountWins[K any](
+	ctx context.Context,
 	g *lpg.ReadView[string, float64],
 	label string,
 	rangeCount func(lo, hi K, budget uint64) (uint64, bool),
 	lo, hi K,
 ) bool {
-	return rangeCountWinsFn(g, label, func(b uint64) (uint64, bool) { return rangeCount(lo, hi, b) })
+	return rangeCountWinsFn(ctx, g, label, func(b uint64) (uint64, bool) { return rangeCount(lo, hi, b) })
 }
 
 // rangeCountWinsFn is the closure form of the selectivity/population gate: it
@@ -405,16 +425,34 @@ func rangeCountWins[K any](
 // between the bounded [lo,hi] count and the open-ended RangeCountFrom for an
 // unbounded-above range (#F-CY1); the generic [rangeCountWins] delegates here.
 func rangeCountWinsFn(
+	ctx context.Context,
 	g *lpg.ReadView[string, float64],
 	label string,
 	rangeCount func(budget uint64) (uint64, bool),
 ) bool {
-	budget, ok := rangeSeekBudget(g, label)
+	budget, ok := rangeSeekBudget(ctx, g, label)
 	if !ok {
 		return false
 	}
 	count, exact := rangeCount(budget)
 	return rangeCountWithinBudget(count, exact, budget)
+}
+
+// pagedRangeCountFn is the budgeted in-range count of the paged node index on
+// (label, prop) over [lo, hi] at the reader's snapshot, old versions included
+// ([exec.PagedPropIndex.CountRange]): the number of entries the seek reads. An index the paged store has not registered reports a count
+// that is not exact, which keeps the scan — a cost decision, never a correctness
+// one. A read failure ends the statement ([planReadFailed]).
+func pagedRangeCountFn(ctx context.Context, ps exec.PagedSource, label, prop string, lo, hi *sindex.Bound) func(budget uint64) (uint64, bool) {
+	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
+	return func(budget uint64) (uint64, bool) {
+		n, exact, err := idx.CountRange(ctx, lo, hi, budget)
+		if err != nil {
+			planReadFailed(ps, err)
+			return 0, false
+		}
+		return n, exact
+	}
 }
 
 // rangeSeekBudget returns the exact-count budget the shipped gate allows for
@@ -427,18 +465,10 @@ func rangeCountWinsFn(
 // conjunct's count, instead of counting without a bound and comparing afterwards
 // (#2266). Sharing the derivation is what keeps the two paths from drifting: the
 // population floor and the selectivity ceiling are defined here and nowhere else.
-func rangeSeekBudget(g *lpg.ReadView[string, float64], label string) (uint64, bool) {
-	lid, err := g.Registry().Intern(label)
-	if err != nil {
-		// A label over lpg.MaxTokenLen cannot exist, so its population is zero
-		// and no seek can win (rmp #2748).
-		return 0, false
-	}
-	nLabel := g.NodeIndex().Count(uint32(lid))
-	if nLabel < rangeSeekMinLabelPopulation {
-		return 0, false
-	}
-	return uint64(float64(nLabel) * rangeSeekMaxSelectivity), true
+func rangeSeekBudget(ctx context.Context, g *lpg.ReadView[string, float64], label string) (uint64, bool) {
+	ps := pagedOf(g)
+	// Paged engine (task 3456): the durable N(label) counter.
+	return pagedLabelBudget(ctx, ps, label)
 }
 
 // rangeCountWithinBudget is the selectivity half of the shipped gate, applied to
@@ -458,15 +488,7 @@ func rangeCountWithinBudget(count uint64, exact bool, budget uint64) bool {
 // findBoundStringBTree returns the first bound string btree index covering
 // (label, propKey). Coverage is the same exact (label, property) match the hash
 // path uses; an unbound btree (BoundNode ok == false) is never returned.
-// pending declines the lookup outright when the enclosing transaction has already
-// mutated (label, propKey) in the graph without this index being told (rmp #2814).
-// Expressing the decline as "no covering index" rather than as a separate branch at
-// each caller is what makes ONE edit cover the string range, the prefix rewrite and
-// the multi-property intersection: all three reach an index only through here.
-func findBoundStringBTree(idxMgr *index.Manager, label, propKey string, pending *pendingIndexDelta) (boundStringRange, bool) {
-	if pending.blocksNodeIndex(label, propKey) {
-		return nil, false
-	}
+func findBoundStringBTree(idxMgr *index.Manager, label, propKey string) (boundStringRange, bool) {
 	// Auto-named index first ("<label>_<property>_btree"), matching the naming
 	// the DDL parser assigns, then any covering bound btree.
 	wantName := strings.ToLower(label) + "_" + strings.ToLower(propKey) + "_btree"
@@ -549,13 +571,18 @@ func collectStringRange(e ast.Expression, nodeVar string, params map[string]expr
 	if !ok {
 		return true // a comparison this extractor cannot bound is residual
 	}
+	acc.narrow(c)
+	return true
+}
+
+// narrow keeps the tighter of the bounds of p and c, two ranges on one property.
+func (acc *stringRangePred) narrow(c stringRangePred) {
 	if c.lo != nil && (acc.lo == nil || tighterStringLo(c.lo, acc.lo)) {
 		acc.lo = c.lo
 	}
 	if c.hi != nil && (acc.hi == nil || tighterStringHi(c.hi, acc.hi)) {
 		acc.hi = c.hi
 	}
-	return true
 }
 
 // tighterStringLo reports whether lower bound a admits strictly fewer keys than b.
@@ -839,6 +866,29 @@ func stringOperand(e ast.Expression, params map[string]expr.Value) (expr.StringV
 // Numeric range seek (#1652) — unified float64 companion
 // ─────────────────────────────────────────────────────────────────────────────
 
+// pagedNumericSeekWins is the cost gate of a numeric range seek on the paged engine (task
+// 3456): the in-range count is the paged index's over the exact numeric bounds, at the
+// reader's snapshot. A kept tree asks it again for the values of each execution
+// ([treePlan.seekFor]).
+func pagedNumericSeekWins(ctx context.Context, g *lpg.ReadView[string, float64], ps exec.PagedSource, label string, pred *numericRangePred) bool {
+	countFn := pagedRangeCountFn(ctx, ps, label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))
+	return rangeCountWinsFn(ctx, g, label, countFn)
+}
+
+// seekBounds returns the bounds of the seek for p. The operator returns the inclusive
+// [lo, hi] superset; the residual Selection Filter enforces the exact open/closed predicate
+// (#F-EXEC1). An unbounded side stays nil (the adapter widens it to ∓∞). Include is set for
+// documentation only — the operator no longer enforces it.
+func (p *numericRangePred) seekBounds() (lo, hi exec.RangeBound) {
+	if p.lo != nil {
+		lo = exec.RangeBound{Value: p.lo.exact, Include: true}
+	}
+	if p.hi != nil {
+		hi = exec.RangeBound{Value: p.hi.exact, Include: true}
+	}
+	return lo, hi
+}
+
 // tryNumericRangeSeek builds a NodeByIndexRangeScan over the UNIFIED numeric
 // btree companion when the Selection predicate is a single-property numeric
 // range (n.age > 30, with integer OR float literals, or numeric PARAMETER
@@ -869,14 +919,13 @@ func stringOperand(e ast.Expression, params map[string]expr.Value) (expr.StringV
 // missing or non-numeric parameter declines the seek (the scan+filter path is
 // correct).
 func tryNumericRangeSeek(
+	ctx context.Context,
 	sel *ir.Selection,
-	schema map[string]int,
 	idxMgr *index.Manager,
 	g *lpg.ReadView[string, float64],
 	lblScan *ir.NodeByLabelScan,
 	nodeVar string,
 	params map[string]expr.Value,
-	pending *pendingIndexDelta,
 	hint *planHint,
 ) (exec.Operator, bool) {
 	pred, ok := extractNumericRangePred(sel.PredicateExpr, nodeVar, params)
@@ -884,32 +933,29 @@ func tryNumericRangeSeek(
 		return nil, false
 	}
 
-	sub, ok := findBoundNumericRange(idxMgr, lblScan.Label, pred.propKey, pending)
+	sub, ok := findBoundNumericRange(idxMgr, lblScan.Label, pred.propKey)
 	if !ok {
 		return nil, false
 	}
 
-	lo, hi := rangeBoundFloats(pred)
-	if hint == nil && !rangeCountWins(g, lblScan.Label, sub.RangeCount, lo, hi) {
+	if ps := pagedOf(g); ps != nil {
+		if hint == nil && !pagedNumericSeekWins(ctx, g, ps, lblScan.Label, &pred) {
+			return nil, false
+		}
+	} else if lo, hi := rangeBoundFloats(pred); hint == nil && !rangeCountWins(ctx, g, lblScan.Label, sub.RangeCount, lo, hi) {
 		return nil, false
 	}
 
-	// The operator returns the inclusive [lo, hi] superset; the residual
-	// Selection Filter enforces the exact open/closed predicate (#F-EXEC1). An
-	// unbounded side stays nil (the adapter widens it to ∓∞). Include is set for
-	// documentation only — the operator no longer enforces it.
-	loB := exec.RangeBound{}
-	hiB := exec.RangeBound{}
-	if pred.lo != nil {
-		loB = exec.RangeBound{Value: expr.FloatValue(pred.lo.value), Include: true}
-	}
-	if pred.hi != nil {
-		hiB = exec.RangeBound{Value: expr.FloatValue(pred.hi.value), Include: true}
-	}
+	loB, hiB := pred.seekBounds()
 	// See the string path: the label must still restrict the result (rmp #2423).
-	op := exec.NewNodeByIndexRangeScan(exec.NewFloat64RangeIndex(sub), loB, hiB).
-		RestrictToLabel(labelBitmapOf(g, lblScan.Label))
-	schema[nodeVar] = schemaWidth(schema)
+	// On the paged engine (task 3455) the paged index's recheck guarantees it.
+	var op *exec.NodeByIndexRangeScan
+	if ps := pagedOf(g); ps != nil {
+		op = pagedRangeScan(ps, lblScan.Label, pred.propKey, loB, hiB)
+	} else {
+		op = exec.NewNodeByIndexRangeScan(exec.NewFloat64RangeIndex(sub), loB, hiB).
+			RestrictToLabel(labelBitmapOf(g, lblScan.Label))
+	}
 	return op, true
 }
 
@@ -917,13 +963,9 @@ func tryNumericRangeSeek(
 // covering (label, propKey). It probes the deterministic internal companion
 // name ("<label>_<property>_btree_num") first, then any covering bound numeric
 // btree as a fallback. An unbound btree (BoundNode ok == false) and a string
-// btree (whose Range signature differs) are never returned.
-// pending: see [findBoundStringBTree]. This helper is the funnel for the numeric
-// range seek AND for the index nested-loop join's inner-arm probe (rmp #2814).
-func findBoundNumericBTree(idxMgr *index.Manager, label, propKey string, pending *pendingIndexDelta) (boundNumericRange, bool) {
-	if pending.blocksNodeIndex(label, propKey) {
-		return nil, false
-	}
+// btree (whose Range signature differs) are never returned. This helper is the
+// funnel for the numeric range seek.
+func findBoundNumericBTree(idxMgr *index.Manager, label, propKey string) (boundNumericRange, bool) {
 	wantName := numericBTreeName(label, propKey)
 	if sub, err := idxMgr.GetIndex(wantName); err == nil && sub.Kind() == "btree" {
 		if br, ok := asBoundNumericRange(sub, label, propKey); ok {
@@ -1013,15 +1055,20 @@ func collectNumericRange(e ast.Expression, nodeVar string, params map[string]exp
 	if !ok {
 		return true // a comparison this extractor cannot bound is residual
 	}
-	if c.lo != nil && (acc.lo == nil || c.lo.value > acc.lo.value ||
-		(c.lo.value == acc.lo.value && !c.lo.include && acc.lo.include)) {
-		acc.lo = c.lo
-	}
-	if c.hi != nil && (acc.hi == nil || c.hi.value < acc.hi.value ||
-		(c.hi.value == acc.hi.value && !c.hi.include && acc.hi.include)) {
-		acc.hi = c.hi
-	}
+	acc.narrow(c)
 	return true
+}
+
+// narrow keeps the tighter of the bounds of p and c, two ranges on one property.
+func (p *numericRangePred) narrow(c numericRangePred) {
+	if c.lo != nil && (p.lo == nil || c.lo.value > p.lo.value ||
+		(c.lo.value == p.lo.value && !c.lo.include && p.lo.include)) {
+		p.lo = c.lo
+	}
+	if c.hi != nil && (p.hi == nil || c.hi.value < p.hi.value ||
+		(c.hi.value == p.hi.value && !c.hi.include && p.hi.include)) {
+		p.hi = c.hi
+	}
 }
 
 // extractSingleNumericCmp extracts one comparison "nodeVar.prop <op> numeric"
@@ -1083,12 +1130,13 @@ func extractSingleNumericCmp(e ast.Expression, nodeVar string, params map[string
 // operator's side when the property was on the right of the comparison
 // (mirrored == true). A range operator yields one bound; "=" yields the
 // degenerate closed range [value, value] (see [extractSingleNumericCmp]).
-func numericBoundFor(propKey, op string, value float64, mirrored bool) numericRangePred {
+func numericBoundFor(propKey, op string, value expr.Value, mirrored bool) numericRangePred {
+	f := numericImage(value)
 	if op == "=" {
 		// Equality is symmetric, so mirroring is a no-op. Both bounds are
 		// inclusive and distinct values so neither aliases the other.
-		lo := numericBound{value: value, include: true}
-		hi := numericBound{value: value, include: true}
+		lo := numericBound{exact: value, value: f, include: true}
+		hi := numericBound{exact: value, value: f, include: true}
 		return numericRangePred{propKey: propKey, lo: &lo, hi: &hi}
 	}
 	if mirrored {
@@ -1103,7 +1151,7 @@ func numericBoundFor(propKey, op string, value float64, mirrored bool) numericRa
 			op = ">="
 		}
 	}
-	nb := numericBound{value: value, include: op == ">=" || op == "<="}
+	nb := numericBound{exact: value, value: f, include: op == ">=" || op == "<="}
 	switch op {
 	case ">", ">=":
 		return numericRangePred{propKey: propKey, lo: &nb}
@@ -1113,7 +1161,8 @@ func numericBoundFor(propKey, op string, value float64, mirrored bool) numericRa
 }
 
 // numericOperand returns (float64, true) when e is an integer literal, a float
-// literal, or a parameter resolving to a numeric value. An integer and a float
+// literal, or a parameter resolving to a numeric value, or one of those with a sign
+// before it ([astLiteralToValue]). An integer and a float
 // map onto the same float64 numeric order. A finite numeric value is required:
 // a NaN operand declines (the range it would describe is empty under the total
 // order, and the scan+filter path yields the correct empty result). An
@@ -1121,29 +1170,31 @@ func numericBoundFor(propKey, op string, value float64, mirrored bool) numericRa
 // still be correct, but the bound cannot be represented as a same-class scalar
 // here, so the scan+filter path handles it. A parameter that is absent or
 // non-numeric declines.
-func numericOperand(e ast.Expression, params map[string]expr.Value) (float64, bool) {
-	switch lit := e.(type) {
-	case *ast.IntLiteral:
-		return float64(lit.Value), true
-	case *ast.FloatLiteral:
-		if math.IsNaN(lit.Value) {
-			return 0, false
+func numericOperand(e ast.Expression, params map[string]expr.Value) (expr.Value, bool) {
+	var v expr.Value
+	switch x := e.(type) {
+	case *ast.IntLiteral, *ast.FloatLiteral, *ast.UnaryOp:
+		var err error
+		if v, err = astLiteralToValue(e, params); err != nil {
+			return nil, false
 		}
-		return lit.Value, true
 	case *ast.Parameter:
-		v, ok := params[lit.Name]
-		if !ok || v == nil {
-			return 0, false
-		}
-		switch n := v.(type) {
-		case expr.IntegerValue:
-			return float64(n), true
-		case expr.FloatValue:
-			if math.IsNaN(float64(n)) {
-				return 0, false
-			}
-			return float64(n), true
-		}
+		v = params[x.Name]
 	}
-	return 0, false
+	switch n := v.(type) {
+	case expr.IntegerValue:
+		return n, true
+	case expr.FloatValue:
+		return n, !math.IsNaN(float64(n))
+	}
+	return nil, false
+}
+
+// numericImage returns the float64 image of a value [numericOperand] returned.
+func numericImage(v expr.Value) float64 {
+	if n, ok := v.(expr.IntegerValue); ok {
+		return float64(n)
+	}
+	f, _ := v.(expr.FloatValue) // the only other kind numericOperand returns
+	return float64(f)
 }

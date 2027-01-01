@@ -6,7 +6,7 @@ package cypher
 //
 // Before #3319 a pattern predicate made [analyseNodeScalarUse] bail, and a bare
 // variable under `=` marked the node needsWholeNode, so either one copied every
-// property of every node in the row (`nodePropsToExprMap`, 41% of CPU in the #3300
+// property of every node in the row (41% of CPU in the #3300
 // Q069 workload). The tests pin the classification, the values the binding path
 // actually builds from it, the result of each shape, and the allocation the change
 // removes.
@@ -47,6 +47,7 @@ func whereExpr(t *testing.T, src string) ast.Expression {
 // TestScalarUse_PatternPredicateAndIdentity pins the #3319 classification per
 // shape.
 func TestScalarUse_PatternPredicateAndIdentity(t *testing.T) {
+	t.Parallel()
 	type use struct{ whole, ref, idOnly, keys bool }
 	for _, tc := range []struct {
 		name, src string
@@ -140,6 +141,7 @@ func TestScalarUse_PatternPredicateAndIdentity(t *testing.T) {
 // with no properties and no labels, a property reader as a lazy node — and no
 // variable the predicate does not name at all.
 func TestScalarUse_PatternPredicateBindsOnlyWhatItReads(t *testing.T) {
+	t.Parallel()
 	g := buildAnchorGraph(t, "CREATE (:A {id: 1, v: 7, w: 'x', z: 3.5})")
 	ids := subqueryApplyRows(t, NewEngine(g), "MATCH (n:A) RETURN id(n)")
 	if len(ids) != 1 {
@@ -156,7 +158,7 @@ func TestScalarUse_PatternPredicateBindsOnlyWhatItReads(t *testing.T) {
 		}
 		cols := map[string]int{"a": 0, "b": 1, "c": 2, "d": 3}
 		rs := newRowSchema(cols)
-		bp := newRowBindPlan(rs, &buildOpts{}, g.WriterView(), uses)
+		bp := newRowBindPlan(rs, &buildOpts{}, portCView(t, g), uses)
 		slots := make([]expr.Value, rs.width)
 		row := exec.Row{expr.IntegerValue(id), expr.IntegerValue(id), expr.IntegerValue(id), expr.IntegerValue(id)}
 		populateRowCtx(slots, row, bp, nil)
@@ -200,6 +202,7 @@ func TestScalarUse_PatternPredicateBindsOnlyWhatItReads(t *testing.T) {
 // reading an outer variable, a bound relationship, a node identity compared with
 // a float of the same magnitude, and identity inequality.
 func TestPatternPredicateFilter_Results(t *testing.T) {
+	t.Parallel()
 	g := buildAnchorGraph(t,
 		"CREATE (p0:P {i: 0, v: 10}), (p1:P {i: 1, v: 20}), (p2:P {i: 2, v: 20}), (p3:P {i: 3, v: 30}) "+
 			"CREATE (p0)-[:K]->(p1), (p1)-[:K]->(p2), (p2)-[:K]->(p0), (p0)-[:K]->(p2), (p3)-[:K]->(p3)")
@@ -216,9 +219,9 @@ func TestPatternPredicateFilter_Results(t *testing.T) {
 			"0,1;0,2;1,2;2,0"},
 		// A bound relationship variable inside the pattern.
 		{`MATCH (a:P)-[r:K]->(b:P) WHERE (b)<-[r]-(a) AND (b)-[:K]->(:P {i: 0}) RETURN a.i, b.i ORDER BY a.i, b.i`, "0,2;1,2"},
-		// Identity: a node is never equal to a float, even one of its id's magnitude.
+		// Identity: a node is never equal to a number, its own id included (rmp #3783).
 		{`MATCH (a:P {i: 0}) WITH a, toFloat(id(a)) AS f MATCH (b:P) WHERE b = f RETURN count(*)`, "0"},
-		{`MATCH (a:P {i: 0}) WITH a, id(a) AS n MATCH (b:P) WHERE b = n RETURN count(*)`, "1"},
+		{`MATCH (a:P {i: 0}) WITH a, id(a) AS n MATCH (b:P) WHERE b = n RETURN count(*)`, "0"},
 		{`MATCH (a:P)-[:K]->(b:P) WHERE a <> b RETURN count(*)`, "4"},
 		{`MATCH (a:P)-[:K]->(b:P) WHERE a = b RETURN a.i`, "3"},
 	} {
@@ -239,6 +242,7 @@ func TestPatternPredicateFilter_Results(t *testing.T) {
 // path. Each fixture node carries many properties, so a whole-node copy per row is
 // visible. Bounds and their measurements are in the table.
 func TestPatternPredicateFilter_AllocationBound(t *testing.T) {
+	skipPooledAllocationGate(t)
 	const nodes, props = 40, 16
 	var sb strings.Builder
 	sb.WriteString("UNWIND range(0, 39) AS i CREATE (:P {i: i")

@@ -25,14 +25,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildDiamond constructs "a"→"b"→"d" and "a"→"c"→"d".
 func buildDiamond(tb testing.TB) (*lpg.Graph[string, float64], *cypher.Engine) {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for _, n := range []string{"a", "b", "c", "d"} {
 		if err := g.AddNode(n); err != nil {
 			tb.Fatalf("AddNode %q: %v", n, err)
@@ -52,7 +52,7 @@ func buildDiamond(tb testing.TB) (*lpg.Graph[string, float64], *cypher.Engine) {
 // buildLollipop constructs "a"→"b"→"c"→"b".
 func buildLollipop(tb testing.TB) (*lpg.Graph[string, float64], *cypher.Engine) {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for _, n := range []string{"a", "b", "c"} {
 		if err := g.AddNode(n); err != nil {
 			tb.Fatalf("AddNode %q: %v", n, err)
@@ -94,6 +94,7 @@ func collectVarlenNames(t *testing.T, eng *cypher.Engine, src string, minHops, m
 
 // TestDiamond_Depth1 checks single-hop results from "a": b and c.
 func TestDiamond_Depth1(t *testing.T) {
+	t.Parallel()
 	_, eng := buildDiamond(t)
 	got := collectVarlenNames(t, eng, "a", 1, 1)
 	want := []string{"b", "c"}
@@ -110,6 +111,7 @@ func TestDiamond_Depth1(t *testing.T) {
 // TestDiamond_Depth2 checks that [*1..2] returns "b","c" at depth 1 and "d","d"
 // at depth 2 — two distinct paths reach "d".  Total 4 rows with duplicates.
 func TestDiamond_Depth2(t *testing.T) {
+	t.Parallel()
 	_, eng := buildDiamond(t)
 	got := collectVarlenNames(t, eng, "a", 1, 2)
 	// Depth 1: b, c. Depth 2: d (via b), d (via c). Sorted = b, c, d, d.
@@ -137,6 +139,7 @@ func TestDiamond_Depth2(t *testing.T) {
 //
 // So [*1..4] yields 3 results: b, c, b (i.e., "b" twice, "c" once).
 func TestLollipop_Terminates(t *testing.T) {
+	t.Parallel()
 	_, eng := buildLollipop(t)
 	got := collectVarlenNames(t, eng, "a", 1, 4)
 	// Must be finite (not an infinite loop). The exact count depends on
@@ -161,6 +164,7 @@ func TestLollipop_Terminates(t *testing.T) {
 // TestLollipop_NoInfiniteLoop is a belt-and-suspenders check: run with a
 // large max bound and verify the result count is finite and bounded.
 func TestLollipop_NoInfiniteLoop(t *testing.T) {
+	t.Parallel()
 	_, eng := buildLollipop(t)
 	ctx := context.Background()
 	res, err := eng.Run(ctx, `MATCH (n {name:"a"})-[*1..20]->(m) RETURN m.name`, nil)

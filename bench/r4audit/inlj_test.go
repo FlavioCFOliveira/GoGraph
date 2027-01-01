@@ -23,9 +23,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -34,8 +34,7 @@ import (
 // one production builds.
 func inljSeed(tb testing.TB, n int) *cypher.Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := fixture.TestSeedStringGraph(tb)
 	for i := 0; i < n; i++ {
 		name := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(name); err != nil {

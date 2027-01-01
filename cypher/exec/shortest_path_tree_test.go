@@ -136,7 +136,7 @@ func pathKey(v expr.Value) string { return v.String() }
 
 func TestShortestPathTree_Differential(t *testing.T) {
 	dirs := []Direction{DirOut, DirIn, DirBoth}
-	bounds := [][2]int{{1, 0}, {0, 0}, {1, 2}, {1, 3}}
+	bounds := [][2]int{{1, shortestNoMaxHops}, {0, shortestNoMaxHops}, {0, 0}, {1, 2}, {1, 3}}
 	var forwardTreeRows, backwardTreeRows int
 	for seed := uint64(1); seed <= 12; seed++ {
 		rng := rand.New(rand.NewPCG(seed, 3320)) //nolint:gosec // G404: seeded test-graph generator
@@ -299,7 +299,7 @@ func TestShortestPathTree_OneSearchPerRun(t *testing.T) {
 	bound := int64(2 * 2 * len(g.edges)) // two passes over the forward and reverse CSR
 	for _, srcAnchored := range []bool{true, false} {
 		for _, dir := range []Direction{DirOut, DirBoth} {
-			cfg := treeCfg{g: g, dir: dir, min: 1}
+			cfg := treeCfg{g: g, dir: dir, min: 1, max: shortestNoMaxHops}
 			rows := anchoredRows(n, 0, srcAnchored)
 
 			op := cfg.sp(t, &treeRows{rows: rows})

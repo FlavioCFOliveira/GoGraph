@@ -92,6 +92,7 @@ var rowsRemovedCensus = map[string]struct {
 	"ColumnarProject":                      {classSilentRemoved, "as Project, column-major"},
 	"Sort":                                 {classSilentRemoved, "reorders its input and emits all of it"},
 	"Unwind":                               {classSilentRemoved, "expands a list into rows; it multiplies rather than removes"},
+	"EntityCheck":                          {classSilentRemoved, "forwards every row; a value of the wrong kind fails the statement, it is not rejected"},
 	"Eager":                                {classSilentRemoved, "buffers and re-emits its child's rows"},
 	"UnionAll":                             {classSilentRemoved, "concatenates two inputs"},
 	"ProcedureCallOp":                      {classSilentRemoved, "emits whatever the procedure yields; it applies no predicate of its own"},
@@ -118,6 +119,17 @@ var rowsRemovedCensus = map[string]struct {
 	"ShortestPath":        {classSilentRemoved, "GAP: its search rejects arcs by type and by the path predicate; it counts the slots it READ (rmp #2763) but not the ones it rejected"},
 	"VarLengthExpand":     {classSilentRemoved, "GAP: its bounded BFS rejects arcs by relationship type and by relationship uniqueness while walking; it counts the slots it READ (its traversal budget) but not the ones it rejected"},
 	"AllShortestPaths":    {classSilentRemoved, "GAP: as ShortestPath"},
+	// The paged engine's operators (sprint 382; census entries added by rmp #3483).
+	"PagedExpand":           {classReportsRemoved, "counts the relationships read and then discarded by its cyphermorphism or far-endpoint gates (op.rejected)"},
+	"columnarPagedExpand":   {classReportsRemoved, "embeds *PagedExpand and inherits its counter"},
+	"PagedExpandIntersect":  {classReportsRemoved, "counts the middle-leg relationships whose neighbour does not close the cycle and the legs refused by cyphermorphism (op.reject)"},
+	"PagedVarLengthExpand":  {classSilentRemoved, "GAP: as VarLengthExpand; it counts the relationships it READ, not the ones it rejected"},
+	"PagedRelListWalk":      {classSilentRemoved, "GAP: as PagedVarLengthExpand; a row whose list is no path is dropped uncounted"},
+	"PagedShortestPath":     {classSilentRemoved, "GAP: as ShortestPath"},
+	"PagedAllShortestPaths": {classSilentRemoved, "GAP: as ShortestPath"},
+	"PagedNodeScan":         {classSilentRemoved, "GAP: the all-nodes and one-label forms emit every node they read; the label-conjunction form discards the driving label's candidates that lack another label, uncounted"},
+	"PagedNodeCount":        {classSilentRemoved, "emits one count row; it filters nothing"},
+	"PagedRelCount":         {classSilentRemoved, "emits one count row; it filters nothing"},
 
 	// ── SILENT: drives an inner plan measured in its own right ─────────────────
 	"Apply":           {classSilentRemoved, "drives an inner plan whose operators are wrapped and measured separately"},
@@ -151,12 +163,14 @@ var rowsRemovedCensus = map[string]struct {
 	"DeleteRelationship": {classSilentRemoved, "deletes and forwards; it drops no row"},
 	"DetachDelete":       {classSilentRemoved, "deletes and forwards; it drops no row"},
 	"SetProperty":        {classSilentRemoved, "writes and forwards"},
+	"WriteList":          {classSilentRemoved, "writes and forwards"},
 	"SetAllProperties":   {classSilentRemoved, "writes and forwards"},
 	"SetLabels":          {classSilentRemoved, "writes and forwards"},
 	"RemoveLabels":       {classSilentRemoved, "writes and forwards"},
 	"RemoveProperty":     {classSilentRemoved, "writes and forwards"},
 	"Merge":              {classSilentRemoved, "searches for a match before creating; every input row leaves the operator"},
 	"MergePattern":       {classSilentRemoved, "as Merge, over a pattern"},
+	"MergeActions":       {classSilentRemoved, "runs the items of a MERGE and forwards its rows"},
 	"MergeRelationship":  {classSilentRemoved, "as Merge, over a relationship"},
 }
 
@@ -240,6 +254,7 @@ func TestRowsRemovedClassification_ReportingSetIsNotEmpty(t *testing.T) {
 	want := map[string]bool{
 		"Filter": true, "ColumnarFilter": true,
 		"Expand": true, "columnarExpand": true, "OptionalExpand": true,
+		"PagedExpand": true, "columnarPagedExpand": true, "PagedExpandIntersect": true,
 	}
 	got := map[string]bool{}
 	for name, ms := range methods {

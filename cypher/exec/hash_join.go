@@ -74,12 +74,9 @@ var ErrHashJoinMemoryExceeded = errors.New("exec: hash join memory cap exceeded"
 // (which may be expr.Null) or an error that halts the pipeline.
 type KeyFn func(row Row) (expr.Value, error)
 
-// buildBucketRow pairs a materialised build-side row with its already-evaluated
-// join key, so the probe phase verifies equality without re-evaluating the key.
-type buildBucketRow struct {
-	key expr.Value
-	row Row
-}
+// BuildKeyFn is a [KeyFn] for the rows of the build side that needs no memory for an integer key: it returns
+// that as i, with a nil v, and any other key as v.
+type BuildKeyFn func(row Row) (i int64, v expr.Value, err error)
 
 // HashJoin is a Volcano pipeline operator that performs an order-insensitive
 // equi-join between two independent (uncorrelated) plans. It replaces a
@@ -88,24 +85,26 @@ type buildBucketRow struct {
 //
 // HashJoin is NOT safe for concurrent use.
 type HashJoin struct {
-	build    Operator
-	probe    Operator
-	ctx      context.Context //nolint:containedctx // stored for per-Next ctx check
-	probeKey expr.Value      // current probe key
-	buildFn  KeyFn
-	probeFn  KeyFn
+	build   Operator
+	probe   Operator
+	ctx     context.Context //nolint:containedctx // stored for per-Next ctx check
+	buildFn KeyFn
+	probeFn KeyFn
 
-	// hash table: canonical key hash → slice of build rows in that bucket.
-	table map[uint64][]buildBucketRow
+	buildKey BuildKeyFn // nil: buildFn
+	rows     int        // of the build side, as far as the planner knows; 0 when it does not
+
+	// The build side: its rows, column by column, and their keys.
+	table joinTable
+	kept  *Chunk
+	boxes idBoxer // of the integers of kept that are handed on
 
 	budget byteBudget // estimated-byte cap on the build table (#1841)
 
 	// probe-iteration state
-	probeRow Row              // current probe row; nil when none active
-	bucket   []buildBucketRow // current bucket being scanned
+	probeRow Row       // the current probe row, a copy in a buffer that is used again
+	matches  joinProbe // the walk over the build rows for its key
 	outBuf   []expr.Value
-
-	bucketIdx int // next index into bucket to test
 
 	// buildOnLeft controls the output column order. When true the output is
 	// buildRow || probeRow; when false it is probeRow || buildRow. The planner
@@ -113,6 +112,7 @@ type HashJoin struct {
 	// replaced regardless of which side became the build side.
 	buildOnLeft bool
 	built       bool
+	probing     bool // probeRow is set and its matches are not all emitted
 	probeEOS    bool
 
 	// pull receives every child Next call of this operator (see nextRow), so the
@@ -147,15 +147,21 @@ func (op *HashJoin) WithByteBudget(maxBytes int64, estimateRow func(Row) int64) 
 	return op
 }
 
+// WithBuildSide tells the join what the planner knows of its build side: that it has about rows rows, 0 when
+// it does not know, for which the table gets its memory at once, and key, a form of the key function that makes no
+// value for an integer, or nil. Returns op for chaining and must be called before Init.
+func (op *HashJoin) WithBuildSide(rows int, key BuildKeyFn) *HashJoin {
+	op.rows, op.buildKey = rows, key
+	return op
+}
+
 // Init initialises both child plans and resets join state.
 func (op *HashJoin) Init(ctx context.Context) error {
 	op.ctx = ctx
-	op.table = nil
+	op.table.release()
+	op.kept = nil
 	op.built = false
-	op.probeRow = nil
-	op.probeKey = nil
-	op.bucket = nil
-	op.bucketIdx = 0
+	op.probing = false
 	op.probeEOS = false
 	op.outBuf = op.outBuf[:0]
 	op.budget.begin(ctx, memHashEntry)
@@ -168,7 +174,7 @@ func (op *HashJoin) Init(ctx context.Context) error {
 // buildTable drains the build plan and constructs the hash table. NULL and NaN
 // keys are discarded (they can never satisfy the equi-join).
 func (op *HashJoin) buildTable() error {
-	op.table = make(map[uint64][]buildBucketRow)
+	op.table.start(op.rows)
 	var iter int
 	for {
 		iter++
@@ -184,34 +190,47 @@ func (op *HashJoin) buildTable() error {
 		if !ok {
 			break
 		}
-		key, err := op.buildFn(r)
+		i, key, err := op.keyOf(r)
 		if err != nil {
 			return err
 		}
-		if isUnjoinableKey(key) {
+		if key != nil && isUnjoinableKey(key) {
 			continue
+		}
+		if op.table.len() == maxJoinRows {
+			return ErrHashJoinMemoryExceeded
 		}
 		if op.budget.charge(r) {
 			return op.budget.fail(ErrHashJoinMemoryExceeded)
 		}
-		// The copy is REQUIRED and cannot be elided (rmp #2702): cp is retained
-		// in op.table for the ENTIRE probe phase — hundreds of thousands of
-		// child Next calls later — and [Row]'s contract lets the build child
-		// reuse its backing slice on every one of them.
-		//
-		// Measured (rmp #2702, MemProfileRate=1, no -race): 20 000 copies /
-		// 320 000 B on a 20 000-row build side, 0.30% of the query's allocs/op.
-		// When BOTH arms are ChunkProducers the planner substitutes
-		// [ColumnarHashJoin] instead (cypher/hash_join_plan.go:245), which
-		// retains build-side row-IDS into a column-major buffer and allocates
-		// NOTHING here — measured zero on `MATCH (a:P),(b:P) WHERE a.x=b.x`.
-		cp := make(Row, len(r))
-		copy(cp, r)
-		h := canonicalKeyHash(key)
-		op.table[h] = append(op.table[h], buildBucketRow{row: cp, key: key})
+		if key == nil {
+			op.table.addInt(i)
+		} else {
+			op.table.add(key)
+		}
+		// The values are kept for the whole probe phase, and [Row]'s contract lets the build child
+		// use its slice again (rmp #2702). By columns, a node id takes eight bytes and no object.
+		if op.kept == nil {
+			op.kept = NewDynamicChunk(max(op.rows, dynamicCommitFloor), len(r))
+		}
+		for j, v := range r {
+			op.kept.PutValue(j, v)
+		}
 	}
+	op.table.link()
 	op.built = true
 	return nil
+}
+
+// keyOf returns the key of a build row as [BuildKeyFn] does.
+func (op *HashJoin) keyOf(r Row) (i int64, key expr.Value, err error) {
+	if op.buildKey != nil {
+		return op.buildKey(r)
+	}
+	if key, err = op.buildFn(r); key == nil && err == nil {
+		key = expr.Null
+	}
+	return 0, key, err
 }
 
 // Next advances the hash join.
@@ -230,20 +249,13 @@ func (op *HashJoin) Next(out *Row) (bool, error) {
 			return false, err
 		}
 
-		// Drain the current bucket against the active probe row.
-		if op.probeRow != nil {
-			for op.bucketIdx < len(op.bucket) {
-				cand := op.bucket[op.bucketIdx]
-				op.bucketIdx++
-				if eq := cand.key.Equal(op.probeKey); expr.IsTruthy(eq) {
-					op.emit(out, cand.row)
-					return true, nil
-				}
+		// Emit the matches of the current probe row.
+		if op.probing {
+			if row, ok := op.table.next(&op.matches); ok {
+				op.emit(out, row)
+				return true, nil
 			}
-			// Bucket exhausted for this probe row.
-			op.probeRow = nil
-			op.bucket = nil
-			op.bucketIdx = 0
+			op.probing = false
 		}
 
 		if op.probeEOS {
@@ -267,51 +279,31 @@ func (op *HashJoin) Next(out *Row) (bool, error) {
 			// NULL/NaN probe key matches nothing — skip without a table lookup.
 			continue
 		}
-		// The copy is retained in op.probeRow across the whole bucket scan, i.e.
-		// across many HashJoin.Next calls, and emit reads it on each of them.
-		//
-		// It also NORMALISES A NIL ROW TO A NON-NIL ONE, which this loop's
-		// `op.probeRow != nil` sentinel above depends on: make(Row, 0) is
-		// non-nil, whereas a child that returns true without assigning *out
-		// leaves pr nil. Dropping the copy would make a zero-width probe row
-		// read as "no active probe row" and silently lose its matches.
-		//
-		// This is the one row-copy site in the package whose RETENTION alone
-		// would not require it (rmp #2702): the probe child is not advanced
-		// again until the bucket is drained, so its buffer cannot be reused
-		// under us as the code stands. That is a whole-pipeline invariant no
-		// contract states, and the sentinel above depends on the copy anyway, so
-		// it is kept deliberately rather than by omission.
-		//
-		// Measured (rmp #2702, MemProfileRate=1, no -race): 160 000 copies /
-		// 10 240 000 B on a 160 000-row probe side — 2.36% of the query's
-		// allocs/op and 2.92% of its B/op, the largest share any single
-		// row-copy site reaches by bytes.
-		cp := make(Row, len(pr))
-		copy(cp, pr)
-		op.probeRow = cp
-		op.probeKey = key
-		op.bucket = op.table[canonicalKeyHash(key)]
-		op.bucketIdx = 0
+		// The row is read again for each of its matches, over many calls of Next, so it is copied,
+		// into a buffer that serves every probe row (rmp #2702).
+		op.probeRow = append(op.probeRow[:0], pr...)
+		op.matches = op.table.probe(key)
+		op.probing = true
 	}
 }
 
 // emit writes the combined output row honouring buildOnLeft so the column order
 // matches the Apply being replaced.
-func (op *HashJoin) emit(out *Row, buildRow Row) {
-	var left, right Row
-	if op.buildOnLeft {
-		left, right = buildRow, op.probeRow
-	} else {
-		left, right = op.probeRow, buildRow
-	}
-	need := len(left) + len(right)
+func (op *HashJoin) emit(out *Row, row int) {
+	width := op.kept.NumCols()
+	need := len(op.probeRow) + width
 	if cap(op.outBuf) < need {
 		op.outBuf = make([]expr.Value, need)
 	}
 	op.outBuf = op.outBuf[:need]
-	copy(op.outBuf, left)
-	copy(op.outBuf[len(left):], right)
+	build, probe := op.outBuf[len(op.probeRow):], op.outBuf
+	if op.buildOnLeft {
+		build, probe = op.outBuf[:width], op.outBuf[width:]
+	}
+	copy(probe, op.probeRow)
+	for j := range width {
+		build[j] = op.kept.boxCell(j, row, &op.boxes)
+	}
 	*out = op.outBuf
 }
 
@@ -319,8 +311,10 @@ func (op *HashJoin) emit(out *Row, buildRow Row) {
 func (op *HashJoin) Close() error {
 	buildErr := op.build.Close()
 	probeErr := op.probe.Close()
-	op.table = nil
-	op.bucket = nil
+	op.table.release()
+	op.kept = nil
+	op.boxes = idBoxer{}
+	op.matches = joinProbe{}
 	op.probeRow = nil
 	op.outBuf = nil
 	op.budget.end()

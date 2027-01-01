@@ -8,8 +8,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestScanAll_EmptyGraph verifies that MATCH (n) RETURN n on an empty graph
@@ -17,7 +16,7 @@ import (
 func TestScanAll_EmptyGraph(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(), "MATCH (n) RETURN n", nil)
@@ -43,7 +42,7 @@ func TestScanAll_EmptyGraph(t *testing.T) {
 func TestScanAll_SingleNode(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("v0"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -72,7 +71,7 @@ func TestScanAll_SingleNode(t *testing.T) {
 func TestScanAll_SingleEdge(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("u"); err != nil {
 		t.Fatalf("AddNode u: %v", err)
 	}

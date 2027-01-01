@@ -21,7 +21,7 @@ func TestBFS_RMATScale20_Nightly(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "rmat20.csr")
 	loader := bulk.New(bulk.Options{OutputPath: path})
-	rmat.Generate(rmat.Spec{
+	if _, _, err := rmat.Generate(rmat.Spec{
 		Scale:      20,
 		EdgeFactor: 16,
 		A:          0.57,
@@ -29,7 +29,9 @@ func TestBFS_RMATScale20_Nightly(t *testing.T) {
 		C:          0.19,
 		D:          0.05,
 		Seed:       42,
-	}, loader)
+	}, loader); err != nil {
+		t.Fatalf("rmat.Generate: %v", err)
+	}
 	if _, _, err := loader.Finalise(); err != nil {
 		t.Fatalf("loader.Finalise: %v", err)
 	}

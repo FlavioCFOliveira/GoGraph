@@ -14,8 +14,8 @@ import (
 // returns an interface and forces a heap allocation per call.
 //
 // The hash is intentionally UNSEEDED (fixed FNV offset basis), which makes
-// shard placement deterministic — a requirement for reproducible runs and the
-// deterministic-simulation harness. This is deliberately NOT a hash-flooding
+// shard placement deterministic — a requirement for reproducible runs and
+// seeded tests. This is deliberately NOT a hash-flooding
 // DoS vector: the shard hash only distributes keys across independently locked
 // shards for write parallelism; an attacker who collapses many keys into one
 // shard forfeits only that parallelism (no algorithmic blow-up), the per-shard
@@ -887,9 +887,7 @@ func (m *Mapper[N]) MaxNodeID() NodeID {
 // deterministic FNV-1a hash. The hash is stable across processes for any
 // key whose VALUE is address-independent, so a snapshot written by one
 // process and reopened by another agrees on the same NodeID for the same
-// natural key — the prerequisite for cross-process snapshot+recovery
-// without label drift in [snapshot.ApplyLabelsToGraph] /
-// [snapshot.ApplyPropertiesToGraph].
+// natural key.
 //
 // # The address-independence precondition
 //

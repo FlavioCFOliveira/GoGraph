@@ -1,46 +1,8 @@
 package cypher
 
-// typed_filter_hint.go — per-row state of the typed filter evaluators: the
-// per-row node property reads (rmp #3346, #3351) and the row-bound Date operand
-// of [typedPredRowDate] (rmp #3343).
-//
-// # One bag resolution per node per row
-//
-// A typed filter reads properties of the row's nodes. Each read of
-// [lpg.ReadView.NodePropertyScalarByID] takes the node's property-shard read
-// lock and looks the node's bag up in the shard map; on portal-base Q076 those
-// two and the bag's first touch were 45 % of the query's CPU, and Q076's
-// filter `other.signingDate >= firstSeen AND other.signingDate < …` read the
-// same property twice per row, once per conjunct (rmp #3351). Q027's
-// `c.price >= … AND c.price < … AND c.year = …` read the bag three times.
-//
-// [propRowReads] groups the evaluator's property-reading leaves by receiver
-// node (its row or chunk column) and reads each group's distinct keys in ONE
-// call on the group's first read in a row: one lock, one map lookup, one bag
-// touch, every key decoded under it; the other leaves of the group take their
-// key's answer from the group. The call goes through internal/scalarseam's
-// memoised reads (rmp #3342, #3346): each key's interned id is resolved once per
-// read view, and a wide bag is read at the index positions the previous row's
-// bag held, re-verified by one key comparison.
-//
-// Reusing an answer within one row evaluation is result-identical: the
-// evaluation has no side effect, so no write of the statement can fall between
-// two reads of it; at a snapshot (a non-nil [lpg.Snapshot]) a second read
-// would return the same value whatever commits meanwhile, because the undo
-// chain restores the pre-image for it; on the current-state view (nil
-// snapshot) a second read could observe a commit that landed between the two,
-// and a row evaluated with the state now sees one value of the node, read at
-// one instant inside its evaluation, for every conjunct — the answer an
-// isolated reader gets (a concurrent caller without the state reads each leaf,
-// as before). A row whose group was read for another row is read again:
-// answers are never kept across rows.
-//
-// The state is mutable, so it needs one owner at a time. A typed evaluator may
-// be called by several goroutines at once (the parallel scan tier shares a
-// predicate), so its state sits behind an atomic pointer that a call takes with
-// Swap and gives back with Store: a call that finds it taken reads each leaf
-// directly, which yields the same answer. The state is per evaluator — per
-// execution — and bounded by its keys; nothing is shared between executions.
+// typed_filter_hint.go — the row-bound Date operand of [typedPredRowDate] in the typed
+// filter of a row (rmp #3343). The properties themselves are read through the kept nodes of
+// the build ([nodeReads]), so the leaves of a filter share one read of each node of the row.
 //
 // # The row-bound Date operand
 //
@@ -60,9 +22,8 @@ package cypher
 // Q055's burst bound, `c2.signingDate <= c1.signingDate + duration({days:
 // 30})`, reads its operand from a NODE property instead (rmp #3352). The
 // grammar admits `v.prop`, alone or shifted by the same constant duration(),
-// for a bound node variable v: the property is read per row with the rest of
-// v's keys ([propRowReads]: the operand is numbered into v's group), and the
-// shift is memoised on the stored day count it reads, so a run of rows over
+// for a bound node variable v: the property is read per row, and the shift is
+// memoised on the stored day count it reads, so a run of rows over
 // one outer node computes it once. The memo is keyed on the value read, not on
 // the node, so a property written between two rows of one statement is never
 // answered from a stale entry. An unshifted `v.prop` operand makes the leaf a
@@ -70,151 +31,25 @@ package cypher
 // the typed grammar decides, Dates included.
 
 import (
-	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 )
 
-// readGroupSpec is one receiver node's share of a typed predicate's property
-// reads, as [typedPred.bindReads] collects them: the receiver's column and its
-// distinct keys, in first-read order.
-type readGroupSpec struct {
-	col  int
-	keys []string
-}
-
-// propRowReads is the per-row property read state of one typed evaluator: one
-// [propReadGroup] per receiver node, indexed by [typedPred.rgrp]. It is not
-// safe for concurrent use; its evaluator lends it to one caller at a time.
-type propRowReads struct {
-	// row numbers the evaluations: [propRowReads.nextRow] advances it, and a
-	// group read under an older number is stale.
-	row    uint64
-	groups []propReadGroup
-}
-
-// propReadGroup is the read state of one receiver node: its distinct keys,
-// whose slice identity binds hint to them, the memo, and the answers of the
-// last read, made for node id in evaluation row.
-type propReadGroup struct {
-	keys    []string
-	hint    scalarseam.Hint
-	out     []lpg.PropertyScalar
-	present []bool
-	row     uint64
-	id      graph.NodeID
-}
-
-// newPropRowReads returns the read state of specs, with every buffer sized
-// once: no read allocates afterwards.
-func newPropRowReads(specs []readGroupSpec) *propRowReads {
-	n := 0
-	for _, s := range specs {
-		n += len(s.keys)
-	}
-	var (
-		out     = make([]lpg.PropertyScalar, n)
-		present = make([]bool, n)
-		slots   = make([]scalarseam.HintSlot, n)
-	)
-	r := &propRowReads{groups: make([]propReadGroup, len(specs))}
-	at := 0
-	for i, s := range specs {
-		k := len(s.keys)
-		r.groups[i] = propReadGroup{
-			keys:    s.keys,
-			out:     out[at : at+k : at+k],
-			present: present[at : at+k : at+k],
-		}
-		r.groups[i].hint.Slots = slots[at : at : at+k]
-		at += k
-	}
-	return r
-}
-
-// nextRow starts a new row evaluation: every group is read again on its first
-// use.
-func (r *propRowReads) nextRow() { r.row++ }
-
-// read returns what [lpg.ReadView.NodePropertyScalarByID] returns for key ki of
-// group gi on node id. The group's keys are read in one call on the group's
-// first read in the current row; the later reads of the row take its answers.
-func (r *propRowReads) read(g *lpg.ReadView[string, float64], gi, ki int, id graph.NodeID) (lpg.PropertyScalar, bool) {
-	gr := &r.groups[gi]
-	if gr.row != r.row || gr.id != id {
-		if len(gr.keys) == 1 {
-			gr.out[0], gr.present[0] = scalarseam.NodeScalar[lpg.PropertyScalar](g, uint64(id), gr.keys, &gr.hint)
-		} else {
-			scalarseam.NodeScalars(g, uint64(id), gr.keys, &gr.hint, gr.out, gr.present)
-		}
-		gr.row, gr.id = r.row, id
-	}
-	return gr.out[ki], gr.present[ki]
-}
-
-// resolves returns the bag resolutions the groups' reads ran.
-func (r *propRowReads) resolves() int {
-	n := 0
-	for i := range r.groups {
-		n += r.groups[i].hint.Resolves
-	}
-	return n
-}
-
-// propRowReadsBox lends one [propRowReads] to one caller at a time.
-//
-// # Concurrency
-//
-// Safe for concurrent use: [propRowReadsBox.take] hands the state out with an
-// atomic Swap and [propRowReadsBox.give] returns it with Store, so at most one
-// goroutine holds it; a concurrent caller gets nil and reads directly.
-type propRowReadsBox struct {
-	idle atomic.Pointer[propRowReads]
-	own  *propRowReads
-}
-
-// newPropRowReadsBox returns a box holding the read state of specs.
-func newPropRowReadsBox(specs []readGroupSpec) *propRowReadsBox {
-	b := &propRowReadsBox{own: newPropRowReads(specs)}
-	b.idle.Store(b.own)
-	return b
-}
-
-// take returns the read state, started on a new row, or nil when another
-// goroutine holds it.
-func (b *propRowReadsBox) take() *propRowReads {
-	r := b.idle.Swap(nil)
-	if r != nil {
-		r.nextRow()
-	}
-	return r
-}
-
-// give returns r, taken by [propRowReadsBox.take], to the box; nil is a no-op.
-func (b *propRowReadsBox) give(r *propRowReads) {
-	if r != nil {
-		b.idle.Store(r)
-	}
-}
-
-// typedScratch is the per-row state of one [rowTypedPredicate]: the property
-// reads, and one entry per leaf that reads a property, indexed by
-// [typedPred.leaf]. One goroutine holds it at a time ([rowTypedPredicate.eval]).
+// typedScratch is the state that one [rowTypedPredicate] keeps between rows: one entry per
+// leaf that keeps something, indexed by [typedPred.leaf], and the relationship that the leaves read
+// of the row (typed_rels.go). One goroutine holds it at a time ([rowTypedPredicate.eval]).
 type typedScratch struct {
-	reads  *propRowReads
 	leaves []typedLeafScratch
+	rel    scratchRel
 }
 
 // typedLeafScratch is the state of one typed leaf: for a [typedPredRowDate]
-// leaf, the memo of its operand.
+// leaf, the memo of its operand; for a property of a relationship, its token, 0 until it is known.
 type typedLeafScratch struct {
+	token uint32
 	// memoSet reports that memoDays and memoOK hold the operand computed for
 	// the cell value memoIn (a scalar-column operand) or for the stored day
 	// count memoKey (a node-property operand; rmp #3352).
@@ -300,7 +135,7 @@ func parseRowDateOperand(e ast.Expression, schema map[string]int, bopts *buildOp
 // argument that is a literal, a parameter, or a map literal of literals and
 // parameters: a value fixed for the statement.
 func isConstantDurationCall(fi *ast.FunctionInvocation) bool {
-	if len(fi.Namespace) != 0 || fi.Distinct || fi.CountStar || len(fi.Args) != 1 || !strings.EqualFold(fi.Name, "duration") {
+	if fi.Distinct || fi.CountStar || len(fi.Args) != 1 || fi.Builtin() != "duration" {
 		return false
 	}
 	if ml, isMap := fi.Args[0].(*ast.MapLiteral); isMap {
@@ -354,27 +189,27 @@ func dateEpochDays(d expr.DateValue) (int64, bool) {
 // variable is not bound as the boxed path binds it, its cell is not a Date, or
 // the operand is not a calendar Date or raised an error (the boxed path then
 // raises it).
-func (tp *typedPred) rowDateOperandDays(row exec.Row, vars []boundVar, rp *rowTypedPredicate, sc *typedScratch) (int64, bool) {
+func (tp *typedPred) rowDateOperandDays(c *rowEval) (int64, bool) {
 	if tp.opProp != "" {
-		return tp.nodePropOperandDays(row, vars, rp, sc)
+		return tp.nodePropOperandDays(c)
 	}
-	b := &vars[tp.opWalkIdx]
+	b, rp := &c.vars[tp.opWalkIdx], c.rp
 	// The binding the boxed path gives the variable: an entity kind may be
 	// rebuilt from other columns, and a gated plan leaves a variable it does not
 	// name unbound unless it is a scalar pass-through column.
 	if b.kind&bindEntityKinds != 0 || (rp.bp.gated && b.kind&(bindScalarPassThrough|bindScalarUsed) == 0) {
 		return 0, false
 	}
-	if b.col >= len(row) {
+	if b.col >= len(c.row) {
 		return 0, false
 	}
-	d, isDate := row[b.col].(expr.DateValue)
+	d, isDate := c.row[b.col].(expr.DateValue)
 	if !isDate {
 		return 0, false
 	}
 	var ls *typedLeafScratch
-	if sc != nil {
-		ls = &sc.leaves[tp.leaf]
+	if c.sc != nil {
+		ls = &c.sc.leaves[tp.leaf]
 		if ls.memoSet && ls.memoIn == d {
 			return ls.memoDays, ls.memoOK
 		}
@@ -397,18 +232,18 @@ func (tp *typedPred) rowDateOperandDays(row exec.Row, vars []boundVar, rp *rowTy
 
 // nodePropOperandDays is [typedPred.rowDateOperandDays] for a node-property
 // operand (rmp #3352). The operand node must be bound as the boxed path binds a
-// plain node ([rowNodeID]); its property is read with the rest of the operand
-// node's keys ([typedPred.readOperand]) and must hold a Date. An absent or non-Date property, like a shift that
+// plain node ([rowEval.nodeID]); its property is read through the kept nodes
+// ([rowEval.property]) and must hold a Date. An absent or non-Date property, like a shift that
 // raises or leaves the calendar, leaves the row undecided: the boxed path then
 // answers it, raising what it raises. The shift is computed at most once per
 // distinct stored day count while the scratch is held.
-func (tp *typedPred) nodePropOperandDays(row exec.Row, vars []boundVar, rp *rowTypedPredicate, sc *typedScratch) (int64, bool) {
-	bp := rp.bp
-	id, ok := rowNodeID(row, &vars[tp.opWalkIdx], bp)
+func (tp *typedPred) nodePropOperandDays(c *rowEval) (int64, bool) {
+	rp := c.rp
+	id, ok := c.nodeID(&c.vars[tp.opWalkIdx])
 	if !ok {
 		return 0, false
 	}
-	pv, present := tp.readOperand(bp.g, id, sc)
+	pv, present := c.property(id, tp.opProp)
 	if !present {
 		return 0, false
 	}
@@ -420,14 +255,14 @@ func (tp *typedPred) nodePropOperandDays(row exec.Row, vars []boundVar, rp *rowT
 		return stored, true
 	}
 	var ls *typedLeafScratch
-	if sc != nil {
-		ls = &sc.leaves[tp.leaf]
+	if c.sc != nil {
+		ls = &c.sc.leaves[tp.leaf]
 	}
 	if ls != nil && ls.memoSet && ls.memoKey == stored {
 		return ls.memoDays, ls.memoOK
 	}
 	rp.boundEvals.Add(1)
-	v, err := evalRowExpr(bp.bopts, tp.shift, expr.NewRowContext(tp.opLayout, []expr.Value{storedDate(stored)}), rp.params, rp.reg)
+	v, err := evalRowExpr(rp.bp.bopts, tp.shift, expr.NewRowContext(tp.opLayout, []expr.Value{storedDate(stored)}), rp.params, rp.reg)
 	rd, isRD := v.(expr.DateValue)
 	days, dayOK := int64(0), err == nil && isRD
 	if dayOK {

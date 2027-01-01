@@ -34,6 +34,7 @@ func newPresenceUse(keys ...string) *nodeScalarUse {
 // placeholder under exactly the keys its mask names. This is what lets the row
 // path answer with a selection instead of an allocation.
 func TestInternPresenceMaps_TableCoversEverySubset(t *testing.T) {
+	t.Parallel()
 	u := newPresenceUse("since", "weight")
 
 	if got, want := len(u.presenceMaps), 1<<2; got != want {
@@ -75,6 +76,7 @@ func TestInternPresenceMaps_TableCoversEverySubset(t *testing.T) {
 // per-row build returned a nil expr.MapValue in that case and the interned table
 // must keep returning exactly that.
 func TestInternPresenceMaps_EmptySetIsNil(t *testing.T) {
+	t.Parallel()
 	u := newPresenceUse("since")
 	if u.presenceMaps[0] != nil {
 		t.Errorf("presenceMaps[0] = %v, want nil: no key present must stay an ABSENT map, "+
@@ -87,6 +89,7 @@ func TestInternPresenceMaps_EmptySetIsNil(t *testing.T) {
 // nil so the row path falls back to the per-row build, rather than materialising
 // 2^N maps.
 func TestInternPresenceMaps_BoundedByKeyCount(t *testing.T) {
+	t.Parallel()
 	keys := make([]string, 0, presenceInternMaxKeys+1)
 	for i := 0; i <= presenceInternMaxKeys; i++ {
 		keys = append(keys, string(rune('a'+i)))
@@ -108,6 +111,7 @@ func TestInternPresenceMaps_BoundedByKeyCount(t *testing.T) {
 // presence-only key interns nothing at all — the overwhelmingly common case,
 // which must not pay for a table it will never consult.
 func TestInternPresenceMaps_NoKeysLeavesTableNil(t *testing.T) {
+	t.Parallel()
 	u := newPresenceUse()
 	if u.presenceMaps != nil || u.presenceKeyOrder != nil {
 		t.Errorf("interned a table for a variable with no presence keys: maps=%v order=%v",

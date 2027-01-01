@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -17,13 +18,11 @@ import (
 //	n.prop = $name   or   $name = n.prop
 //
 // The query text alone does not reveal the type of n.prop: it depends on the
-// data stored under that property. The only authoritative, declared type signal
-// the engine has is an index on (label, prop) — an int64 hash index proves the
-// property is Integer, a string hash index proves String, and so on. Callers
-// supply a PropTypeResolver that maps (label, prop) to the indexed key kind;
-// only when the resolver returns ok=true is the parameter recorded. Parameters
-// whose type cannot be determined are omitted from the map and thus accepted
-// unconditionally by CheckParams.
+// data stored under that property. Callers supply a PropTypeResolver that maps
+// (label, prop) to a kind declared by the schema (the engine uses a
+// property-type constraint, D655); only when the resolver returns ok=true is
+// the parameter recorded. Parameters whose type cannot be determined are
+// omitted from the map and thus accepted unconditionally by CheckParams.
 //
 // Callers use the returned map with CheckParams to validate that the params map
 // supplied at Run time is type-compatible before query execution.
@@ -46,8 +45,8 @@ func (e *ParamTypeError) Error() string {
 }
 
 // PropTypeResolver returns the declared expr.Kind of a (nodeLabel, property)
-// pair when an authoritative type signal exists for it — in practice, an index
-// whose key type is known. label is empty when the property is read from an
+// pair when an authoritative type signal exists for it — in practice, a
+// property-type constraint. label is empty when the property is read from an
 // unlabelled scan. ok is false when no type is known, in which case the caller
 // keeps its conservative default.
 //
@@ -170,7 +169,10 @@ func recordParam(out map[string]expr.Kind, name, label, prop string, resolve Pro
 // mismatch found, or nil when all checked parameters are type-compatible.
 //
 // Parameters present in params but absent from inferred are silently accepted
-// (they may be referenced in positions the pass does not yet analyse).
+// (they may be referenced in positions the pass does not yet analyse). An
+// INTEGER and a FLOAT are compatible with each other: openCypher numeric
+// equality is cross-type (5 = 5.0 is true), so neither can be refused for the
+// other.
 func CheckParams(inferred map[string]expr.Kind, params map[string]expr.Value) error {
 	for name, wantKind := range inferred {
 		v, ok := params[name]
@@ -182,8 +184,8 @@ func CheckParams(inferred map[string]expr.Kind, params map[string]expr.Value) er
 			// NULL is compatible with any expected type per Cypher three-valued logic.
 			continue
 		}
-		if v.Kind() != wantKind {
-			return &ParamTypeError{Name: name, Expected: wantKind, Got: v.Kind()}
+		if got := v.Kind(); got != wantKind && (!isNumericKind(got) || !isNumericKind(wantKind)) {
+			return &ParamTypeError{Name: name, Expected: wantKind, Got: got}
 		}
 	}
 	return nil
@@ -214,7 +216,11 @@ func (e *ErrParamMissing) Error() string {
 // treating the missing parameter as NULL.
 func CollectParamNames(q ast.Query) []string {
 	seen := make(map[string]struct{})
-	collectParamNamesQuery(q, seen)
+	for n := range ast.Walk(q) {
+		if p, ok := n.(*ast.Parameter); ok {
+			seen[p.Name] = struct{}{}
+		}
+	}
 	if len(seen) == 0 {
 		return []string{}
 	}
@@ -224,7 +230,7 @@ func CollectParamNames(q ast.Query) []string {
 	}
 	// Deterministic order: sort so the first missing parameter reported is
 	// predictable and tests can rely on it.
-	sortStrings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -240,260 +246,5 @@ func CheckParamPresence(refs []string, params map[string]expr.Value) error {
 	return nil
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AST walker — internal helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-func collectParamNamesQuery(q ast.Query, seen map[string]struct{}) {
-	switch v := q.(type) {
-	case *ast.SingleQuery:
-		collectParamNamesSingle(v, seen)
-	case *ast.MultiQuery:
-		for _, part := range v.Parts {
-			collectParamNamesSingle(part, seen)
-		}
-	}
-}
-
-func collectParamNamesSingle(q *ast.SingleQuery, seen map[string]struct{}) {
-	if q == nil {
-		return
-	}
-	for _, c := range q.ReadingClauses {
-		collectParamNamesReadingClause(c, seen)
-	}
-	for _, c := range q.UpdatingClauses {
-		collectParamNamesUpdatingClause(c, seen)
-	}
-	if q.Return != nil {
-		collectParamNamesProjection(q.Return.Projection, seen)
-	}
-}
-
-func collectParamNamesReadingClause(c ast.ReadingClause, seen map[string]struct{}) {
-	switch v := c.(type) {
-	case *ast.Match:
-		collectParamNamesPattern(v.Pattern, seen)
-		if v.Where != nil {
-			collectParamNamesExpr(v.Where.Predicate, seen)
-		}
-	case *ast.OptionalMatch:
-		collectParamNamesPattern(v.Pattern, seen)
-		if v.Where != nil {
-			collectParamNamesExpr(v.Where.Predicate, seen)
-		}
-	case *ast.Unwind:
-		collectParamNamesExpr(v.Expr, seen)
-	case *ast.Call:
-		for _, a := range v.Args {
-			collectParamNamesExpr(a, seen)
-		}
-	case *ast.With:
-		collectParamNamesProjection(v.Projection, seen)
-		if v.Where != nil {
-			collectParamNamesExpr(v.Where.Predicate, seen)
-		}
-	case *ast.CallSubquery:
-		for _, branch := range ast.QueryBranches(v.Query) {
-			collectParamNamesSingle(branch, seen)
-		}
-	}
-}
-
-func collectParamNamesUpdatingClause(c ast.UpdatingClause, seen map[string]struct{}) {
-	switch v := c.(type) {
-	case *ast.Create:
-		collectParamNamesPattern(v.Pattern, seen)
-	case *ast.Merge:
-		collectParamNamesPathPattern(v.Pattern, seen)
-		for _, item := range v.OnMatch {
-			collectParamNamesSetItem(item, seen)
-		}
-		for _, item := range v.OnCreate {
-			collectParamNamesSetItem(item, seen)
-		}
-	case *ast.Set:
-		for _, item := range v.Items {
-			collectParamNamesSetItem(item, seen)
-		}
-	case *ast.Delete:
-		for _, e := range v.Expressions {
-			collectParamNamesExpr(e, seen)
-		}
-	case *ast.DetachDelete:
-		for _, e := range v.Expressions {
-			collectParamNamesExpr(e, seen)
-		}
-	case *ast.Remove:
-		for _, item := range v.Items {
-			// RemoveItem.Target is the property expression or variable.
-			collectParamNamesExpr(item.Target, seen)
-		}
-	case *ast.Call:
-		for _, a := range v.Args {
-			collectParamNamesExpr(a, seen)
-		}
-	}
-}
-
-func collectParamNamesProjection(p *ast.Projection, seen map[string]struct{}) {
-	if p == nil {
-		return
-	}
-	for _, item := range p.Items {
-		collectParamNamesExpr(item.Expr, seen)
-	}
-	for _, o := range p.OrderBy {
-		collectParamNamesExpr(o.Expr, seen)
-	}
-	collectParamNamesExpr(p.Skip, seen)
-	collectParamNamesExpr(p.Limit, seen)
-}
-
-func collectParamNamesPattern(pat *ast.Pattern, seen map[string]struct{}) {
-	if pat == nil {
-		return
-	}
-	for _, pp := range pat.Paths {
-		collectParamNamesPathPattern(pp, seen)
-	}
-}
-
-func collectParamNamesPathPattern(pp *ast.PathPattern, seen map[string]struct{}) {
-	if pp == nil {
-		return
-	}
-	el := pp.Head
-	for el != nil {
-		if el.Node != nil && el.Node.Properties != nil {
-			collectParamNamesExpr(el.Node.Properties, seen)
-		}
-		if el.Relationship != nil && el.Relationship.Properties != nil {
-			collectParamNamesExpr(el.Relationship.Properties, seen)
-		}
-		el = el.Next
-	}
-}
-
-func collectParamNamesSetItem(item *ast.SetItem, seen map[string]struct{}) {
-	if item == nil {
-		return
-	}
-	if item.Value != nil {
-		collectParamNamesExpr(item.Value, seen)
-	}
-}
-
-// collectParamNamesExpr recursively collects *ast.Parameter names from e.
-func collectParamNamesExpr(e ast.Expression, seen map[string]struct{}) {
-	if e == nil {
-		return
-	}
-	switch v := e.(type) {
-	case *ast.Parameter:
-		seen[v.Name] = struct{}{}
-
-	case *ast.BinaryOp:
-		collectParamNamesExpr(v.Left, seen)
-		collectParamNamesExpr(v.Right, seen)
-
-	case *ast.UnaryOp:
-		collectParamNamesExpr(v.Operand, seen)
-
-	case *ast.Property:
-		collectParamNamesExpr(v.Receiver, seen)
-
-	case *ast.FunctionInvocation:
-		for _, a := range v.Args {
-			collectParamNamesExpr(a, seen)
-		}
-
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			collectParamNamesExpr(el, seen)
-		}
-
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			collectParamNamesExpr(val, seen)
-		}
-
-	case *ast.MapProjection:
-		collectParamNamesExpr(v.Subject, seen)
-		for _, item := range v.Items {
-			if item.Value != nil {
-				collectParamNamesExpr(item.Value, seen)
-			}
-		}
-
-	case *ast.CaseExpression:
-		collectParamNamesExpr(v.Subject, seen)
-		for _, alt := range v.Alternatives {
-			collectParamNamesExpr(alt.Condition, seen)
-			collectParamNamesExpr(alt.Consequent, seen)
-		}
-		collectParamNamesExpr(v.ElseExpr, seen)
-
-	case *ast.ListComprehension:
-		collectParamNamesExpr(v.Source, seen)
-		collectParamNamesExpr(v.Predicate, seen)
-		collectParamNamesExpr(v.Projection, seen)
-
-	case *ast.PatternComprehension:
-		collectParamNamesPathPattern(v.Pattern, seen)
-		collectParamNamesExpr(v.Predicate, seen)
-		collectParamNamesExpr(v.Projection, seen)
-
-	case *ast.SubscriptExpr:
-		collectParamNamesExpr(v.Expr, seen)
-		collectParamNamesExpr(v.Index, seen)
-
-	case *ast.SliceExpr:
-		collectParamNamesExpr(v.Expr, seen)
-		collectParamNamesExpr(v.From, seen)
-		collectParamNamesExpr(v.To, seen)
-
-	case *ast.LabelPredicate:
-		collectParamNamesExpr(v.Receiver, seen)
-
-	case *ast.ExistsSubquery:
-		collectParamNamesPattern(v.Pattern, seen)
-		if v.Where != nil {
-			collectParamNamesExpr(v.Where.Predicate, seen)
-		}
-		for _, branch := range ast.QueryBranches(v.Query) {
-			collectParamNamesSingle(branch, seen)
-		}
-
-	case *ast.CountSubquery:
-		collectParamNamesPattern(v.Pattern, seen)
-		for _, branch := range ast.QueryBranches(v.Query) {
-			collectParamNamesSingle(branch, seen)
-		}
-
-	case *ast.CollectSubquery:
-		for _, branch := range ast.QueryBranches(v.Query) {
-			collectParamNamesSingle(branch, seen)
-		}
-
-	// Leaves: literals and variables carry no parameter references.
-	case *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral,
-		*ast.BoolLiteral, *ast.NullLiteral, *ast.Variable,
-		*ast.OverflowIntLit:
-		// nothing
-	}
-}
-
-// sortStrings is a portable ascending sort for a string slice.
-func sortStrings(s []string) {
-	// insertion sort is fine for the small param-name sets expected in practice.
-	for i := 1; i < len(s); i++ {
-		key := s[i]
-		j := i - 1
-		for j >= 0 && s[j] > key {
-			s[j+1] = s[j]
-			j--
-		}
-		s[j+1] = key
-	}
-}
+// isNumericKind reports whether k is INTEGER or FLOAT.
+func isNumericKind(k expr.Kind) bool { return k == expr.KindInteger || k == expr.KindFloat }

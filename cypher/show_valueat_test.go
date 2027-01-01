@@ -18,15 +18,12 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func showFixture(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{
 		`CREATE (:P {name: 'x'})`,
@@ -48,6 +45,7 @@ func showFixture(t *testing.T) *cypher.Engine {
 // TestShow_ValueAtDeliversValues is the gate: every declared column of a SHOW
 // row must come back non-nil through the positional accessor.
 func TestShow_ValueAtDeliversValues(t *testing.T) {
+	t.Parallel()
 	for _, q := range []string{
 		`SHOW INDEXES`,
 		`SHOW INDEXES YIELD name`,
@@ -86,6 +84,7 @@ func TestShow_ValueAtDeliversValues(t *testing.T) {
 // positional accessor and the map accessor must describe the same row. Record()
 // kept working throughout, so comparing the two is what would have caught this.
 func TestShow_ValueAtAgreesWithRecord(t *testing.T) {
+	t.Parallel()
 	eng := showFixture(t)
 	res, err := eng.RunAny(context.Background(), `SHOW INDEXES`, nil)
 	if err != nil {

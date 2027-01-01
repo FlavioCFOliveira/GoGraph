@@ -1,0 +1,47 @@
+package paged
+
+import (
+	"context"
+	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+)
+
+// PurgeActionsForTest returns the record purger chain c's purge worker runs
+// (index → user keys → dense → records → schema). A test calls it only after
+// [undo.Purger.Close] stopped that worker: the chain's scratch memory serves
+// one goroutine at a time. Test-only seam (sprint decision D558: a re-walk of
+// a rolled-back transaction's purge, as a restart runs it).
+func PurgeActionsForTest(c *Components) undo.RecordPurger { return c.purgeActions }
+
+// SetCloseQuiesceWaitForTest replaces DefaultCloseQuiesceWait for c, so a test
+// can prove Close's bound without waiting the default (task 3488).
+func SetCloseQuiesceWaitForTest(c *Components, d time.Duration) { c.quiesceWait = d }
+
+// AdmissionForTest returns the write-admission limit of g and the slots held now.
+func AdmissionForTest[N comparable, W any](g *Graph[N, W]) (limit, held int) {
+	return g.admit.limit, g.admit.held()
+}
+
+// AdmissionLimitForTest is admissionLimit.
+func AdmissionLimitForTest(streams int, shared int64) int { return admissionLimit(streams, shared) }
+
+// WriterMemoryEstimate is writerMemoryEstimate.
+const WriterMemoryEstimate = writerMemoryEstimate
+
+// DeleteRelUnendedForTest deletes relationship id as [Tx.DeleteRel] does, but
+// without ending the write: what a new kind of write that forgets
+// [Tx.endWrite] would do (rmp #3968).
+func DeleteRelUnendedForTest[N comparable, W any](ctx context.Context, t *Tx[N, W], id uint64) error {
+	return t.deleteRel(ctx, id)
+}
+
+// DeleteRelPanickingForTest deletes relationship id as [Tx.DeleteRel] does and
+// panics with p before the write ends (rmp #3968).
+func DeleteRelPanickingForTest[N comparable, W any](ctx context.Context, t *Tx[N, W], id uint64, p any) (err error) {
+	defer t.endWrite(&err)
+	if err := t.deleteRel(ctx, id); err != nil {
+		return err
+	}
+	panic(p)
+}

@@ -16,8 +16,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // rowWasteGraph builds entities entities, each awarded perEntity contracts
@@ -25,7 +25,7 @@ import (
 // every tenth entity perEntity more contracts (:Contract)-[:AWARDED_BY]->(e).
 func rowWasteGraph(tb testing.TB, entities, perEntity int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	e := NewEngine(g)
 	for _, q := range []string{
 		fmt.Sprintf("UNWIND range(0, %d) AS i CREATE (:Entity {key: i})", entities-1),

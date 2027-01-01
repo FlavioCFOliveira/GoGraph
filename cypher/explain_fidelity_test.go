@@ -38,8 +38,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // planShape renders a captured tree's STRUCTURE — operator names, their details
@@ -109,7 +109,7 @@ func executedShape(t *testing.T, eng *cypher.Engine, query string, params map[st
 // age, which is enough for the index-seek and join substitutions to fire.
 func seedFidelityGraph(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
 	for i := 0; i < 300; i++ {
@@ -121,21 +121,21 @@ func seedFidelityGraph(t *testing.T) *cypher.Engine {
 
 // statsReorderQuery is a disjoint two-component MATCH whose drive order the
 // planner decides from a PROPERTY STATISTIC: the :A arm is filtered by a range
-// predicate the equi-depth histogram estimates at ~98 of 5 000 rows, the :B arm is
-// an MCV-exact single row, and promoting :B pays the 5 000-row scan once instead
-// of 98 times. It is the shape rmp #2766 added and rmp #2771 had to make
+// predicate the equi-depth histogram estimates at 19 of 1 000 rows, the :B arm is
+// an MCV-exact single row, and promoting :B pays the 1 000-row scan once instead
+// of 19 times. It is the shape rmp #2766 added and rmp #2771 had to make
 // deterministic.
-const statsReorderQuery = "MATCH (a:A) WHERE a.x > 4900 MATCH (b:B {y: 7}) " +
+const statsReorderQuery = "MATCH (a:A) WHERE a.x > 980 MATCH (b:B {y: 7}) " +
 	"RETURN a.x AS ax, b.y AS bv"
 
-// seedStatsReorderEngine builds the graph statsReorderQuery plans over: 5 000 :A
-// nodes carrying a uniform integer the histogram summarises well, and 2 000 :B
+// seedStatsReorderEngine builds the graph statsReorderQuery plans over: 1 000 :A
+// nodes carrying a uniform integer the histogram summarises well, and 400 :B
 // nodes with a distinct y so `b.y = 7` is an MCV-exact single row. Statistics are
 // refreshed, because the reorder consults them and an engine that never refreshed
 // has no collector at all.
 //
 // withLiveHistory decides whether MVCC version records are LIVE when the query is
-// planned. That is not decoration: [lpg.Graph.LabelCountExact] declines the moment
+// planned. That is not decoration: the deleted lpg.Graph.LabelCountExact declines the moment
 // any node-life or label-delta record is unreclaimed, and the rendering surfaces
 // and the execution build resolve their label counts through DIFFERENT resolvers —
 // [cypher.Engine.ExplainLogical] and [cypher.Engine.ExplainTable] read present-time,
@@ -150,7 +150,7 @@ const statsReorderQuery = "MATCH (a:A) WHERE a.x > 4900 MATCH (b:B {y: 7}) " +
 // here mentions, so it changes no result and no count the planner reads.
 func seedStatsReorderEngine(t *testing.T, withLiveHistory bool) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	seedLabelled := func(prefix, label, prop string, n int) {
 		for i := 0; i < n; i++ {
 			key := fmt.Sprintf("%s%d", prefix, i)
@@ -165,8 +165,8 @@ func seedStatsReorderEngine(t *testing.T, withLiveHistory bool) *cypher.Engine {
 			}
 		}
 	}
-	seedLabelled("a", "A", "x", 5000)
-	seedLabelled("b", "B", "y", 2000)
+	seedLabelled("a", "A", "x", 1000)
+	seedLabelled("b", "B", "y", 400)
 
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
@@ -182,10 +182,6 @@ func seedStatsReorderEngine(t *testing.T, withLiveHistory bool) *cypher.Engine {
 		}
 		if err := g.SetNodeLabel("zz-unrelated", "ZZUnrelated"); err != nil {
 			t.Fatal(err)
-		}
-		if n := g.NodeLifeVersionCount(); n == 0 {
-			t.Fatal("no node-life record survived the write, so this engine is not in " +
-				"the live-history state the test asked for")
 		}
 	}
 	return eng
@@ -367,7 +363,7 @@ func TestExplainFidelity_UnboundParameterDivergesFromTheRun(t *testing.T) {
 //
 // That difference was invisible until a plan decision started depending on a
 // PROPERTY STATISTIC (rmp #2766), because the statistics' denominator is a live
-// label count and [lpg.Graph.LabelCountExact] declines the moment MVCC history is
+// label count and the deleted lpg.Graph.LabelCountExact declines the moment MVCC history is
 // live — for the pinned resolver, and not for the present-time one. The estimate
 // was therefore demoted on one side and not the other, and EXPLAIN named a drive
 // order the engine did not take.

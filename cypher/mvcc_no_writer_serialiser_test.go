@@ -5,7 +5,7 @@ package cypher_test
 //
 // # What was there, and what it cost
 //
-// `Engine.writeMu` was held for the whole of every autocommit statement and, worse,
+// The writer lock of the engine was held for the whole of every autocommit statement and, worse,
 // from BEGIN to COMMIT of every explicit transaction. That made a store-less engine
 // single-writer by construction — exactly what the store semaphore does on a
 // WAL-backed one — and it SURVIVED rmp #2320's removal of the visibility barrier: the
@@ -13,7 +13,7 @@ package cypher_test
 // write-scaling arm measured 0.750x at sixteen writers while the WAL arm reached
 // 7.886x.
 //
-// It also stalled callers without bound. `Engine.lockWriter` took it with a plain
+// It also stalled callers without bound. The engine took it with a plain
 // Lock and was NOT context-aware, so an autocommit write blocked for the entire
 // tenure of an open explicit transaction with the caller's deadline IGNORED —
 // measured at TEN MINUTES against a 200 ms deadline, the unfixed sibling of the
@@ -30,8 +30,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestNoWriterSerialiser_AutocommitWritesGenuinelyOverlap asserts that two
@@ -48,7 +47,7 @@ import (
 // is why the writers use a property write on their own key: each carries a distinct
 // key so nothing they do can conflict.
 func TestNoWriterSerialiser_AutocommitWritesGenuinelyOverlap(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -137,7 +136,7 @@ func TestNoWriterSerialiser_AutocommitWritesGenuinelyOverlap(t *testing.T) {
 // trivially — at which point it should be strengthened into the liveness assertion
 // rmp #2305's AC4 asks for.
 func TestNoWriterSerialiser_AnIdleTransactionDoesNotStallAutocommitUnboundedly(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	tx, err := eng.BeginTx(context.Background())
@@ -194,7 +193,7 @@ func TestNoWriterSerialiser_AnIdleTransactionDoesNotStallAutocommitUnboundedly(t
 // serialization error here would mean the conflict predicate is refusing disjoint
 // writers — which would be a defect, not the price of concurrency.
 func TestNoWriterSerialiser_ConcurrentWritersDoNotFalselyConflict(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

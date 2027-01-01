@@ -6,7 +6,7 @@ package cypher
 //
 // # The defect these tests pin
 //
-// [Engine.scanLabelProperty] read the LIVE property bag, which carries an
+// The scan of the DDL read the LIVE property bag, which carries an
 // explicit transaction's EAGER, UNCOMMITTED mutations. An open transaction that
 // had eagerly FILLED the property therefore made a violating node look
 // compliant: the DDL succeeded, and the rollback then left a committed node with
@@ -42,7 +42,7 @@ package cypher
 // write-time reservation: [Engine.BeginTx] allocates the transaction's
 // touched-node set only when a NOT NULL constraint is ALREADY active, so a
 // transaction that began before the constraint existed has none and its
-// commit-time [touchedNodes.checkNotNullConstraints] is a no-op.
+// commit-time check is a no-op.
 //
 // rmp #2798 answered with BOTH views: the DDL was refused when the committed
 // state violated OR when the live state did. rmp #2936 then gave such a
@@ -62,29 +62,32 @@ package cypher
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	pagedindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 // notNullDDL is the statement under test on every arm below.
 const notNullDDL = `CREATE CONSTRAINT c_email FOR (n:Person) REQUIRE n.email IS NOT NULL`
 
-// notNullViolationMsg is the fragment validatePreExisting produces when the
-// pre-existing data fails the NOT NULL check. Asserting it stops an arm passing
-// on an unrelated refusal (a name clash, a cancelled context).
-const notNullViolationMsg = "pre-existing node has a null value"
+// notNullViolationMsg is the fragment the paged engine's CREATE CONSTRAINT
+// produces when the committed data fails the NOT NULL check. Asserting it stops
+// an arm passing on an unrelated refusal (a name clash, a cancelled context).
+const notNullViolationMsg = "property is null on a node carrying the constrained label in its committed state"
 
 // notNullEngine seeds :Person nodes from tag -> email, where an empty email
 // means the node carries NO email property at all, plus one :Other node "o1"
 // with no email for the add-label shape. The engine has no constraint yet.
 func notNullEngine(tb testing.TB, emails map[string]string) *Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for key, email := range emails {
 		if err := g.SetNodeLabel(key, "Person"); err != nil {
 			tb.Fatalf("seed label %s: %v", key, err)
@@ -106,7 +109,6 @@ func notNullEngine(tb testing.TB, emails map[string]string) *Engine {
 		tb.Fatalf("seed tag o1: %v", err)
 	}
 	e := NewEngine(g)
-	e.parallelBackfillEnabled = false
 	return e
 }
 
@@ -123,10 +125,10 @@ func notNullCompliantFixture() map[string]string {
 	return map[string]string{"k1": "a@x", "k2": "b@x", "k3": "c@x"}
 }
 
-// notNullDDLUnderOpenTx runs eager inside an explicit transaction, then runs the
-// NOT NULL DDL while that transaction is still open, and returns the DDL's
-// verdict together with whether the constraint ended up registered. The
-// transaction is rolled back before returning, so the caller reads COMMITTED
+// notNullDDLUnderOpenTx runs eager inside an explicit transaction, then starts
+// the NOT NULL DDL while that transaction is still open, rolls the transaction
+// back, and returns the DDL's verdict together with whether the constraint
+// ended up registered. The transaction is rolled back before returning, so the caller reads COMMITTED
 // state afterwards. An empty eager runs no statement, which is the no-transaction
 // control.
 func notNullDDLUnderOpenTx(tb testing.TB, e *Engine, eager string) (registered bool, err error) {
@@ -139,12 +141,86 @@ func notNullDDLUnderOpenTx(tb testing.TB, e *Engine, eager string) (registered b
 		sres, serr := tx.Exec(eager, nil)
 		drainConstraintStmt(tb, sres, serr)
 	}
-	err = runConstraintWrite(tb, e, notNullDDL)
-	registered = e.constraintReg.HasNotNull("Person", "email")
+	// The paged engine's DDL waits for the transaction that began before it, so
+	// it runs on its own goroutine and its verdict is read after the rollback.
+	ddl := straddleDDLStart(e, notNullDDL)
 	if rerr := tx.Rollback(); rerr != nil {
 		tb.Fatalf("Rollback: %v", rerr)
 	}
+	err = straddleDDLVerdict(tb, ddl)
+	registered = e.constraintReg.HasNotNull("Person", "email")
 	return registered, err
+}
+
+// notNullDDLInForce starts the NOT NULL DDL ddl on its own goroutine, returns
+// once its constraint is in force, and then requires the DDL not to complete
+// within straddleWaitProbe, because an older transaction is still open.
+//
+// The DDL puts the constraint in force at its creating commit and validates
+// the pre-existing data afterwards ([paged.Graph.CreateConstraint]). A test
+// that commits an older transaction before that point is testing a different
+// interleaving — the commit meets no constraint, its null is committed, and
+// the DDL's validation then refuses the constraint — so straddleDDLWaits, which
+// only bounds a wall-clock window, is not enough here (rmp #3619).
+func notNullDDLInForce(tb testing.TB, e *Engine, ddl string) <-chan error {
+	tb.Helper()
+	return constraintDDLInForce(tb, e, ddl, (*pagedindex.Constraints).AnyChecked)
+}
+
+// constraintDDLInForce is notNullDDLInForce for any constraint kind: it returns
+// once inForce reports the constraint ddl creates in force, and then requires
+// the DDL not to complete within straddleWaitProbe.
+func constraintDDLInForce(tb testing.TB, e *Engine, ddl string, inForce func(*pagedindex.Constraints) bool) <-chan error {
+	tb.Helper()
+	done := straddleDDLStart(e, ddl)
+	if err := awaitConstraintInForce(e, ddl, done, inForce); err != nil {
+		tb.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		tb.Fatalf("%s completed (%v) while an older transaction was still open", ddl, err)
+	case <-time.After(straddleWaitProbe):
+	}
+	return done
+}
+
+// awaitNotNullInForce waits until a NOT NULL or PROPERTY TYPE constraint is in
+// force in e's store — the engines of these tests start with none, so it is the
+// one ddl creates — and fails when ddl's verdict arrives on done first or
+// straddleDDLDeadline passes. It touches no testing.TB, so a test may run it on
+// its own goroutine.
+func awaitNotNullInForce(e *Engine, ddl string, done <-chan error) error {
+	return awaitConstraintInForce(e, ddl, done, (*pagedindex.Constraints).AnyChecked)
+}
+
+// awaitConstraintInForce waits until inForce reports a constraint in force in
+// e's store, and fails when ddl's verdict arrives on done first or
+// straddleDDLDeadline passes. Reaching the creating commit costs the same
+// whatever the seed, so the fixed bound guards a hang only. It touches no
+// testing.TB, so a test may run it on its own goroutine.
+func awaitConstraintInForce(e *Engine, ddl string, done <-chan error, inForce func(*pagedindex.Constraints) bool) error {
+	pg := pagedGraphOf(e.g)
+	if pg == nil {
+		return errors.New("the engine is not store-backed")
+	}
+	c := pg.Constraints()
+	deadline := time.NewTimer(straddleDDLDeadline)
+	defer deadline.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for !inForce(c) {
+		select {
+		case err := <-done:
+			if err == nil {
+				return fmt.Errorf("%s succeeded before its constraint was observed in force", ddl)
+			}
+			return fmt.Errorf("%s failed before its constraint was in force: %w", ddl, err)
+		case <-deadline.C:
+			return fmt.Errorf("%s did not put its constraint in force within %v", ddl, straddleDDLDeadline)
+		case <-tick.C:
+		}
+	}
+	return nil
 }
 
 // committedEmailPresent reports whether the COMMITTED graph holds an email on
@@ -294,14 +370,19 @@ func TestCreateConstraint_NotNull_EagerNullIsRefusedAtItsCommit(t *testing.T) {
 			}
 			sres, serr := tx.Exec(arm.eager, nil)
 			drainConstraintStmt(t, sres, serr)
-			if err := runConstraintWrite(t, e, notNullDDL); err != nil {
+			// The paged engine's DDL waits for the transaction that began before
+			// it: the transaction commits first, and the DDL's verdict is read after.
+			// The commit must follow the constraint's entry into force, or it
+			// meets no constraint and the DDL is rightly refused instead (rmp #3619).
+			ddl := notNullDDLInForce(t, e, notNullDDL)
+			cerr := tx.Commit()
+			if err := straddleDDLVerdict(t, ddl); err != nil {
 				t.Errorf("CREATE CONSTRAINT ... IS NOT NULL was REFUSED over compliant committed "+
 					"data because an open transaction held an eager null from %q: %v", arm.eager, err)
 			}
 			if !e.constraintReg.HasNotNull("Person", "email") {
 				t.Error("CREATE CONSTRAINT registered no NOT NULL constraint on (Person).email")
 			}
-			cerr := tx.Commit()
 			if cerr == nil {
 				t.Fatalf("the transaction that began before the constraint COMMITTED its null "+
 					"from %q under the active NOT NULL constraint", arm.eager)

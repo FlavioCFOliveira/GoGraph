@@ -12,12 +12,13 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
 // Layout of a store's write-ahead log (docs/design-wal-v2.md §2.1). Every path
 // is derived from the WAL base path walPath (dir/wal in a store directory):
 //
-//	walPath + ".control"                the control file (64 B)
+//	walPath + ".control"                the control file (256 B; 64 B in a legacy store)
 //	walPath + ".d/<016x segNo>.wal"     the segments
 //	walPath                             the sealed legacy file, or a one-frame seal stub
 //	walPath + ".lock"                   the writer's lock file
@@ -121,12 +122,46 @@ const (
 	// the file with [ErrControlCorrupt], which is what keeps such a build away
 	// from a migrated store.
 	ControlVersion uint16 = 2
+	// ControlVersionDevelopment is the control version of a paged store that a
+	// development build wrote before storage format 2.0. No released version wrote
+	// it and nothing converts it: a paged writer or log reader refuses it with
+	// [ErrEngineMismatch], and the store open says so.
+	ControlVersionDevelopment uint16 = 3
+	// ControlVersionPaged is the control version of a paged-engine store
+	// (docs/storage-format-v1.md §3.4): its log holds only [PagedVersion]
+	// frames and its store id is the one every data file header carries. A
+	// paged store's control file is written after its data files, and its
+	// durable rename is the store's creation commit point (§3.2 step 3). A
+	// current-engine writer or log reader refuses it, and a paged writer or
+	// log reader refuses every other version, with [ErrEngineMismatch].
+	ControlVersionPaged uint16 = 4
 )
 
+// ErrEngineMismatch reports a control file whose version belongs to the other
+// storage engine: a [ControlVersionPaged] file opened by the current engine,
+// or a [ControlVersionLegacy] or [ControlVersion] file opened by the paged
+// engine (storage format §3.3).
+var ErrEngineMismatch = errors.New("wal: the control file belongs to the other storage engine")
+
+// checkControlEngine reports whether a control file of version v may be
+// opened by a writer or reader of frame family fam.
+func checkControlEngine(v uint16, fam frameFamily) error {
+	if v == 0 {
+		v = ControlVersion
+	}
+	paged := fam == familyPaged
+	if v == ControlVersionDevelopment || paged != (v == ControlVersionPaged) {
+		return fmt.Errorf("%w: control version %d", ErrEngineMismatch, v)
+	}
+	return nil
+}
+
 const (
-	controlSize   = 64
+	controlSize   = 64  // control versions 1 to 3
+	controlSizeV4 = 256 // one sector (storage format §3.4)
 	segHeaderSize = 32
-	segVersion    = 2
+	segVersion    = 2 // of a legacy log
+	segVersionV6  = 3 // of a [PagedVersion] log (storage format §14.1)
 )
 
 var (
@@ -151,14 +186,168 @@ type Control struct {
 	CheckpointRedoPos uint64
 	// CreatedUnixNano is when the store id was created; diagnostic.
 	CreatedUnixNano uint64
-	// Flags holds [ControlPrefixTruncated] and [ControlLegacyV1Pending].
+	// Lineage tells the copies of a store apart: random, drawn at creation and again
+	// when a copy becomes a store of its own. [ControlVersionPaged] only, as are the
+	// fields below it.
+	Lineage uint64
+	// CheckpointSeq numbers the checkpoints: 1 at creation, one more for each.
+	CheckpointSeq uint64
+	// Incompat holds the feature flags a build must know to open the store
+	// (storage format §3.4).
+	Incompat uint64
+	// DurableFloor is the end of the CHECKPOINT record of the last checkpoint: the
+	// log was durable up to it before this file was written.
+	DurableFloor uint64
+	// Self is the identity of the control file itself.
+	Self FileIdentity
+	// Flags holds [ControlPrefixTruncated] and [ControlLegacyV1Pending]. A
+	// [ControlVersionPaged] file does not store them: the first is set when a
+	// checkpoint followed the creation (CheckpointSeq above 1).
 	Flags uint32
-	// Version is the control version: [ControlVersionLegacy] or
-	// [ControlVersion]. Zero is encoded as [ControlVersion].
+	// Version is the control version: [ControlVersionLegacy],
+	// [ControlVersion] or [ControlVersionPaged]. Zero is encoded as
+	// [ControlVersion].
 	Version uint16
 }
 
-func encodeControl(c Control) [controlSize]byte {
+// FileIdentity is what a file system keeps for one file and a copy of the file does not
+// have: its inode number, birth time and modification time. The control file records its
+// own, so that an open can tell that the directory was copied. It is a plain value.
+//
+// Concurrency: a plain value, safe for concurrent reads when no goroutine modifies it.
+type FileIdentity struct {
+	Inode              uint64
+	BirthSec, ModSec   int64
+	BirthNsec, ModNsec uint32
+	// Valid reports that the file system gave all three.
+	Valid bool
+}
+
+// Offsets of a [ControlVersionPaged] control file (storage format §3.4). Every byte not
+// named here is reserved and zero.
+const (
+	c4StoreID       = 8
+	c4Lineage       = 16
+	c4CheckpointSeq = 24
+	c4Incompat      = 32
+	c4Reserved40    = 40
+	c4OldestPos     = 56
+	c4PrevFramePos  = 64
+	c4RedoPos       = 72
+	c4DurableFloor  = 80
+	c4Created       = 88
+	c4SelfInode     = 96
+	c4SelfBirthSec  = 104
+	c4SelfModSec    = 112
+	c4SelfBirthNsec = 120
+	c4SelfModNsec   = 124
+	c4SelfValid     = 128
+	c4ChecksumAlgo  = 129
+	c4Reserved130   = 130
+	c4CRC           = 252
+)
+
+// featureNoPairCounts is the [Control.Incompat] bit of a store whose counters by label pair,
+// kinds 4 and 5 of the count store, are stale (storage format §12.7). A build that does not
+// know it still reads them. Every control file that this build writes has it, and the open of
+// a store without it publishes one before the first commit.
+const featureNoPairCounts uint64 = 1 << 0
+
+// knownIncompat is the set of the [Control.Incompat] bits this build reads.
+const knownIncompat = featureNoPairCounts
+
+// encodeControl returns the bytes of the control file c.
+func encodeControl(c Control) []byte { //nolint:gocritic // hugeParam: once per checkpoint
+	if c.Version == ControlVersionPaged {
+		return encodeControlV4(&c)
+	}
+	b := encodeControlLegacy(c)
+	return b[:]
+}
+
+func encodeControlV4(c *Control) []byte {
+	b := make([]byte, controlSizeV4)
+	le := binary.LittleEndian
+	copy(b, controlMagic[:])
+	le.PutUint16(b[4:], ControlVersionPaged)
+	le.PutUint16(b[6:], controlSizeV4)
+	le.PutUint64(b[c4StoreID:], c.StoreID)
+	le.PutUint64(b[c4Lineage:], c.Lineage)
+	le.PutUint64(b[c4CheckpointSeq:], c.CheckpointSeq)
+	le.PutUint64(b[c4Incompat:], c.Incompat)
+	le.PutUint64(b[c4OldestPos:], c.OldestRetainedPos)
+	le.PutUint64(b[c4PrevFramePos:], c.PrevFramePosAtOR)
+	le.PutUint64(b[c4RedoPos:], c.CheckpointRedoPos)
+	le.PutUint64(b[c4DurableFloor:], c.DurableFloor)
+	le.PutUint64(b[c4Created:], c.CreatedUnixNano)
+	if c.Self.Valid {
+		le.PutUint64(b[c4SelfInode:], c.Self.Inode)
+		le.PutUint64(b[c4SelfBirthSec:], uint64(c.Self.BirthSec)) //nolint:gosec // G115: i64 stored as its two's-complement bits
+		le.PutUint64(b[c4SelfModSec:], uint64(c.Self.ModSec))     //nolint:gosec // G115: as above
+		le.PutUint32(b[c4SelfBirthNsec:], c.Self.BirthNsec)
+		le.PutUint32(b[c4SelfModNsec:], c.Self.ModNsec)
+		b[c4SelfValid] = 1
+	}
+	b[c4ChecksumAlgo] = pagefile.ChecksumCRC32C
+	le.PutUint32(b[c4CRC:], crc32.Checksum(b[:c4CRC], castagnoli))
+	return b
+}
+
+// decodeControlV4 decodes a control file whose magic and version are checked. A file
+// that is intact but holds something this build does not know is a format error, not
+// damage (storage format §2.4).
+func decodeControlV4(b []byte) (Control, error) {
+	le := binary.LittleEndian
+	if len(b) != controlSizeV4 || le.Uint16(b[6:]) != controlSizeV4 || le.Uint32(b[c4CRC:]) != crc32.Checksum(b[:c4CRC], castagnoli) {
+		return Control{}, ErrControlCorrupt
+	}
+	c := Control{
+		Version:           ControlVersionPaged,
+		StoreID:           le.Uint64(b[c4StoreID:]),
+		Lineage:           le.Uint64(b[c4Lineage:]),
+		CheckpointSeq:     le.Uint64(b[c4CheckpointSeq:]),
+		Incompat:          le.Uint64(b[c4Incompat:]),
+		OldestRetainedPos: le.Uint64(b[c4OldestPos:]),
+		PrevFramePosAtOR:  le.Uint64(b[c4PrevFramePos:]),
+		CheckpointRedoPos: le.Uint64(b[c4RedoPos:]),
+		DurableFloor:      le.Uint64(b[c4DurableFloor:]),
+		CreatedUnixNano:   le.Uint64(b[c4Created:]),
+		Self: FileIdentity{
+			Inode:     le.Uint64(b[c4SelfInode:]),
+			BirthSec:  int64(le.Uint64(b[c4SelfBirthSec:])), //nolint:gosec // G115: i64 read from its two's-complement bits
+			ModSec:    int64(le.Uint64(b[c4SelfModSec:])),   //nolint:gosec // G115: as above
+			BirthNsec: le.Uint32(b[c4SelfBirthNsec:]),
+			ModNsec:   le.Uint32(b[c4SelfModNsec:]),
+			Valid:     b[c4SelfValid] == 1,
+		},
+	}
+	switch {
+	case c.Incompat&^knownIncompat != 0:
+		return Control{}, controlFormat("feature flags %#x are not known to this build, which reads version %d with flags %#x", c.Incompat, ControlVersionPaged, knownIncompat)
+	case b[c4ChecksumAlgo] != pagefile.ChecksumCRC32C:
+		return Control{}, controlFormat("checksum algorithm %d is not known to this build", b[c4ChecksumAlgo])
+	case !allZero(b[c4Reserved40:c4OldestPos]) || !allZero(b[c4Reserved130:c4CRC]):
+		return Control{}, controlFormat("reserved bytes are not zero")
+	case b[c4SelfValid] > 1 || !c.Self.Valid && c.Self != (FileIdentity{}):
+		return Control{}, controlFormat("invalid identity of the file")
+	case c.DurableFloor < c.CheckpointRedoPos:
+		return Control{}, controlFormat("the durable position %d is below the redo position %d", c.DurableFloor, c.CheckpointRedoPos)
+	case c.StoreID == 0 || c.CheckpointSeq == 0:
+		return Control{}, controlFormat("store id or checkpoint sequence is zero")
+	}
+	if c.CheckpointSeq > 1 {
+		c.Flags = ControlPrefixTruncated
+	}
+	return c, nil
+}
+
+// controlFormat returns the error of an intact control file that this build does not
+// read. It wraps [pagefile.ErrFormat].
+func controlFormat(format string, args ...any) error {
+	return fmt.Errorf("%w: control file: %s", pagefile.ErrFormat, fmt.Sprintf(format, args...))
+}
+
+func encodeControlLegacy(c Control) [controlSize]byte { //nolint:gocritic // hugeParam: once per checkpoint
 	var b [controlSize]byte
 	copy(b[0:4], controlMagic[:])
 	v := c.Version
@@ -178,6 +367,20 @@ func encodeControl(c Control) [controlSize]byte {
 }
 
 func decodeControl(b []byte) (Control, error) {
+	if len(b) >= 8 && [4]byte(b[0:4]) == controlMagic {
+		switch v := binary.LittleEndian.Uint16(b[4:6]); {
+		case v == ControlVersionPaged:
+			return decodeControlV4(b)
+		case v > ControlVersionPaged:
+			// A later layout. Every version ends with its checksum, at the length that the
+			// size field gives, so damage is not taken for one (storage format §3.4).
+			n := int(binary.LittleEndian.Uint16(b[6:8]))
+			if n < 12 || len(b) != n || binary.LittleEndian.Uint32(b[n-4:]) != crc32.Checksum(b[:n-4], castagnoli) {
+				return Control{}, ErrControlCorrupt
+			}
+			return Control{}, controlFormat("version %d is newer than version %d, the newest this build reads", v, ControlVersionPaged)
+		}
+	}
 	if len(b) != controlSize || [4]byte(b[0:4]) != controlMagic ||
 		!knownControlVersion(binary.LittleEndian.Uint16(b[4:6])) ||
 		binary.LittleEndian.Uint16(b[6:8]) != controlSize ||
@@ -199,9 +402,9 @@ func decodeControl(b []byte) (Control, error) {
 	return c, nil
 }
 
-// knownControlVersion reports whether v is a control version this build reads.
+// knownControlVersion reports whether v is a control version of the 64-byte layout.
 func knownControlVersion(v uint16) bool {
-	return v == ControlVersionLegacy || v == ControlVersion
+	return v == ControlVersionLegacy || v == ControlVersion || v == ControlVersionDevelopment
 }
 
 // newStoreID draws a non-zero random 64-bit store id.
@@ -217,10 +420,18 @@ func newStoreID() (uint64, error) {
 	}
 }
 
-func encodeSegmentHeader(storeID, segNo uint64) [segHeaderSize]byte {
+// segmentVersion returns the version of the segment headers of a log of family fam.
+func (fam frameFamily) segmentVersion() uint16 {
+	if fam == familyPaged {
+		return segVersionV6
+	}
+	return segVersion
+}
+
+func encodeSegmentHeader(fam frameFamily, storeID, segNo uint64) [segHeaderSize]byte {
 	var b [segHeaderSize]byte
 	copy(b[0:4], segmentMagic[:])
-	binary.LittleEndian.PutUint16(b[4:6], segVersion)
+	binary.LittleEndian.PutUint16(b[4:6], fam.segmentVersion())
 	binary.LittleEndian.PutUint16(b[6:8], segHeaderSize)
 	binary.LittleEndian.PutUint64(b[8:16], storeID)
 	binary.LittleEndian.PutUint64(b[16:24], segNo)
@@ -230,9 +441,14 @@ func encodeSegmentHeader(storeID, segNo uint64) [segHeaderSize]byte {
 
 // decodeSegmentHeader validates a segment header and returns its store id and
 // segment number.
-func decodeSegmentHeader(b []byte) (storeID, segNo uint64, err error) {
+func decodeSegmentHeader(fam frameFamily, b []byte) (storeID, segNo uint64, err error) {
+	if fam == familyPaged && len(b) == segHeaderSize && [4]byte(b[0:4]) == segmentMagic &&
+		binary.LittleEndian.Uint32(b[28:32]) == crc32.Checksum(b[0:28], castagnoli) &&
+		(binary.LittleEndian.Uint16(b[4:6]) != segVersionV6 || binary.LittleEndian.Uint32(b[24:28]) != 0) {
+		return 0, 0, fmt.Errorf("%w: WAL segment header of version %d, this build reads version %d", pagefile.ErrFormat, binary.LittleEndian.Uint16(b[4:6]), segVersionV6)
+	}
 	if len(b) != segHeaderSize || [4]byte(b[0:4]) != segmentMagic ||
-		binary.LittleEndian.Uint16(b[4:6]) != segVersion ||
+		binary.LittleEndian.Uint16(b[4:6]) != fam.segmentVersion() ||
 		binary.LittleEndian.Uint16(b[6:8]) != segHeaderSize ||
 		binary.LittleEndian.Uint32(b[28:32]) != crc32.Checksum(b[0:28], castagnoli) {
 		return 0, 0, ErrSegmentHeader
@@ -398,20 +614,41 @@ func writeFileDurably(fsys walFS, dirFsync func(string) error, path string, body
 	return nil
 }
 
-// readAllFS reads the whole file at path; os.ErrNotExist passes through.
-func readAllFS(fsys LogFS, path string) ([]byte, error) {
+// readControlFile reads the control file at path; os.ErrNotExist passes through. It reads one
+// byte more than a control file has and no more: a longer file, whatever its size, is seen
+// to be none, and is not taken into memory (rmp #4124).
+func readControlFile(fsys LogFS, path string) ([]byte, error) {
 	rc, err := fsys.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rc.Close() }()
-	return io.ReadAll(rc)
+	return io.ReadAll(io.LimitReader(rc, controlSizeV4+1))
+}
+
+// ReadControl reads and validates the control file of the write-ahead log at
+// walPath on the operating-system filesystem, taking no lock and writing
+// nothing. ok is false when the file does not exist; err is
+// [ErrControlCorrupt] for a damaged file. It is the probe of the store open's
+// format gate (storage format §3.3). Safe for concurrent use.
+func ReadControl(walPath string) (c Control, ok bool, err error) {
+	return readControl(osLogFS{}, walPath)
+}
+
+// ReadControlFS is [ReadControl] over a caller-supplied filesystem: the probe
+// a store opened over an injected backend (an in-memory test disk) runs instead of reading the operating-system filesystem. Safe for
+// concurrent use when fsys is.
+func ReadControlFS(fsys LogFS, walPath string) (c Control, ok bool, err error) {
+	if fsys == nil {
+		return Control{}, false, errors.New("wal: ReadControlFS: nil filesystem")
+	}
+	return readControl(fsys, walPath)
 }
 
 // readControl reads and validates the control file of walPath. ok is false
 // when the file does not exist.
 func readControl(fsys LogFS, walPath string) (c Control, ok bool, err error) {
-	b, err := readAllFS(fsys, ControlPath(walPath))
+	b, err := readControlFile(fsys, ControlPath(walPath))
 	if errors.Is(err, os.ErrNotExist) {
 		return Control{}, false, nil
 	}

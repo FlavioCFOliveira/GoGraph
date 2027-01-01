@@ -55,6 +55,7 @@ import (
 func init() {
 	exprseam.RegisterBind(bindExpr)
 	exprseam.RegisterIndexProbe(setIndexProbe)
+	exprseam.RegisterPartial(markPartialNode, markPartialRel)
 }
 
 // slotVar is a variable reference bound to slot of layout. It embeds the source

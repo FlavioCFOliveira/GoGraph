@@ -9,6 +9,16 @@
 // identity, so a reader refuses a frame from another store, a frame
 // moved to another position, and a frame from an older generation.
 // Readers stop cleanly at the first torn or corrupted frame.
+//
+// The package serves two engines (D16a). The current engine writes and reads
+// frames up to [CurrentVersion] with opaque payloads owned by store/txn. The
+// paged engine writes [PagedVersion] frames, selected by
+// [Options.FrameVersion], each carrying one WAL v5 record whose codec is part
+// of this package (docs/storage-format-v1.md §14: [EncodeRecord],
+// [DecodeRecord], [OpBuffer], [ValidateOps] and the main-data codecs); the
+// record's LSN is the position after its frame ([Writer.AppendRecord]). The
+// package does not apply ops to pages, decide full-page images, or run
+// recovery: those belong to the page cache and recovery components.
 package wal
 
 import (
@@ -45,6 +55,18 @@ const CurrentVersion uint16 = 4
 // from it up to [CurrentVersion] shares that header.
 const PositionedVersion uint16 = 2
 
+// PagedVersion is the frame version of the paged engine's write-ahead log (WAL
+// v5, docs/storage-format-v1.md §14). Its header is the 36-byte layout of
+// [HeaderSizeV2]; its payload is exactly one v5 record (see [DecodeRecord]).
+//
+// It is not part of the [CurrentVersion] family: [Encode], [Decode] and the
+// [Log] of [OpenLogFS] refuse a version-5 frame, so the current engine never
+// replays one, and [DecodePaged] and a paged [Log] refuse every other version,
+// so the paged engine never replays a v1–v4 frame (storage format §3.3). A
+// [Writer] writes it only when [Options.FrameVersion] selects it (D16a: the
+// paged engine is built beside the current one, which keeps writing v4).
+const PagedVersion uint16 = 6
+
 // LegacyVersion is the frame version of the single-file log written by
 // releases before WAL v2: the 14-byte header of [HeaderSize], with no
 // position and no store identity. [Encode] still writes it for a
@@ -61,6 +83,11 @@ const HeaderSize = 4 + 2 + 4 + 4
 // position (8), prevLen (4), store id (8) and crc32c (4).
 const HeaderSizeV2 = 36
 
+// PagedHeaderSize is the size of the header of a [PagedVersion] frame (storage format
+// §14.1). The log position after a frame, the LSN of its record, is its own position plus
+// this size plus the length of its payload.
+const PagedHeaderSize = 48
+
 // headerSizeFor returns the header size of a frame of version v, or 0 for a
 // version this build does not know.
 func headerSizeFor(v uint16) int {
@@ -73,6 +100,37 @@ func headerSizeFor(v uint16) int {
 		}
 		return 0
 	}
+}
+
+// frameFamily selects the set of frame versions a decoder accepts.
+type frameFamily uint8
+
+const (
+	// familyCurrent accepts [LegacyVersion] through [CurrentVersion]: the
+	// current engine's log.
+	familyCurrent frameFamily = iota
+	// familyPaged accepts [PagedVersion] only: the paged engine's log.
+	familyPaged
+)
+
+// familyFor returns the frame family a writer or log of frame version v uses.
+func familyFor(v uint16) frameFamily {
+	if v == PagedVersion {
+		return familyPaged
+	}
+	return familyCurrent
+}
+
+// headerSize returns the header size of a frame of version v in family fam, or
+// 0 for a version the family does not accept.
+func (fam frameFamily) headerSize(v uint16) int {
+	if fam == familyPaged {
+		if v == PagedVersion {
+			return PagedHeaderSize
+		}
+		return 0
+	}
+	return headerSizeFor(v)
 }
 
 // maxFrameSize is the largest payload, in bytes, that [Decode] will
@@ -168,7 +226,9 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // follows the ownership of Payload. A Frame returned by [Decode] owns its
 // Payload outright — the decoder allocates a fresh slice per frame and never
 // aliases the reader's buffer — so it is safe to hand to another goroutine and
-// to read concurrently. A Frame passed to [Encode] merely borrows the caller's
+// to read concurrently. So does a Frame that [Log.Frames] yields, except to the
+// two readers of an open, which read every frame into the same memory
+// (redostart.go). A Frame passed to [Encode] merely borrows the caller's
 // Payload for the duration of that call, which is what lets the transaction
 // layer re-use one pooled scratch buffer for every op; such a Frame must not be
 // retained or shared past the call that consumed it.
@@ -184,7 +244,10 @@ type Frame struct {
 	Pos     uint64
 	StoreID uint64
 	PrevLen uint32
-	Version uint16
+	// DurablePos is, in a [PagedVersion] frame, a position up to which the log was
+	// durable when the frame was written (storage format §14.1); 0 in any other frame.
+	DurablePos uint64
+	Version    uint16
 }
 
 // Encode writes f to w as a single binary frame. It returns the
@@ -280,7 +343,21 @@ func putHeaderV2(header *[HeaderSizeV2]byte, version uint16, plen uint32, pos ui
 	binary.LittleEndian.PutUint64(header[12:20], pos)
 	binary.LittleEndian.PutUint32(header[20:24], prevLen)
 	binary.LittleEndian.PutUint64(header[24:32], storeID)
-	binary.LittleEndian.PutUint32(header[32:36], crc32.Update(payloadCRC, castagnoli, header[0:32]))
+	binary.LittleEndian.PutUint32(header[32:36], headerCRC(payloadCRC, header))
+}
+
+// headerCRC continues the CRC32C crc over header[0:32]; it returns exactly
+// crc32.Update(crc, castagnoli, header[0:32]). It is a table loop rather than
+// crc32.Update because the slice crc32.Update receives escapes (its Castagnoli
+// path is an indirect call), which moved every caller's stack header to the
+// heap: one allocation per WAL frame (task 3527 FINDING 5636). The header is
+// 32 bytes, so the loop costs a few tens of nanoseconds.
+func headerCRC(crc uint32, header *[HeaderSizeV2]byte) uint32 {
+	crc = ^crc
+	for _, b := range header[:32] {
+		crc = castagnoli[(crc^uint32(b))&0xff] ^ crc>>8
+	}
+	return ^crc
 }
 
 // writeFrame writes header then payload. bufio.Writer (the production sink)
@@ -303,6 +380,9 @@ func writeFrame(w io.Writer, header, payload []byte) (int, error) {
 // FrameSize returns the number of bytes f occupies on disk: its header (by
 // version) plus its payload. A Version of 0 counts as [LegacyVersion].
 func FrameSize(f Frame) int {
+	if f.Version == PagedVersion {
+		return PagedHeaderSize + len(f.Payload)
+	}
 	if f.Version >= PositionedVersion {
 		return HeaderSizeV2 + len(f.Payload)
 	}
@@ -316,6 +396,28 @@ func FrameSize(f Frame) int {
 // Any other error is propagated from the underlying reader.
 func Decode(r io.Reader) (Frame, error) {
 	defer metrics.Time("store.wal.Decode").Stop()
+	return decodeFrame(r, familyCurrent, nil)
+}
+
+// DecodePaged reads the next frame from r and accepts only a [PagedVersion]
+// frame: any other version returns [ErrUnsupportedVersion]. Every other outcome
+// is [Decode]'s: [ErrTornFrame] for a clean tail truncation,
+// [ErrTornFrameMasksData] for a corrupt length that swallowed later v5 frames,
+// [ErrBadMagic], [ErrFrameTooLarge] and [ErrCRCMismatch]. The payload is a fresh
+// slice the returned Frame owns. It is a pure function of r and safe for
+// concurrent use on distinct readers.
+func DecodePaged(r io.Reader) (Frame, error) {
+	defer metrics.Time("store.wal.DecodePaged").Stop()
+	return decodePagedFrame(r, nil)
+}
+
+// decodeFrame is the body of [Decode] and [DecodePaged]: it reads one frame
+// whose version fam accepts. A frame of the paged family goes into buf's memory
+// when buf is not nil ([decodePagedFrame]).
+func decodeFrame(r io.Reader, fam frameFamily, buf *frameBuf) (Frame, error) {
+	if fam == familyPaged {
+		return decodePagedFrame(r, buf)
+	}
 	var head [HeaderSizeV2]byte
 	// The shortest header is the legacy one: fewer bytes than that is a torn
 	// tail whatever they contain, exactly as before the 36-byte header existed.
@@ -327,7 +429,7 @@ func Decode(r io.Reader) (Frame, error) {
 		return Frame{}, ErrBadMagic
 	}
 	version := binary.LittleEndian.Uint16(head[4:6])
-	hsz := headerSizeFor(version)
+	hsz := fam.headerSize(version)
 	if hsz == 0 {
 		metrics.IncCounter("store.wal.Decode.errors", 1)
 		return Frame{}, ErrUnsupportedVersion
@@ -367,7 +469,7 @@ func Decode(r io.Reader) (Frame, error) {
 			// then the consumed bytes are the durable frames that follow. If a
 			// CRC-valid frame begins inside them, this is mid-stream
 			// corruption: promote it to a hard error so recovery fail-stops.
-			if embedsValidFrame(payload) {
+			if embedsValidFrameIn(payload, fam) {
 				metrics.IncCounter("store.wal.Decode.tornMasksData", 1)
 				return Frame{}, ErrTornFrameMasksData
 			}
@@ -416,7 +518,12 @@ func frameCRC(version uint16, header, payload []byte) uint32 {
 // frame's start is unknown. A cumulative CRC budget of 2·len(buf) keeps the
 // scan linear on adversarial input; on exhaustion it conservatively reports an
 // embedded frame (→ [ErrTornFrameMasksData] → fail-stop), the safe direction.
-func embedsValidFrame(buf []byte) bool {
+func embedsValidFrame(buf []byte) bool { return embedsValidFrameIn(buf, familyCurrent) }
+
+// embedsValidFrameIn is [embedsValidFrame] for the frame versions of family
+// fam: a paged log is scanned for swallowed v5 frames, the current log for
+// v1–v4 frames.
+func embedsValidFrameIn(buf []byte, fam frameFamily) bool {
 	const crcBudgetFactor = 2
 	crcBudget := crcBudgetFactor * len(buf)
 	crcSpent := 0
@@ -425,7 +532,7 @@ func embedsValidFrame(buf []byte) bool {
 			continue
 		}
 		version := binary.LittleEndian.Uint16(buf[off+4 : off+6])
-		hsz := headerSizeFor(version)
+		hsz := fam.headerSize(version)
 		if hsz == 0 || off+hsz > len(buf) {
 			continue
 		}

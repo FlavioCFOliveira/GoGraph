@@ -15,33 +15,20 @@ package cypher_test
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func counters3004Engine(t *testing.T, durable bool) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
 	var eng *cypher.Engine
 	if durable {
-		w, err := wal.Open(filepath.Join(t.TempDir(), "wal"))
-		if err != nil {
-			t.Fatalf("wal.Open: %v", err)
-		}
-		eng = cypher.NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-			Codec:       txn.NewStringCodec(),
-			WeightCodec: txn.NewFloat64WeightCodec(),
-		}))
-		t.Cleanup(func() { _ = eng.Close(); _ = w.Close() })
+		_, eng = portIOpenTemp(t, nil)
 	} else {
-		eng = cypher.NewEngine(g)
+		eng = cypher.NewEngine(lpgtest.StringFloat64(t))
 		t.Cleanup(func() { _ = eng.Close() })
 	}
 	res, err := eng.RunInTx(context.Background(), "CREATE (:A {k:1})-[:R {w:1}]->(:A {k:2})", nil)

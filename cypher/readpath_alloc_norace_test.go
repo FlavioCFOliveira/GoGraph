@@ -19,8 +19,10 @@ package cypher
 // Before, the count cloned the label's image in order to correct it. The drained
 // arms read 20 in both modes. What remains above them is the correction's suspect
 // sampling and deduplication, which grows with the number of unreclaimed suspects
-// and not with the size of the label; lpg's
-// TestLabelCountAsOf_CountedCorrectionClonesNothing pins the substrate's share at
-// one suspect. Set at the measured values with no headroom, like
+// and not with the size of the label. Set at the measured values with no headroom, like
 // [readPathAllocCeiling].
 const readPathSameLabelAllocCeiling = 23
+
+// raceOn reports whether the race detector is active; see
+// readpath_alloc_race_test.go.
+const raceOn = false

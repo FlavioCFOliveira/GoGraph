@@ -33,8 +33,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // dstLabelFixture builds a small mixed-label graph:
@@ -50,7 +50,7 @@ import (
 // deterministic to order by.
 func dstLabelFixture(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 12; i++ {
 		k := "u" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {
@@ -206,6 +206,7 @@ func dstLabelRows(t *testing.T, eng *cypher.Engine, q string) []string {
 // and reorders nothing — so equality of the sequence is the honest claim, and a
 // sorted comparison would hide a reordering the rewrite must not cause.
 func TestExpandDstLabelPush_AnswerEquivalence(t *testing.T) {
+	// Not parallel: it reads a counter of the whole process.
 	g := dstLabelFixture(t)
 	push := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: true})
 	nopush := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandLabelPush: true, DisableAnchorSwap: true})
@@ -245,6 +246,7 @@ func TestExpandDstLabelPush_AnswerEquivalence(t *testing.T) {
 // fires the rewrite, over the whole battery. Without this the equivalence test
 // above could be comparing two identical plans and calling it equivalence.
 func TestExpandDstLabelPush_NoPushWithoutTheGate(t *testing.T) {
+	// Not parallel: it reads a counter of the whole process.
 	g := dstLabelFixture(t)
 	nopush := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandLabelPush: true, DisableAnchorSwap: true})
 	before := cypher.ExpandDstLabelPushCount()
@@ -259,6 +261,7 @@ func TestExpandDstLabelPush_NoPushWithoutTheGate(t *testing.T) {
 // TestExpandDstLabelPush_PlanDropsTheFilter is the regression witness. The
 // reported defect WAS the operator this asserts the absence of.
 func TestExpandDstLabelPush_PlanDropsTheFilter(t *testing.T) {
+	t.Parallel()
 	g := dstLabelFixture(t)
 	const q = "MATCH (:USER)-[:FRIEND]->(:USER) RETURN count(*) AS c"
 
@@ -281,7 +284,7 @@ func TestExpandDstLabelPush_PlanDropsTheFilter(t *testing.T) {
 	if strings.Contains(pushed, "Filter") {
 		t.Fatalf("the destination label is still enforced by a filter:\n%s", pushed)
 	}
-	if !strings.Contains(pushed, "columnarExpand") || !strings.Contains(pushed, "NodeByLabelScan") {
+	if !strings.Contains(pushed, "columnarPagedExpand") || !strings.Contains(pushed, "NodeByLabelScan") {
 		t.Fatalf("expected CountRows over a columnar expansion over a label scan:\n%s", pushed)
 	}
 }
@@ -295,6 +298,7 @@ func TestExpandDstLabelPush_PlanDropsTheFilter(t *testing.T) {
 // filter and every one of them fails the label gate, so the expansion emits zero
 // rows and must account for EVERY slot it read.
 func TestExpandDstLabelPush_RejectedSlotsStayAccounted(t *testing.T) {
+	t.Parallel()
 	g := dstLabelFixture(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: true})
 	plan, err := eng.Profile(context.Background(),
@@ -304,13 +308,13 @@ func TestExpandDstLabelPush_RejectedSlotsStayAccounted(t *testing.T) {
 	}
 	line := ""
 	for _, l := range strings.Split(plan, "\n") {
-		if strings.Contains(l, "columnarExpand") {
+		if strings.Contains(l, "columnarPagedExpand") {
 			line = l
 			break
 		}
 	}
 	if line == "" {
-		t.Fatalf("no columnarExpand line in:\n%s", plan)
+		t.Fatalf("no columnarPagedExpand line in:\n%s", plan)
 	}
 	hits := planField(t, line, "dbhits=")
 	removed := planField(t, line, "removed=")
@@ -358,6 +362,7 @@ func planField(t *testing.T, line, key string) int {
 // arms must agree, and the count must actually drop — otherwise the removal did
 // nothing and the case is vacuous.
 func TestExpandDstLabelPush_SnapshotAgreesAfterLabelRemoval(t *testing.T) {
+	t.Parallel()
 	g := dstLabelFixture(t)
 	push := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: true})
 	nopush := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandLabelPush: true, DisableAnchorSwap: true})
@@ -412,6 +417,7 @@ func dstLabelRowsEqual(a, b []string) bool {
 // label — every :VIP in the fixture is also a :USER — while being strictly
 // smaller than the count for :USER alone.
 func TestExpandDstLabelPush_MultiLabelDestinationIsAConjunction(t *testing.T) {
+	t.Parallel()
 	g := dstLabelFixture(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: true})
 	count := func(q string) string {

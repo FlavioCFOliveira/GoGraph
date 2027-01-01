@@ -16,19 +16,17 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func BenchmarkCountInexactCounter_Big(b *testing.B) {
 	silenceBenchLogs(b)
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	for i := 0; i < benchBigN; i++ {
 		if err := g.AddNode("n" + itoaBench(i)); err != nil {
 			b.Fatalf("AddNode: %v", err)
 		}
 	}
-	g.ReclaimNow()
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{ParallelScanThreshold: 1})
 
 	tx, err := eng.BeginTx(context.Background())

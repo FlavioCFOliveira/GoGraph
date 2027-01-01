@@ -13,8 +13,8 @@ package server
 //
 // "Consistent per entry" is the half that is load-bearing. Every reader of a
 // listing in this module reads State and Query together on one row —
-// internal/sim/bolt_tx_registry.go's checkBoltTxListingRow adjudicates both
-// against the same plan row, and internal/sim/bolt_tx_registry_test.go waits on
+// the checkBoltTxListingRow of the former deterministic simulator (removed in rmp #3723) adjudicated both
+// against the same plan row, and its registry test waited on
 // `txs[0].Query == "RETURN 1" && txs[0].State == "TX_READY"` as a conjunction. A
 // design that published the two fields independently would let those observe a
 // pair that never held, and the DST oracle would go quietly unsound rather than

@@ -11,12 +11,11 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-func scNewEng(directed bool) *cypher.Engine {
-	g := lpg.New[string, float64](adjlist.Config{})
+func scNewEng(tb testing.TB, directed bool) *cypher.Engine {
+	g := lpgtest.StringFloat64(tb)
 	return cypher.NewEngine(g)
 }
 
@@ -89,8 +88,9 @@ func itoaSC(i int) string {
 // TestShortestPath_Cycle_DirectedK asserts shortestPath((a)-[*1..]->(a)) over a
 // directed k-cycle returns one row of length k. Pre-fix this returns 0 rows.
 func TestShortestPath_Cycle_DirectedK(t *testing.T) {
+	t.Parallel()
 	for _, k := range []int{3, 4, 5} {
-		eng := scNewEng(true)
+		eng := scNewEng(t, true)
 		kCycle(t, eng, k)
 		rows := scRows(t, eng,
 			`MATCH (a:N {k:0}) MATCH p = shortestPath((a)-[*1..]->(a)) RETURN length(p) AS len`)
@@ -106,7 +106,8 @@ func TestShortestPath_Cycle_DirectedK(t *testing.T) {
 // TestShortestPath_Cycle_BoundedWindow asserts the *1..5 form finds the len-3
 // cycle (pre-fix: 0 rows).
 func TestShortestPath_Cycle_BoundedWindow(t *testing.T) {
-	eng := scNewEng(true)
+	t.Parallel()
+	eng := scNewEng(t, true)
 	kCycle(t, eng, 3)
 	rows := scRows(t, eng,
 		`MATCH (a:N {k:0}) MATCH p = shortestPath((a)-[*1..5]->(a)) RETURN length(p) AS len`)
@@ -118,7 +119,8 @@ func TestShortestPath_Cycle_BoundedWindow(t *testing.T) {
 // TestShortestPath_Cycle_ZeroLowerBoundStillZero asserts the *0.. self path is
 // unchanged: length 0 (must NOT regress to the cycle).
 func TestShortestPath_Cycle_ZeroLowerBoundStillZero(t *testing.T) {
-	eng := scNewEng(true)
+	t.Parallel()
+	eng := scNewEng(t, true)
 	kCycle(t, eng, 3)
 	rows := scRows(t, eng,
 		`MATCH (a:N {k:0}) MATCH p = shortestPath((a)-[*0..]->(a)) RETURN length(p) AS len`)
@@ -130,7 +132,8 @@ func TestShortestPath_Cycle_ZeroLowerBoundStillZero(t *testing.T) {
 // TestShortestPath_Cycle_SelfLoop asserts a self-loop is the length-1 shortest
 // cycle.
 func TestShortestPath_Cycle_SelfLoop(t *testing.T) {
-	eng := scNewEng(true)
+	t.Parallel()
+	eng := scNewEng(t, true)
 	scSeed(t, eng,
 		`CREATE (a:N {k:0})`,
 		`MATCH (a:N {k:0}) CREATE (a)-[:R]->(a)`,
@@ -145,7 +148,8 @@ func TestShortestPath_Cycle_SelfLoop(t *testing.T) {
 // TestShortestPath_Cycle_NoCycleNoRow asserts that with no cycle, MATCH yields
 // no row (and OPTIONAL MATCH yields one null row).
 func TestShortestPath_Cycle_NoCycle(t *testing.T) {
-	eng := scNewEng(true)
+	t.Parallel()
+	eng := scNewEng(t, true)
 	scSeed(t, eng,
 		`CREATE (a:N {k:0})`, `CREATE (b:N {k:1})`,
 		`MATCH (a:N {k:0}),(b:N {k:1}) CREATE (a)-[:R]->(b)`, // a->b only, no way back
@@ -168,7 +172,8 @@ func TestShortestPath_Cycle_NoCycle(t *testing.T) {
 // TestShortestPath_Cycle_TwoCycleDistinctEdges asserts a genuine directed
 // 2-cycle (two distinct arcs a->b, b->a) is a valid length-2 cycle.
 func TestShortestPath_Cycle_TwoCycleDistinctEdges(t *testing.T) {
-	eng := scNewEng(true)
+	t.Parallel()
+	eng := scNewEng(t, true)
 	scSeed(t, eng,
 		`CREATE (a:N {k:0})`, `CREATE (b:N {k:1})`,
 		`MATCH (a:N {k:0}),(b:N {k:1}) CREATE (a)-[:R]->(b)`,
@@ -184,8 +189,9 @@ func TestShortestPath_Cycle_TwoCycleDistinctEdges(t *testing.T) {
 // TestAllShortestPaths_Cycle asserts allShortestPaths over a single directed
 // k-cycle returns exactly one cycle of length k.
 func TestAllShortestPaths_Cycle_Single(t *testing.T) {
+	t.Parallel()
 	for _, k := range []int{3, 4} {
-		eng := scNewEng(true)
+		eng := scNewEng(t, true)
 		kCycle(t, eng, k)
 		rows := scRows(t, eng,
 			`MATCH (a:N {k:0}) MATCH p = allShortestPaths((a)-[*1..]->(a)) RETURN length(p) AS len`)
@@ -202,7 +208,8 @@ func TestAllShortestPaths_Cycle_Single(t *testing.T) {
 // src are both returned. Graph: 0->1->0 and 0->2->0 (two distinct directed
 // 2-cycles). Expect 2 cycles, each length 2.
 func TestAllShortestPaths_Cycle_TwoTied(t *testing.T) {
-	eng := scNewEng(true)
+	t.Parallel()
+	eng := scNewEng(t, true)
 	scSeed(t, eng,
 		`CREATE (a:N {k:0})`, `CREATE (b:N {k:1})`, `CREATE (c:N {k:2})`,
 		`MATCH (a:N {k:0}),(b:N {k:1}) CREATE (a)-[:R]->(b)`,

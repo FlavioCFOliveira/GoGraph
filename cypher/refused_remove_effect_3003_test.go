@@ -3,51 +3,31 @@ package cypher
 // refused_remove_effect_3003_test.go — regression gate for rmp #3003.
 //
 // A property removal — of a node property, of a relationship's per-pair
-// property, or of a relationship instance's by-handle property — goes through a
-// void lpg primitive: when a peer transaction holds an uncommitted write on the
-// same property, the removal is refused (the transaction is doomed and its commit
-// fails) but the statement carries on. The adapters used to judge the removal
-// against the PRESENT state, which holds the peer's value, so the refused removal
-// still recorded an undo inverse restoring the peer's value and still counted
-// -properties 1. Both are now gated on the removal having written a version
-// (effectMark/tookEffect), in both adapters.
-//
-// The undo log is read directly: the inverse is otherwise invisible, because T's
-// MVCC abort withdraws whatever it re-applies (rmp #2994).
+// property, or of a relationship instance's by-handle property — that a peer
+// transaction's uncommitted write on the same property refuses must not count
+// -properties, and the removing transaction must not commit. The defect was
+// found on the deleted in-memory engine, whose adapters judged the removal
+// against the PRESENT state; these gates now hold the paged engine to it, in
+// memory and on disk.
 
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func refusedRemoveEngines3003() map[string]func(t *testing.T) *Engine {
 	return map[string]func(t *testing.T) *Engine{
 		"memory": func(t *testing.T) *Engine {
-			eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			eng := NewEngine(lpgtest.StringFloat64(t))
 			t.Cleanup(func() { _ = eng.Close() })
 			return eng
 		},
-		"wal": func(t *testing.T) *Engine {
-			w, err := wal.Open(filepath.Join(t.TempDir(), "wal"))
-			if err != nil {
-				t.Fatalf("wal.Open: %v", err)
-			}
-			g := lpg.New[string, float64](adjlist.Config{})
-			eng := NewEngineWithStore(txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-				Codec:       txn.NewStringCodec(),
-				WeightCodec: txn.NewFloat64WeightCodec(),
-			}))
-			t.Cleanup(func() { _ = eng.Close(); _ = w.Close() })
-			return eng
-		},
+		"wal": portCOpenedEngine,
 	}
 }
 
@@ -82,24 +62,18 @@ func refusedRemoveSetup3003(t *testing.T, eng *Engine) {
 	}
 }
 
-// TestRefusedRemove_NoInverse_3003: the peer writes p and does not commit; T
-// removes p. T's removal is refused, so it must record no undo inverse, and T's
-// commit must fail with a serialization conflict. The control removes p with no
-// peer and records the inverses an effective removal owes.
-func TestRefusedRemove_NoInverse_3003(t *testing.T) {
+// TestRefusedRemove_CommitConflicts_3003: the peer writes p and does not
+// commit; T removes p. T's removal is refused with a serialization conflict
+// and T does not commit. The control removes p with no peer and commits.
+func TestRefusedRemove_CommitConflicts_3003(t *testing.T) {
 	t.Parallel()
-	// inverses is what an EFFECTIVE removal records: one for a node property,
-	// and one for a relationship property, whose only home is its slot.
 	removals := []struct {
 		name, match, peer, remove string
-		inverses                  int
 	}{
-		{"node_remove", "MATCH (n:Item {id:0})", "SET n.p = 2", "REMOVE n.p", 1},
-		{"node_set_null", "MATCH (n:Item {id:0})", "SET n.p = 2", "SET n.p = null", 1},
-		// One inverse: a relationship property is removed from its own slot
-		// only, by handle (rmp #3137); there is no per-pair removal beside it.
-		{"rel_remove", "MATCH ()-[n:R]->()", "SET n.p = 2", "REMOVE n.p", 1},
-		{"rel_set_null", "MATCH ()-[n:R]->()", "SET n.p = 2", "SET n.p = null", 1},
+		{"node_remove", "MATCH (n:Item {id:0})", "SET n.p = 2", "REMOVE n.p"},
+		{"node_set_null", "MATCH (n:Item {id:0})", "SET n.p = 2", "SET n.p = null"},
+		{"rel_remove", "MATCH ()-[n:R]->()", "SET n.p = 2", "REMOVE n.p"},
+		{"rel_set_null", "MATCH ()-[n:R]->()", "SET n.p = 2", "SET n.p = null"},
 	}
 	for engName, open := range refusedRemoveEngines3003() {
 		for _, rm := range removals {
@@ -120,34 +94,35 @@ func TestRefusedRemove_NoInverse_3003(t *testing.T) {
 						if peer, err = eng.BeginTx(ctx); err != nil {
 							t.Fatal(err)
 						}
+						t.Cleanup(func() { _ = peer.Rollback() })
 						refusedRemoveExec3003(t, peer, rm.match+" "+rm.peer)
 					}
 					tt, err := eng.BeginTx(ctx)
 					if err != nil {
 						t.Fatal(err)
 					}
-					before := len(tt.undo.inverses)
-					refusedRemoveExec3003(t, tt, rm.match+" "+rm.remove)
-					inverses := len(tt.undo.inverses) - before
-
-					wantInverses := rm.inverses
-					if withPeer {
-						wantInverses = 0
-					}
-					if inverses != wantInverses {
-						t.Errorf("the removal recorded %d undo inverses, want %d", inverses, wantInverses)
-					}
-
-					cerr := tt.Commit()
-					if withPeer {
-						if !errors.Is(cerr, ErrSerializationConflict) {
-							t.Errorf("T's commit after a refused removal: %v, want a serialization conflict", cerr)
+					if !withPeer {
+						refusedRemoveExec3003(t, tt, rm.match+" "+rm.remove)
+						if err := tt.Commit(); err != nil {
+							t.Fatalf("control commit: %v", err)
 						}
-						if err := peer.Rollback(); err != nil {
-							t.Fatalf("peer rollback: %v", err)
+						return
+					}
+					// The paged engine refuses the removal at the write, as a
+					// serialization conflict, and T must not commit.
+					t.Cleanup(func() { _ = tt.Rollback() })
+					q := rm.match + " " + rm.remove
+					res, err := tt.Exec(q, nil)
+					if err == nil {
+						for res.Next() {
 						}
-					} else if cerr != nil {
-						t.Fatalf("control commit: %v", cerr)
+						err = errors.Join(res.Err(), res.Close())
+					}
+					if !errors.Is(err, ErrSerializationConflict) {
+						t.Errorf("%s behind a peer's uncommitted write: %v, want a serialization conflict", q, err)
+					}
+					if cerr := tt.Commit(); cerr == nil {
+						t.Error("T committed after its removal was refused")
 					}
 				})
 			}
@@ -155,31 +130,31 @@ func TestRefusedRemove_NoInverse_3003(t *testing.T) {
 	}
 }
 
-// TestRefusedRemove_NoCount_3003 drives each adapter's removal surface directly,
-// with the statement counters armed. -properties is armed only on an autocommit
-// statement, and an autocommit statement whose removal is refused fails without
-// handing back a Result, so the adapter's own counter is the only place the
-// miscount is visible.
+// TestRefusedRemove_NoCount_3003 drives the paged adapter's removal surfaces
+// directly, with the statement counters armed: a removal refused by a peer's
+// uncommitted write fails with a serialization conflict and counts nothing;
+// the control counts -properties 1. An autocommit statement whose removal is
+// refused hands back no Result, so the adapter's own counter is the only place
+// a miscount is visible.
 func TestRefusedRemove_NoCount_3003(t *testing.T) {
 	t.Parallel()
 	surfaces := []struct {
 		name string
 		peer string
-		del  func(m exec.GraphMutator, g *lpg.Graph[string, float64]) error
+		del  func(m exec.GraphMutator, handle uint64) error
 	}{
-		{"node", "MATCH (n) WHERE n.p = 1 SET n.p = 2", func(m exec.GraphMutator, _ *lpg.Graph[string, float64]) error {
+		{"node", "MATCH (n) WHERE n.p = 1 SET n.p = 2", func(m exec.GraphMutator, _ uint64) error {
 			return m.DelNodeProperty("n0", "p")
 		}},
-		{"rel_pair", "MATCH ()-[r]->() SET r.p = 2", func(m exec.GraphMutator, _ *lpg.Graph[string, float64]) error {
+		{"rel_pair", "MATCH ()-[r]->() SET r.p = 2", func(m exec.GraphMutator, _ uint64) error {
 			return m.(interface {
 				DelEdgeProperty(src, dst, key string) error
 			}).DelEdgeProperty("n0", "n1", "p")
 		}},
-		{"rel_instance", "MATCH ()-[r]->() SET r.p = 2", func(m exec.GraphMutator, g *lpg.Graph[string, float64]) error {
-			h := g.AppendEdgeHandles("n0", "n1", nil)
+		{"rel_instance", "MATCH ()-[r]->() SET r.p = 2", func(m exec.GraphMutator, handle uint64) error {
 			return m.(interface {
 				DelEdgePropertyOnInstance(src, dst string, handle uint64, key string) error
-			}).DelEdgePropertyOnInstance("n0", "n1", h[0], "p")
+			}).DelEdgePropertyOnInstance("n0", "n1", handle, "p")
 		}},
 	}
 	for engName, open := range refusedRemoveEngines3003() {
@@ -203,11 +178,11 @@ func TestRefusedRemove_NoCount_3003(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					h := g.AppendEdgeHandles("n0", "n1", nil)
-					if len(h) != 1 {
-						t.Fatalf("setup: %d edge handles, want 1", len(h))
+					rels := portCRelsFrom(t, g, "n0")
+					if len(rels) != 1 {
+						t.Fatalf("setup: %d relationships, want 1", len(rels))
 					}
-					if err := g.SetEdgePropertyByHandle("n0", "n1", h[0], "p", lpg.Int64Value(1)); err != nil {
+					if err := g.SetEdgePropertyByHandle("n0", "n1", rels[0].Handle, "p", lpg.Int64Value(1)); err != nil {
 						t.Fatal(err)
 					}
 					if withPeer {
@@ -219,24 +194,19 @@ func TestRefusedRemove_NoCount_3003(t *testing.T) {
 						t.Cleanup(func() { _ = peer.Rollback() })
 					}
 
-					wtx := g.BeginVersionedTx()
-					counters := &exec.QueryCounters{}
-					undo := &undoLog{}
-					var m exec.GraphMutator
-					if eng.store != nil {
-						stx, err := eng.store.BeginCtx(ctx)
-						if err != nil {
-							t.Fatal(err)
-						}
-						defer func() { _ = stx.Rollback() }()
-						m = &walMutatorAdapter{g: g, tx: stx, eng: eng, counters: counters, undo: undo, wtx: wtx}
-					} else {
-						m = &lpgMutatorAdapter{g: g, eng: eng, counters: counters, undo: undo, wtx: wtx}
-					}
-					err := g.ApplyInVersionedTx(ctx, wtx, func(lpg.WriteTx) error { return sf.del(m, g) })
-					wtx.Abandon()
-					g.EndVersionedTx(wtx)
+					pg := pagedGraphOf(g)
+					ptx, err := pg.Begin(ctx)
 					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = ptx.Rollback(ctx) }()
+					m := newPagedMutator(ctx, eng, pg, ptx, nil)
+					counters := m.counters
+					err = sf.del(m, rels[0].Handle)
+					switch {
+					case withPeer && !errors.Is(err, ErrSerializationConflict):
+						t.Fatalf("removal behind a peer's uncommitted write: %v, want a serialization conflict", err)
+					case !withPeer && err != nil:
 						t.Fatalf("removal: %v", err)
 					}
 

@@ -38,6 +38,10 @@ import (
 // back to the boxed row path.
 const metricColumnarFilterBatch = "cypher.exec.columnar_filter.batch"
 
+// filterPoll is the number of rows of a batch between two looks at the context. A
+// predicate over a hundred thousand labels takes tens of milliseconds for one row.
+const filterPoll = 16
+
 // ChunkPredicate decides, WITHOUT boxing, whether source row `row` of `src`
 // passes the filter predicate. It returns (keep, decided): decided=true means
 // keep is authoritative (the predicate was fully evaluated over the unboxed
@@ -66,10 +70,12 @@ type ColumnarFilter struct {
 	pred      ChunkPredicate // unboxed fast-path predicate; nil means always fall back
 
 	scratch    *Chunk // current source batch (owned, lazily allocated; reused across FillChunk)
-	boxScratch Row    // reused boxed-row buffer for the fallback predicate
-	scratchPos int    // cursor into scratch: index of the next row to examine
-	scratchLen int    // number of rows currently held in scratch
-	scanDone   bool   // true once the child returned a short batch (end-of-stream)
+	ahead      readAhead
+	scratchErr error // that ended the fill of scratch; it follows the rows before it
+	boxScratch Row   // reused boxed-row buffer for the fallback predicate
+	scratchPos int   // cursor into scratch: index of the next row to examine
+	scratchLen int   // number of rows currently held in scratch
+	scanDone   bool  // true once the child returned a short batch without the mark of [Chunk.TakePartial] (end-of-stream)
 }
 
 // NewColumnarFilter creates a ColumnarFilter over a [ChunkProducer] child. predFn
@@ -95,6 +101,8 @@ func (op *ColumnarFilter) Init(ctx context.Context) error {
 	op.scratchPos = 0
 	op.scratchLen = 0
 	op.scanDone = false
+	op.ahead = readAhead{}
+	op.scratchErr = nil
 	if op.scratch != nil {
 		op.scratch.Reset()
 	}
@@ -112,7 +120,7 @@ func (op *ColumnarFilter) NewOutputChunk(capacity int) *Chunk {
 // FillChunk appends up to maxRows PASSING rows into dst (column-major) and returns
 // the number appended, 0 at end-of-stream. It implements [ChunkProducer].
 //
-// It pulls the child in FULL batches into an owned scratch chunk and evaluates the
+// It pulls the child in batches ([readAhead]) into an owned scratch chunk and evaluates the
 // predicate over each source row: the unboxed [ChunkPredicate] fast path when it
 // can decide, otherwise a one-row box through the SAME boxed predicate the Next
 // path uses (byte-identical). Passing rows are compacted into dst via
@@ -127,33 +135,43 @@ func (op *ColumnarFilter) NewOutputChunk(capacity int) *Chunk {
 func (op *ColumnarFilter) FillChunk(dst *Chunk, maxRows int) (int, error) {
 	metrics.IncCounter(metricColumnarFilterBatch, 1)
 	if op.scratch == nil {
-		op.scratch = op.scanChild.NewOutputChunk(DefaultChunkCapacity)
+		op.scratch = op.scanChild.NewOutputChunk(scratchCapacity(maxRows))
 	}
+	op.ahead.want = maxRows
 	appended := 0
 	for appended < maxRows {
 		if op.scratchPos >= op.scratchLen {
+			if op.scratchErr != nil {
+				return appended, op.scratchErr
+			}
 			if op.scanDone {
-				return appended, nil
+				return appended, op.ctx.Err() // the predicate of the last rows may have failed to read
 			}
 			if err := op.ctx.Err(); err != nil {
 				return appended, err
 			}
 			op.scratch.Reset()
 			op.scratchPos = 0
-			n, err := op.scanChild.FillChunk(op.scratch, op.scratch.Cap())
+			ask := op.ahead.next(DefaultChunkCapacity)
+			n, err := op.scanChild.FillChunk(op.scratch, ask)
 			if err != nil {
-				return appended, err
+				op.scratch.truncate(n)
 			}
-			op.scratchLen = n
-			if n < op.scratch.Cap() {
-				op.scanDone = true // a short child batch is end-of-stream
+			op.scratchLen, op.scratchErr = n, err
+			if !op.scratch.TakePartial() && n < ask {
+				op.scanDone = true // a short child batch is end-of-stream, unless it is marked
 			}
 			if n == 0 {
-				return appended, nil
+				continue
 			}
 		}
 		row := op.scratchPos
 		op.scratchPos++
+		if row%filterPoll == filterPoll-1 {
+			if err := op.ctx.Err(); err != nil {
+				return appended, err
+			}
+		}
 
 		keep, decided := false, false
 		if op.pred != nil {
@@ -167,7 +185,9 @@ func (op *ColumnarFilter) FillChunk(dst *Chunk, maxRows int) (int, error) {
 			if err != nil {
 				return appended, err
 			}
-			keep = expr.IsTruthy(v)
+			if keep, err = expr.Holds(v); err != nil {
+				return appended, err
+			}
 		}
 		if !keep {
 			// The reject branch the operator already takes, and the ONLY place the

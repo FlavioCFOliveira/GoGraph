@@ -19,13 +19,13 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func incomingBenchGraph(b *testing.B, n int) *lpg.Graph[string, float64] {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(b)
 	for i := range n {
 		if err := g.AddNode(fmt.Sprintf("v%d", i)); err != nil {
 			b.Fatal(err)
@@ -45,10 +45,7 @@ func incomingBenchGraph(b *testing.B, n int) *lpg.Graph[string, float64] {
 // incomingBenchRow binds h to key's NodeID.
 func incomingBenchRow(b *testing.B, g *lpg.Graph[string, float64], key string) expr.RowContext {
 	b.Helper()
-	id, ok := g.AdjList().Mapper().Lookup(key)
-	if !ok {
-		b.Fatalf("%s not interned", key)
-	}
+	id := lpgtest.NodeID(b, g, key)
 	row := expr.RowContext{}
 	row.Set("h", expr.NodeValue{ID: uint64(id)})
 	return row
@@ -84,7 +81,7 @@ func BenchmarkPatternEvalIncomingUnbound(b *testing.B) {
 	for _, c := range cases {
 		b.Run(c.name, func(b *testing.B) {
 			g := incomingBenchGraph(b, c.n)
-			pe := newPatternEvaluator(g.ReadAt(nil), 0)
+			pe := newPatternEvaluator(portBView(b, g), 0)
 			row := incomingBenchRow(b, g, c.key)
 			pp := incomingBenchHop(c.typ)
 			ctx := context.Background()

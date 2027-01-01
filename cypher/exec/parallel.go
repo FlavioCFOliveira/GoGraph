@@ -44,7 +44,9 @@ func splitMorsels(ids []graph.NodeID, size int) [][]graph.NodeID {
 // that does not implement it is built, driven and closed once per morsel.
 //
 // RebindMorsel must make the next Init scan exactly ids, a non-empty slice the
-// caller owns and never mutates. It is called only between a drained or
+// caller owns and does not mutate until that run has drained; a worker of a
+// range-scanned source ([nodeRangeSource]) then refills the same backing array
+// for its next morsel and rebinds it. It is called only between a drained or
 // never-initialised run and the next Init, on the worker goroutine that owns the
 // sub-plan, so it needs no synchronisation.
 //

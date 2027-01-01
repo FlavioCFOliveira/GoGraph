@@ -40,6 +40,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/propeq"
 )
 
 // MergeRelationship matches-or-creates a single-hop directed relationship
@@ -49,6 +51,8 @@ import (
 //
 // MergeRelationship is NOT safe for concurrent use.
 type MergeRelationship struct {
+	batch writeBatch // of the ON CREATE and ON MATCH items
+
 	child   Operator
 	mutator GraphMutator
 	ctx     context.Context //nolint:containedctx // stored for per-Next ctx check
@@ -94,11 +98,13 @@ type MergeRelationship struct {
 	matchArr  [2]mergeRelMatch
 	handleArr [4]uint64
 	pendArr   [2]Row
+	mem       rowMemory // of matches and pending
 
 	srcCol     int // input-row column index holding src NodeID / NodeValue
 	dstCol     int // input-row column index holding dst NodeID / NodeValue
 	relCol     int // output-row column index for the bound relationship; -1 when anonymous
 	pendingIdx int
+	gaveNew    bool // the last row given is a created one
 
 	relPropPredsParsed bool // tracks one-time resolution of relProps
 	// undirected reports whether the source pattern declared `(a)-[:T]-(b)`
@@ -124,6 +130,10 @@ type MergeRelationship struct {
 //     cleared. The sentinel is immediately followed by the per-key write actions
 //     for the map, so the clear precedes the writes. An empty (non-nil)
 //     retainKeys clears every property (`SET r = {}`).
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 type MergeRelAction struct {
 	key        string
 	value      string // opaque literal string, parsed via parsePropValue
@@ -137,6 +147,10 @@ type MergeRelAction struct {
 // At returns a copy of a carrying ord, the position of its source SET item in
 // its ON CREATE / ON MATCH list, which keys the item's per-row evaluator
 // ([MergeActionEvalKey], rmp #2953).
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (a MergeRelAction) At(ord int) MergeRelAction {
 	a.ord = ord
 	return a
@@ -220,7 +234,7 @@ func (op *MergeRelationship) WithParams(params map[string]expr.Value) (*MergeRel
 	if !isNilPropMap(op.relProps) {
 		parsed, err := propMapWithParams(op.relProps, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", propMapText(op.relProps), err)
+			return nil, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", propMapTextAsWritten(op.relProps, params), err)
 		}
 		op.relPropPreds = parsed
 		op.relPropPredsParsed = true
@@ -232,6 +246,10 @@ func (op *MergeRelationship) WithParams(params map[string]expr.Value) (*MergeRel
 // is newly created. Each action is `<relVar>.<key> = <value>`; the
 // caller has already verified that every action targets the
 // relationship variable bound by this operator.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergeRelationship) WithOnCreate(relVar string, actions []MergeRelAction) *MergeRelationship {
 	op.relVar = relVar
 	op.onCreateActions = actions
@@ -240,6 +258,10 @@ func (op *MergeRelationship) WithOnCreate(relVar string, actions []MergeRelActio
 
 // WithOnMatch registers ON MATCH SET actions to apply when the edge
 // already exists.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergeRelationship) WithOnMatch(relVar string, actions []MergeRelAction) *MergeRelationship {
 	op.relVar = relVar
 	op.onMatchActions = actions
@@ -252,6 +274,10 @@ func (op *MergeRelationship) WithOnMatch(relVar string, actions []MergeRelAction
 // key). Without these, `ON MATCH SET r.n = r.n + 1` fails to parse as a
 // literal and, on this fast path, surfaced a parse error instead of
 // incrementing the edge property (#1965). Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergeRelationship) WithActionEvals(onCreate, onMatch map[string]ValueEvalFn) *MergeRelationship {
 	op.onCreateEvals = onCreate
 	op.onMatchEvals = onMatch
@@ -270,6 +296,10 @@ func (op *MergeRelationship) WithUndirected(u bool) *MergeRelationship {
 // MergeRelActionFromKV constructs a MergeRelationship ON CREATE / ON
 // MATCH action from a (key, value) pair. value is the opaque literal
 // string as it appears in the source query (e.g. `'foo'` or `42`).
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func MergeRelActionFromKV(key, value string) MergeRelAction {
 	return MergeRelAction{key: key, value: value}
 }
@@ -281,6 +311,10 @@ func MergeRelActionFromKV(key, value string) MergeRelAction {
 // (key == "", value == "<sourceVar>", retainKeys nil → retain the source's
 // live keys). retainKeys is copied defensively so the caller may reuse its
 // slice. When replace is false this is equivalent to MergeRelActionFromKV.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func MergeRelActionReplaceFromKV(key, value string, replace bool, retainKeys []string) MergeRelAction {
 	var rk []string
 	if retainKeys != nil {
@@ -293,6 +327,7 @@ func MergeRelActionReplaceFromKV(key, value string, replace bool, retainKeys []s
 // Init initialises the operator and its child.
 func (op *MergeRelationship) Init(ctx context.Context) error {
 	op.ctx = ctx
+	op.mem.begin(ctx)
 	return op.child.Init(ctx)
 }
 
@@ -313,6 +348,7 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	if err := op.ctx.Err(); err != nil {
 		return false, err
 	}
+	op.gaveNew = false
 	if op.pendingIdx < len(op.pending) {
 		*out = op.pending[op.pendingIdx]
 		op.pending[op.pendingIdx] = nil
@@ -333,11 +369,11 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	}
 	srcID, srcOk := nodeIDFromValue(row[op.srcCol])
 	dstID, dstOk := nodeIDFromValue(row[op.dstCol])
-	if !srcOk || !dstOk {
-		// Endpoint is null (e.g. from OPTIONAL MATCH) — pass through
-		// without mutating the graph; standard openCypher behaviour.
-		*out = row
-		return true, nil
+	if !srcOk {
+		return false, op.endpointError(op.srcCol, row)
+	}
+	if !dstOk {
+		return false, op.endpointError(op.dstCol, row)
 	}
 	srcKey, sk := op.mutator.ResolveNodeLabel(srcID)
 	dstKey, dk := op.mutator.ResolveNodeLabel(dstID)
@@ -386,11 +422,16 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 		op.matches, op.handleBuf, op.pending = op.matchArr[:0], op.handleArr[:0], op.pendArr[:0]
 	}
 	op.matches = op.matches[:0]
+	op.mem.drop()
 	op.appendMatches(srcKey, dstKey, srcID, dstID, effectiveProps)
 	if op.undirected && srcKey != dstKey {
 		op.appendMatches(dstKey, srcKey, dstID, srcID, effectiveProps)
 	}
 	if len(op.matches) > 0 {
+		const matchBytes = 72 + 8 // a mergeRelMatch and its handle
+		if err := op.mem.keepBytes(matchBytes * int64(len(op.matches))); err != nil {
+			return false, err
+		}
 		op.pending = op.pending[:0]
 		op.pendingIdx = 0
 		labelled := [2]bool{}
@@ -411,7 +452,11 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 			if err := op.applyRelActions(row, m.srcKey, m.dstKey, m.handle, op.onMatchActions, op.onMatchEvals); err != nil {
 				return false, err
 			}
-			op.pending = append(op.pending, op.emitRow(row, m.srcID, m.dstID, m.srcKey, m.dstKey, m.handle))
+			matched := op.emitRow(row, m.srcID, m.dstID, m.srcKey, m.dstKey, m.handle)
+			if err := op.mem.keep(matched); err != nil {
+				return false, err
+			}
+			op.pending = append(op.pending, matched)
 		}
 		*out = op.pending[0]
 		op.pending[0] = nil
@@ -429,7 +474,7 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	// CREATE does. The per-pair SetEdgeLabel is retained so the match path
 	// above (edgeHasRequestedType, which reads the pair union) keeps
 	// recognising the type on a subsequent idempotent MERGE.
-	_, _, handle, addErr := op.mutator.AddEdgeH(srcKey, dstKey, 0)
+	_, _, handle, addErr := addEdgeTyped(op.mutator, srcKey, dstKey, 0, op.relType)
 	if addErr != nil {
 		return false, fmt.Errorf("exec: MergeRelationship: AddEdge: %w", addErr)
 	}
@@ -443,10 +488,8 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	}
 	// Written to the new relationship's own slot only (rmp #3137): AddEdgeH
 	// returned a handle its slot carries.
-	for _, p := range effectiveProps {
-		if setErr := op.mutator.SetEdgePropertyByHandle(srcKey, dstKey, handle, p.key, p.value); setErr != nil {
-			return false, fmt.Errorf("exec: MergeRelationship: SetEdgePropertyByHandle %q: %w", p.key, setErr)
-		}
+	if setErr := setNewRelProps(op.mutator, srcKey, dstKey, handle, effectiveProps); setErr != nil {
+		return false, fmt.Errorf("exec: MergeRelationship: SetEdgePropertyByHandle: %w", setErr)
 	}
 	// ON CREATE actions target the edge just allocated above, so pass its known
 	// handle directly — in a multigraph FirstEdgeHandle could resolve a
@@ -454,8 +497,14 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	if err := op.applyRelActions(row, srcKey, dstKey, handle, op.onCreateActions, op.onCreateEvals); err != nil {
 		return false, err
 	}
+	op.gaveNew = true
 	*out = op.emitRow(row, srcID, dstID, srcKey, dstKey, handle)
 	return true, nil
+}
+
+// branch implements mergeSource.
+func (op *MergeRelationship) branch() (created, more bool) {
+	return op.gaveNew, op.pendingIdx < len(op.pending)
 }
 
 // appendMatches appends to op.matches every relationship stored as
@@ -494,8 +543,8 @@ func (op *MergeRelationship) matchesRelProps(srcKey, dstKey string, handle uint6
 		// Route through the shared MERGE equality helper so relationship
 		// MERGE matches with the same openCypher `=` semantics as node MERGE,
 		// including cross-type numeric equality (1 == 1.0). See
-		// [mergePropValueEquals] in merge_search.go (rmp #1240).
-		if !mergePropValueEquals(got, p.value) {
+		// [propeq.Equal] (rmp #1240).
+		if !propeq.Equal(got, p.value) {
 			return false
 		}
 	}
@@ -551,10 +600,7 @@ func (op *MergeRelationship) emitRow(row Row, srcID, dstID graph.NodeID, srcKey,
 // applyRelActions applies each ON MATCH / ON CREATE SET action to the edge
 // (srcKey, dstKey) via the graph mutator. Value parsing reuses parsePropValue
 // (the same helper the literal-property paths use) so the formats accepted are
-// consistent across MERGE / CREATE / SET. A null property value is silently
-// skipped — openCypher SET name = null on a missing property is a no-op (and on
-// an existing property the SET-clause translator routes ErrPropertyValueIsNull
-// to DelEdgeProperty; the merge path simply skips).
+// consistent across MERGE / CREATE / SET. A null value removes the property.
 //
 // Every per-pair property write is mirrored onto the edge's by-handle store
 // (#1684) under handle, so the by-handle READ path reports the post-action value
@@ -570,130 +616,98 @@ func (op *MergeRelationship) emitRow(row Row, srcID, dstID graph.NodeID, srcKey,
 // existing properties that are absent from the right-hand side are cleared
 // before the RHS is applied. The clear is performed key by key via
 // DelEdgeProperty / DelEdgePropertyByHandle so it lands in the same
-// transaction (the mutator records each deletion's inverse on the undo log,
-// so a rolled-back statement restores the cleared values exactly) and the
+// transaction (each deletion is a write of the statement's storage
+// transaction, so a rolled-back statement restores the cleared values exactly) and the
 // by-handle store stays congruent with the per-pair store (#1684). The
 // mutate form (`SET r += {…}`) and single-property writes are additive: no
 // clear is performed.
 func (op *MergeRelationship) applyRelActions(row Row, srcKey, dstKey string, handle uint64, actions []MergeRelAction, evals map[string]ValueEvalFn) error {
+	b := &op.batch
+	b.op = "MergeRelationship"
+	b.start(op.mutator, row)
+	ent := entityBinding{isRel: true, relSrcKey: srcKey, relDstKey: dstKey, relHandle: handle}
 	for _, act := range actions {
+		if err := op.ctx.Err(); err != nil {
+			return b.fail(err) // the list can be as long as the statement
+		}
+		if act.key != "" {
+			err := b.action(&mergeAction{nodeVar: op.relVar, key: act.key, value: act.value, ord: act.ord}, mergeActionOf{
+				bind: func() (entityBinding, Row, bool) {
+					return ent, op.actionEvalRow(row, srcKey, dstKey, handle), true
+				},
+				refresh: func(Row, entityBinding) {},
+				value: func(evalRow Row) (lpg.PropertyValue, bool, bool, error) {
+					return op.actionValue(act, evalRow, evals)
+				},
+			})
+			if err != nil {
+				return b.fail(err)
+			}
+			continue
+		}
+		if err := b.flush(); err != nil {
+			return err
+		}
 		// Replace-map sentinel: key=="" && value=="" && replace. Clear every
 		// existing edge property absent from retainKeys before the per-key
 		// write actions that follow apply the new values.
-		if act.replace && act.key == "" && act.value == "" {
+		if act.replace && act.value == "" {
 			if err := op.clearRelPropsAbsent(srcKey, dstKey, handle, act.retainKeys); err != nil {
 				return err
 			}
 			continue
 		}
 		// Entity-copy sentinel: key=="" carries the source variable name in
-		// value. Resolve the variable to a node in the current row and
-		// copy every property of that node onto the relationship. Closes
-		// Merge6 [6] / Merge7 [4]: `ON CREATE/MATCH SET r = a`.
-		if act.key == "" {
-			srcVar := act.value
-			if srcVar == "" {
-				continue
-			}
-			var nodeID graph.NodeID
-			var resolved bool
-			if op.schema != nil {
-				if col, ok := op.schema[srcVar]; ok && col < len(row) {
-					nodeID, resolved = nodeIDFromValue(row[col])
-				}
-			}
-			if !resolved {
-				// Fall back to the canonical src/dst columns when the
-				// schema lookup did not yield a NodeID — covers the
-				// common cases SET r = <srcVar> / SET r = <dstVar> when
-				// the planner did not thread a schema.
-				continue
-			}
-			nodeKey, ok := op.mutator.ResolveNodeLabel(nodeID)
-			if !ok {
-				continue
-			}
-			srcProps := op.mutator.NodeProperties(nodeKey)
-			// REPLACE (`SET r = node`): clear the edge's properties absent
-			// from the source entity before the copy, so the edge ends up
-			// with exactly the source's property set (#1687). The mutate
-			// form (`SET r += node`) skips the clear and is additive.
-			if act.replace {
-				retain := make([]string, 0, len(srcProps))
-				for k := range srcProps {
-					retain = append(retain, k)
-				}
-				if err := op.clearRelPropsAbsent(srcKey, dstKey, handle, retain); err != nil {
-					return err
-				}
-			}
-			// Copy key by key onto the bound relationship alone (rmp #3137).
-			for k, v := range srcProps {
-				if setErr := setRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, k, v); setErr != nil {
-					return fmt.Errorf("exec: MergeRelationship: SetEdgeProperty(entity-copy) %q: %w", k, setErr)
-				}
-			}
+		// value. Resolve the variable to an entity in the current row and
+		// copy every property of it onto the relationship. The engine sends
+		// this form to [MergePattern] (rmp #3908).
+		if act.value == "" {
 			continue
 		}
-		// Single-property write. Literal fast path first; on a non-literal
-		// RHS use the per-row evaluator so `ON MATCH SET r.n = r.n + 1` reads
-		// the edge's current value instead of erroring on a literal parse
-		// failure (#1965).
-		v, err := parsePropValue(act.value)
-		if err != nil {
-			if errors.Is(err, ErrPropertyValueIsNull) {
-				// Literal null RHS: preserve this fast path's prior no-op
-				// (the compound MergePattern and the SET-clause translator
-				// remove the property, but this operator has always skipped;
-				// left unchanged to keep the fix in scope — #1965).
-				continue
-			}
-			if isInvalidPropertyValueErr(err) {
-				// An unstorable literal (a nested collection, or a list with a
-				// null element) is refused, never deferred (rmp #2941).
-				return err
-			}
-			fn, has := evals[MergeActionEvalKey(act.ord, op.relVar, act.key)]
-			if !has {
-				return fmt.Errorf("exec: MergeRelationship: parse value %q: %w", act.value, err)
-			}
-			val, isNull, hasValue, evalErr := fn(op.actionEvalRow(row, srcKey, dstKey, handle))
-			if evalErr != nil {
-				return evalErr
-			}
-			if isNull {
-				// RHS evaluated to null → openCypher removes the property.
-				if err := op.delEdgeProp(srcKey, dstKey, handle, act.key); err != nil {
-					return err
-				}
-				continue
-			}
-			if !hasValue {
-				continue // eval error / unstorable type → no-op (matches regular SET)
-			}
-			v = val
+		src, ok := resolveRowEntity(act.value, op.schema, nil, row, op.mutator)
+		if !ok {
+			continue
 		}
-		if setErr := setRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, act.key, v); setErr != nil {
-			return fmt.Errorf("exec: MergeRelationship: SetEdgeProperty: %w", setErr)
+		var props map[string]lpg.PropertyValue
+		var err error
+		if src.isRel {
+			props, err = relSourceProps(op.mutator, src)
+		} else {
+			props, err = nodeSourceProps(op.mutator, src.nodeKey)
+		}
+		if err != nil {
+			return err
+		}
+		if err := copyPropsToEdge(op.mutator, props, srcKey, dstKey, handle, act.replace); err != nil {
+			return err
 		}
 	}
-	return nil
+	return b.flush()
 }
 
-// delEdgeProp removes key from the bound relationship: the cell of its own
-// slot when a slot carries handle, the per-pair store otherwise (rmp #3137). Used when an
-// ON CREATE / ON MATCH SET RHS evaluates to null (openCypher removes the
-// property). Previously a null literal on this fast path was a silent skip;
-// removal matches the regular SET operator and the node MERGE path.
-//
-// When a slot carries handle and the mutator implements [relInstancePropRemover],
-// the mutator removes the key from that slot alone, so -properties is gated on
-// the merge-bound instance's OWN cells rather than the per-pair aggregate
-// (#2501): on parallel edges the aggregate can carry a key a SIBLING wrote,
-// which the bound instance never had — removing it must count 0. A handle no
-// slot carries takes the pairwise path ([delRelPropByHandleOrPair]).
-func (op *MergeRelationship) delEdgeProp(srcKey, dstKey string, handle uint64, key string) error {
-	return delRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, key)
+// actionValue returns the value of a property item: the literal, or what the evaluator of a
+// non-literal one gives, so that `ON MATCH SET r.n = r.n + 1` reads the current value of the
+// relationship (#1965). ok is false for an item that does nothing, remove is true for one
+// that removes the property, on its own (`SET r.k = null`) and in a map
+// (`SET r += {k: null}`), as SET does (rmp #3908).
+func (op *MergeRelationship) actionValue(act MergeRelAction, evalRow Row, evals map[string]ValueEvalFn) (pv lpg.PropertyValue, ok, remove bool, err error) {
+	pv, err = parsePropValue(act.value)
+	switch {
+	case err == nil:
+		return pv, true, false, nil
+	case errors.Is(err, ErrPropertyValueIsNull):
+		return pv, false, true, nil
+	case isInvalidPropertyValueErr(err):
+		// An unstorable literal (a nested collection, or a list with a
+		// null element) is refused, never deferred (rmp #2941).
+		return pv, false, false, err
+	}
+	fn, has := evals[MergeActionEvalKey(act.ord, op.relVar, act.key)]
+	if !has {
+		return pv, false, false, fmt.Errorf("exec: MergeRelationship: parse value %q: %w", act.value, err)
+	}
+	pv, isNull, hasValue, err := fn(evalRow)
+	return pv, hasValue && !isNull && err == nil, isNull && err == nil, err
 }
 
 // actionEvalRow returns a row for a per-row RHS evaluator: a copy of the
@@ -733,8 +747,8 @@ func (op *MergeRelationship) currentRelValue(srcKey, dstKey string, handle uint6
 // REPLACE for `SET r = {…}` / `SET r = node` (#1687).
 //
 // The keys are those of the instance's own slot ([relClearKeys], as the SET
-// clause uses), and each removal goes through [MergeRelationship.delEdgeProp],
-// which records its inverse on the transaction undo log — so a rolled-back
+// clause uses), and they are removed together through [editProps],
+// which writes through the statement's storage transaction — so a rolled-back
 // statement restores the cleared values exactly — and counts -properties on
 // the instance's OWN cells rather than on the pair aggregate a parallel
 // sibling also contributes to (#2501).
@@ -747,19 +761,34 @@ func (op *MergeRelationship) clearRelPropsAbsent(srcKey, dstKey string, handle u
 	for _, k := range retain {
 		keep[k] = struct{}{}
 	}
+	var gone []string
 	for k := range existing {
-		if _, ok := keep[k]; ok {
-			continue
-		}
-		if err := op.delEdgeProp(srcKey, dstKey, handle, k); err != nil {
-			return err
+		if _, ok := keep[k]; !ok {
+			gone = append(gone, k)
 		}
 	}
-	return nil
+	return editProps(op.mutator, &entityBinding{isRel: true, relSrcKey: srcKey, relDstKey: dstKey, relHandle: handle}, &PropsEdit{Remove: gone})
 }
 
 // Close closes the child operator.
-func (op *MergeRelationship) Close() error { return op.child.Close() }
+func (op *MergeRelationship) Close() error {
+	op.mem.end()
+	return op.child.Close()
+}
+
+// endpointError is the error of a row whose column col holds no node.
+func (op *MergeRelationship) endpointError(col int, row Row) error {
+	name := ""
+	for v, c := range op.schema {
+		if c == col && (name == "" || v < name) {
+			name = v
+		}
+	}
+	if row[col] == nil || expr.IsNull(row[col]) {
+		return errNullEndpoint("MERGE", name)
+	}
+	return fmt.Errorf("exec: MergeRelationship: variable %q is not a node (got %T)", name, row[col])
+}
 
 // nodeIDFromValue extracts the storage-layer NodeID from a row column
 // that may carry either an IntegerValue (canonical in-pipeline form)

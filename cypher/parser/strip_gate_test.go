@@ -3,7 +3,7 @@ package parser
 import "testing"
 
 // TestAutoParamsAdmitted pins the AST gate of design §1.1: the admitted
-// positions A1-A3 pass, and every suppressed position the scanner cannot see
+// positions A1-A4 pass, and every suppressed position the scanner cannot see
 // (S3, S8, S9, S10, S13, the COUNT exception of A2, a shared operand) refuses
 // the shape.
 func TestAutoParamsAdmitted(t *testing.T) {
@@ -43,6 +43,25 @@ func TestAutoParamsAdmitted(t *testing.T) {
 		{`MATCH (n) WHERE n.x < 2 < n.y RETURN n`, false},
 		// arithmetic operand is not admitted (D4 a)
 		{`MATCH (n) WHERE n.x % 2 = n.y RETURN n`, false},
+		// signed numbers and floats
+		{`MATCH (n) WHERE n.x = -5 AND 1.5 < n.y AND n.z IN [-1, 2.5] RETURN n`, true},
+		{`MATCH (n) WHERE COUNT { (n)-->() } > -1 RETURN n`, false},
+		// an unaliased item does not take a new kind with it
+		{`MATCH (n {x: 1}) RETURN any(x IN n.l WHERE x > 1.5)`, true},
+		// A1 in CREATE and MERGE
+		{`CREATE (n:T {k: 5, s: 'a', f: -1.5, l: [1, 2], v: 1 + 2})-[:R {w: 1}]->(m)`, true},
+		{`MERGE (n:N {k: 5})-[:R {w: 'a'}]->(m {k: 6})`, true},
+		{`UNWIND [1] AS x FOREACH (y IN [x] | CREATE (:T {k: 5}))`, true},
+		// a value that is no property: the error shows the map
+		{`CREATE (n {k: 5, m: {a: 1}})`, false},
+		{`CREATE (n)-[:R {k: 5, l: [1, null]}]->(m)`, false},
+		{`MERGE (n {k: 5, l: [[1]]})`, false},
+		// A4
+		{`MATCH (n) SET n.v = 5, n.w = 'a'`, true},
+		{`MERGE (n) ON CREATE SET n.v = 5 ON MATCH SET n.v = -1.5`, true},
+		{`MATCH (n) SET n.v = n.x = 5`, true},
+		// the whole entity: SyntaxError.InvalidArgumentType on the raw text
+		{`MATCH (n) SET n = 5`, false},
 	} {
 		stripped, _, ok := StripLiterals(tc.q)
 		if !ok {

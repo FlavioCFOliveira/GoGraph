@@ -3,6 +3,12 @@ package mvccwrite
 // checkpoint_under_writers_test.go — what a running checkpointer costs the write
 // path, and the instrument rmp #2349's fix had to be measured on.
 //
+// On the paged engine (sprint 382, #3505) the checkpointer is the fuzzy
+// checkpoint of the store itself (checkpoint.Paged): it takes no commit lock and
+// writes back dirty pages behind a redo point, so the arm measures what that
+// write-back and its WAL forcing cost the writers. The history below describes
+// the in-memory engine's three-phase checkpoint this benchmark was built for.
+//
 // # Why this benchmark exists
 //
 // rmp #2349 fixed an ACID Durability defect by making the checkpoint's phase-1
@@ -31,19 +37,17 @@ package mvccwrite
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // cpRig is a WAL-backed engine plus the checkpointer wired the production way:
@@ -51,45 +55,43 @@ import (
 // and the mapper codec makes the snapshot self-sufficient, so the WAL is genuinely
 // truncated and phase 3 does real work.
 type cpRig struct {
-	eng  *cypher.Engine
-	cp   *checkpoint.Checkpointer[string, float64]
-	stop func()
+	eng *cypher.Engine
+	// trigger requests one checkpoint from the store's checkpointer and waits
+	// for it; checkpoints reads its completed count. Both nil without one.
+	trigger     func(context.Context) error
+	checkpoints func() uint64
+	stop        func()
 }
 
+// newCPRig opens a durable paged store (store.OpenPagedCtx). Without the
+// checkpointer, its WAL-size and age triggers are held off so no checkpoint
+// runs; with it, the defaults stand and the benchmark's driver triggers
+// checkpoints back to back through the store's own checkpointer
+// (checkpoint.Paged.TriggerCtx).
 func newCPRig(tb testing.TB, withCheckpointer bool) *cpRig {
 	tb.Helper()
-	dir := tb.TempDir()
-	g := lpg.New[string, float64](adjlist.Config{})
-	wr, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		tb.Fatalf("wal.Open: %v", err)
-	}
-	tb.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := wr.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			tb.Errorf("wal.Close: %v", err)
-		}
-	})
-	st := txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	r := &cpRig{eng: cypher.NewEngineWithStore(st)}
+	var popts *paged.Options
 	if !withCheckpointer {
-		r.stop = func() { _ = wr.Close() }
-		return r
+		popts = &paged.Options{CheckpointWALBytes: 1 << 62, CheckpointInterval: 1 << 62}
 	}
-	var unusedMu sync.Mutex
-	r.cp = checkpoint.New[string, float64](
-		checkpoint.Config{Dir: dir}, g, wr, &unusedMu,
-		checkpoint.WithCommitSerialiser[string, float64](st.RunUnderCommitLock),
-		checkpoint.WithMapperCodec[string, float64](st.Codec()),
-	)
-	ctx, cancel := context.WithCancel(context.Background())
-	r.cp.Start(ctx)
-	r.stop = func() {
-		cancel()
-		r.cp.Stop()
-		_ = wr.Close()
+	o, err := store.OpenPagedCtx(context.Background(), filepath.Join(tb.TempDir(), "db"), fixture.StoreOptions(nil), popts)
+	if err != nil {
+		tb.Fatalf("store.OpenPagedCtx: %v", err)
+	}
+	var once sync.Once
+	closeDB := func() {
+		once.Do(func() {
+			if err := o.Close(); err != nil {
+				tb.Errorf("store close: %v", err)
+			}
+		})
+	}
+	tb.Cleanup(closeDB) // close before the directory is removed (rmp #3095)
+	r := &cpRig{eng: cypher.NewEngine(o.Graph()), stop: closeDB}
+	if withCheckpointer {
+		cp := o.Paged().Components().Checkpoint
+		r.trigger = cp.TriggerCtx
+		r.checkpoints = func() uint64 { return cp.Stats().Checkpoints }
 	}
 	return r
 }
@@ -133,7 +135,7 @@ func BenchmarkCheckpointUnderWriters(b *testing.B) {
 								// TriggerCtx, not Trigger: a checkpointer stopped
 								// under us must not park this goroutine.
 								tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-								_ = r.cp.TriggerCtx(tctx)
+								_ = r.trigger(tctx)
 								cancel()
 							}
 						}()
@@ -157,7 +159,7 @@ func BenchmarkCheckpointUnderWriters(b *testing.B) {
 						// Non-vacuity: an arm in which no checkpoint ran measures the
 						// cp=off shape under a different name and must not be read as
 						// evidence about the checkpointer.
-						if n := r.cp.Stats().Checkpoints; n == 0 {
+						if n := r.checkpoints(); n == 0 {
 							b.Fatal("no checkpoint completed during the timed arm: this " +
 								"arm measured nothing about the checkpointer")
 						} else {

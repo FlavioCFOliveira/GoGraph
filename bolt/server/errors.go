@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -13,8 +14,13 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/schema"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -46,12 +52,97 @@ func FailureCode(err error) string {
 		return "Neo.ClientError.Transaction.ForbiddenDueToTransactionType"
 	}
 
+	// The writes are stored, or may be: no driver may repeat them, whatever the error
+	// wraps, a transient one included (rmp #4147). Both codes are DatabaseErrors of the
+	// same Status.java (Neo4j 5.26.0): Statement.ExecutionFailed, and
+	// Transaction.TransactionCommitFailed, "The database was unable to commit the
+	// transaction."
+	if errors.Is(err, cypher.ErrCommitted) {
+		return codeStored
+	}
+	if errors.Is(err, cypher.ErrCommitUnknown) {
+		return "Neo.DatabaseError.Transaction.TransactionCommitFailed"
+	}
+
 	// Context errors first — they wrap common sentinel values.
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "Neo.ClientError.Transaction.TransactionTimedOut"
 	}
 	if errors.Is(err, context.Canceled) {
 		return "Neo.ClientError.Transaction.Terminated"
+	}
+
+	// Paged-engine storage errors (rmp #3471). The table is task 3393 DECISION
+	// 4183, verified against neo4j/neo4j 5.26.35
+	// community/common/src/main/java/org/neo4j/kernel/api/exceptions/Status.java
+	// (insight only: Neo4j is GPLv3 and no code is taken). Bolt 5.6 and below
+	// carry the code only; GQLSTATUS is out of scope.
+	//
+	// They are tested before every statement-level rule because a storage
+	// failure can surface wrapped inside any of them, and the order among them
+	// is fixed by task 3433 DECISION 4789:
+	//
+	//  1. Fail-stop first. A stopped store wraps both [store.ErrStoreUnavailable]
+	//     and its cause (a corruption, an I/O failure, a WAL durability failure),
+	//     and returns that same error to every later caller; reporting the cause
+	//     would hide forever that the database is unavailable. Neo4j answers a
+	//     database it has stopped with General.DatabaseUnavailable (Status.java
+	//     :655, TransientError).
+	//  2. Corruption and I/O failure: General.UnknownError (Status.java:626,
+	//     DatabaseError), never retried by a driver. Tested before the transient
+	//     resource classes so a permanent fault is never reported as retryable.
+	//  3. Resource exhaustion: a page cache with no evictable frame, a full data
+	//     device and an undo space at its limit are load-dependent and lose
+	//     nothing acknowledged, so a retry can succeed: Request.ResourceExhaustion
+	//     (Status.java:100, TransientError).
+	//
+	// [mvcc.ErrNoUndoStream] (every undo stream busy or its commit-status ring
+	// full) is a load-dependent concurrency bound in the same class (sprint 382
+	// DECISION 560): a retry succeeds once other transactions end.
+	//
+	// [undo.ErrUndoSpace] has no row in DECISION 4183; its classification is
+	// recorded on task 3471. Neo4j has no undo space. Its nearest mechanism, the
+	// DBMS-wide cap on off-heap transaction state
+	// (CapacityLimitingBlockAllocatorDecorator, raising General.TransactionMemoryLimit),
+	// was rejected because that code's description directs the operator to a
+	// memory setting while undo space is disk; ResourceExhaustion keeps it in
+	// the class of [store.ErrDiskFull], a storage-space bound, and both codes are
+	// TransientError, so the driver's retry decision is the same.
+	//
+	// The engine-wide and per-statement memory budgets (memtrack.ErrPoolExhausted,
+	// memtrack.ErrStatementExceeded) and mvcc.ErrSnapshotTooOld keep their arms
+	// below: cypher.ErrMemoryPoolExhausted and cypher.ErrStatementMemoryExceeded
+	// are those memtrack sentinels. None of these messages is forwarded to the
+	// client: none is a client fault, so [Session.sanitiseErr] replaces it with
+	// the generic text and the cause, which can name a file or a page, stays in
+	// the server log.
+	//
+	// A store that the host closed under the server is as unavailable as a stopped one
+	// ([lpg.ErrClosed], rmp #4097).
+	if errors.Is(err, store.ErrStoreUnavailable) || errors.Is(err, lpg.ErrClosed) {
+		return "Neo.TransientError.General.DatabaseUnavailable"
+	}
+	if errors.Is(err, store.ErrCorruption) || errors.Is(err, store.ErrIOFailure) {
+		return "Neo.DatabaseError.General.UnknownError"
+	}
+	if errors.Is(err, store.ErrCacheExhausted) ||
+		errors.Is(err, store.ErrDiskFull) ||
+		errors.Is(err, undo.ErrUndoSpace) ||
+		errors.Is(err, mvcc.ErrNoUndoStream) {
+		return "Neo.TransientError.Request.ResourceExhaustion"
+	}
+	// Every write slot of the store is held by a transaction that stays open: the
+	// limit of concurrent write transactions, whose Neo4j code this is (rmp #4013).
+	if errors.Is(err, store.ErrNoWriteSlot) {
+		return txQuotaRefusalCode
+	}
+	// A transaction whose undo would exceed its own size bound
+	// ([undo.ErrTxUndoLimit], sprint 382 DECISION 560) is deterministic for
+	// the same transaction and data, so it is a CLIENT error the driver must
+	// not retry (split the transaction): the code of the per-statement memory
+	// bound and of txn.ErrTransactionTooLarge below.
+	if errors.Is(err, undo.ErrTxUndoLimit) {
+		return "Neo.ClientError.General.TransactionOutOfMemoryError"
 	}
 
 	// Auth / session errors from this package.
@@ -92,59 +183,26 @@ func FailureCode(err error) string {
 		}
 	}
 
-	// Runtime evaluation errors: [*expr.EvalError] reaches the Bolt layer
-	// wrapped by the executor (e.g. "exec: Project item %q eval: %w"). Only the
-	// user-condition families are classified; evaluator-internal failures
-	// (unsupported expression kinds, missing registries) keep the
-	// UnknownError fallback.
-	var ee *expr.EvalError
-	if errors.As(err, &ee) {
-		if code, ok := evalErrorCode(ee); ok {
-			return code
-		}
+	if code, ok := statementErrorCode(err); ok {
+		return code
 	}
 
-	// An unsupported parameter type ([cypher.ErrUnsupportedParamType], wrapped
-	// by [cypher.BindParams] as "cypher: BindParams: key %q: …"). The request
-	// carried a value the engine cannot bind — a CLIENT fault — so it maps to
-	// the official Neo4j type-error code rather than falling through to the
-	// server-fault UnknownError. isClientFaultErr (derived from this function)
-	// then forwards the message, which names only the offending Go type and
-	// discloses nothing internal (task #1435).
-	if errors.Is(err, cypher.ErrUnsupportedParamType) {
-		return "Neo.ClientError.Statement.TypeError"
-	}
-
-	// A value the statement tried to store as a property that is not a property
-	// type — a map, a nested list, a list with a null element, a node, a
-	// relationship or a path (TCK Set1 [10]: "TypeError: InvalidPropertyType").
-	// The value came from the client's own statement or parameters and the
-	// refusal is deterministic, so it is a CLIENT fault: it used to match no rule
-	// and reached the driver as the server-fault General.UnknownError with the
-	// internal-error text (rmp #2957). Statement.TypeError is the code the TCK
-	// class names. isClientFaultErr (derived from this function) then forwards
-	// the message, which names the refused kind and the client's own SET target
-	// and key: no Go type, no path, no server state.
-	if isInvalidPropertyTypeErr(err) {
-		return "Neo.ClientError.Statement.TypeError"
-	}
-
-	// A writing or DDL statement issued inside a read-only transaction (BEGIN
-	// with mode="r"). The request is invalid for the transaction's declared
-	// access mode — a deterministic client fault — so it maps to Neo4j's
-	// official request-invalid code. isClientFaultErr (derived from this
+	// A writing or DDL statement in access mode "r", of a BEGIN or of an
+	// autocommit RUN: a deterministic client fault, with the code Neo4j gives it
+	// (QueryRouterImpl.java, release 5.26; rmp #4161). isClientFaultErr (derived from this
 	// function) then forwards the sentinel's own message, which names only the
 	// access-mode violation and discloses nothing internal.
 	if errors.Is(err, cypher.ErrWriteInReadOnlyTx) {
-		return "Neo.ClientError.Request.Invalid"
+		return "Neo.ClientError.Statement.AccessMode"
 	}
 
 	// A write transaction that exceeds the store's per-transaction op cap
 	// ([txn.ErrTransactionTooLarge], wrapped as "cypher: commit WAL: %w"). The
 	// cap is deterministic — retrying the same transaction fails again — so
 	// this is a ClientError (split the transaction), not a TransientError. The
-	// code is Neo4j's official per-transaction resource-budget code.
-	if errors.Is(err, txn.ErrTransactionTooLarge) {
+	// code is Neo4j's official per-transaction resource-budget code. A commit
+	// record too large for the log ([paged.ErrTxTooLarge]) is the same condition.
+	if errors.Is(err, txn.ErrTransactionTooLarge) || errors.Is(err, paged.ErrTxTooLarge) {
 		return "Neo.ClientError.General.TransactionOutOfMemoryError"
 	}
 
@@ -166,7 +224,8 @@ func FailureCode(err error) string {
 	//     or property key is too long" (Status.java line 471).
 	//   - Any other field — a property value over the snapshot fold cap or the WAL
 	//     prefix ([txn.ErrValueTooLong]), or a per-edge-handle label or property
-	//     count over the snapshot's per-record cap (the umbrella alone) — is
+	//     count over the snapshot's per-record cap (the umbrella alone), or a node
+	//     with more labels than the store can count ([lpg.ErrTooManyLabels]) — is
 	//     Data.DataUnsupportedByStoreFormat, a ClientError described as "some data
 	//     added in this transaction is not supported by the store format of this
 	//     database" (Status.java line 829). Neo4j has no value-length code of its
@@ -178,7 +237,7 @@ func FailureCode(err error) string {
 	if errors.Is(err, txn.ErrTokenTooLong) {
 		return "Neo.ClientError.Schema.TokenLengthError"
 	}
-	if errors.Is(err, txn.ErrFieldTooLong) {
+	if errors.Is(err, txn.ErrFieldTooLong) || errors.Is(err, lpg.ErrTooManyLabels) {
 		return "Neo.ClientError.Data.DataUnsupportedByStoreFormat"
 	}
 
@@ -189,8 +248,7 @@ func FailureCode(err error) string {
 	// closure, so no statement a Bolt client sends can return it. Every field a
 	// commit accepts is already bounded at or below the snapshot's caps by
 	// store/txn (tokens at 65535 against a 1 MiB string-table cap; values at the
-	// same 1 GiB, pinned by TestSnapshotValueCapAgreement_2750; per-record counts
-	// at the same 1 Mi, pinned by TestSnapshotPerRecordCountCapAgreement_2784). If
+	// same 1 GiB; per-record counts at the same 1 Mi). If
 	// it ever did arrive here it would mean the store accepted data it cannot fold
 	// — a server invariant breach, not a client fault — so the DatabaseError
 	// fallback, with the message masked, is the correct answer.
@@ -267,8 +325,8 @@ func FailureCode(err error) string {
 	// enum Transaction: Outdated(TransientError, "Transaction has seen state which
 	// has been invalidated by applied updates while transaction was active.
 	// Transaction may succeed if retried."). Not on the driver's reclassify() list
-	// (see the conflict arm above). It arrives wrapped (cypher.ErrStatementPipeline,
-	// wrapUndoFailure), hence errors.Is.
+	// (see the conflict arm above). It arrives wrapped (cypher.ErrStatementPipeline),
+	// hence errors.Is.
 	if errors.Is(err, mvcc.ErrSnapshotTooOld) {
 		return "Neo.TransientError.Transaction.Outdated"
 	}
@@ -284,7 +342,7 @@ func FailureCode(err error) string {
 	// enum General: MemoryPoolOutOfMemoryError, TransientError, "The memory pool
 	// limit was exceeded. The corresponding setting can be found in the error
 	// message"). Insight only: Neo4j is GPLv3 and no code is taken.
-	if errors.Is(err, cypher.ErrMemoryPoolExhausted) || errors.Is(err, cypher.ErrGlobalMemoryExceeded) {
+	if isMemoryPoolErr(err) {
 		return "Neo.TransientError.General.MemoryPoolOutOfMemoryError"
 	}
 	// One statement over its own memory bound ([cypher.ErrStatementMemoryExceeded],
@@ -319,13 +377,22 @@ func FailureCode(err error) string {
 	// pre-existing data before it registers anything, and its two arms are not
 	// symmetric: the UNIQUE arm returns SeedUniqueValues' *ConstraintViolationError,
 	// which errors.As above already matches, while the NOT NULL arm builds its
-	// refusal with fmt.Errorf around exec.ErrConstraintViolation alone (cypher/api.go,
-	// validatePreExisting). A presence constraint refused over pre-existing null data
+	// refusal with fmt.Errorf around exec.ErrConstraintViolation alone. A presence constraint refused over pre-existing null data
 	// therefore fell through to the server-fault code while the identical uniqueness
 	// refusal explained itself — an asymmetry no client can predict. Matching the
 	// sentinel as well as the type closes it for every wrap shape, and keeps the two
 	// constraint kinds answering alike.
 	if errors.Is(err, exec.ErrConstraintViolation) {
+		return "Neo.ClientError.Schema.ConstraintValidationFailed"
+	}
+
+	// Two more refusals of what the statement would store (rmp #3926): DELETE of a
+	// node that keeps relationships, whose code Neo4j 5.26.35 confirms, and a value
+	// or a node that the schema the host declared on the graph excludes.
+	if errors.Is(err, exec.ErrDeleteNodeHasRelationships) ||
+		errors.Is(err, schema.ErrTypeMismatch) ||
+		errors.Is(err, schema.ErrMissingRequired) ||
+		errors.Is(err, schema.ErrUnknownProperty) {
 		return "Neo.ClientError.Schema.ConstraintValidationFailed"
 	}
 
@@ -360,6 +427,12 @@ func FailureCode(err error) string {
 		return "Neo.ClientError.Procedure.ProcedureNotFound"
 	}
 
+	return messageErrorCode(err.Error())
+}
+
+// messageErrorCode classifies an error by its message msg, for the errors that have
+// no type and no sentinel, and returns the code of an internal error for the rest.
+func messageErrorCode(msg string) string {
 	// Plain (untyped) engine errors that carry a TCK category in their message
 	// — e.g. "cypher: SyntaxError.NegativeIntegerArgument: …",
 	// "cypher: SemanticError.MergeReadOwnWrites: …",
@@ -367,7 +440,6 @@ func FailureCode(err error) string {
 	// with fmt.Errorf, so no type to match). strings.Contains, not HasPrefix,
 	// because some are re-wrapped (e.g. under "cypher: build plan: "). The
 	// shapes are TCK-pinned, so matching on them is stable (task #1353).
-	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "cypher: SyntaxError."):
 		return "Neo.ClientError.Statement.SyntaxError"
@@ -377,6 +449,20 @@ func FailureCode(err error) string {
 		return "Neo.ClientError.Statement.TypeError"
 	case strings.Contains(msg, "cypher: ArgumentError."):
 		return "Neo.ClientError.Statement.ArgumentError"
+	case strings.Contains(msg, "cypher: ParameterMissing: "):
+		return "Neo.ClientError.Statement.ParameterMissing"
+	}
+
+	// Two refusals of a statement that cannot run where or how it was sent (rmp
+	// #3926): schema DDL in an explicit transaction, and EXPLAIN or PROFILE of
+	// CALL { … } IN TRANSACTIONS. Neither has a type or a sentinel to match. Both
+	// reach this layer unwrapped, so the match is on the start of the message,
+	// which no text of the client precedes.
+	if strings.HasPrefix(msg, "cypher: DDL statement ") {
+		return "Neo.ClientError.Transaction.ForbiddenDueToTransactionType"
+	}
+	if strings.HasPrefix(msg, "cypher: EXPLAIN and PROFILE are not supported ") {
+		return "Neo.ClientError.Statement.SyntaxError"
 	}
 
 	// Every refusal from the hand-written DDL parser (rmp #2819). CREATE/DROP INDEX
@@ -406,6 +492,85 @@ func FailureCode(err error) string {
 	return "Neo.DatabaseError.General.UnknownError"
 }
 
+// statementErrorCode classifies the errors of evaluating a statement: an expression, a
+// function, a parameter, or a value no property can hold. ok is false for every other
+// error.
+func statementErrorCode(err error) (code string, ok bool) {
+	// An [*expr.EvalError] too, but a limit of the engine refuses the statement.
+	if errors.Is(err, expr.ErrRegexTooLarge) {
+		return "Neo.ClientError.General.LimitExceeded", true
+	}
+	// Runtime evaluation errors: [*expr.EvalError] reaches the Bolt layer
+	// wrapped by the executor (e.g. "exec: Project item %q eval: %w"). Only the
+	// user-condition families are classified; evaluator-internal failures
+	// (unsupported expression kinds, missing registries) keep the
+	// UnknownError fallback.
+	var ee *expr.EvalError
+	if errors.As(err, &ee) {
+		if code, ok := evalErrorCode(ee); ok {
+			return code, true
+		}
+	}
+
+	// A built-in function called with a value of the wrong type
+	// ([*funcs.TypeError]) or with the wrong number of arguments
+	// ([*funcs.ArityError]): the statement is at fault (rmp #3926). The codes are
+	// those Neo4j 5.26.35 answers with; it counts the arguments when it compiles,
+	// hence the SyntaxError. The message names the function, the argument and the
+	// kinds.
+	var fte *funcs.TypeError
+	if errors.As(err, &fte) {
+		return "Neo.ClientError.Statement.TypeError", true
+	}
+	var fae *funcs.ArityError
+	if errors.As(err, &fae) {
+		return "Neo.ClientError.Statement.SyntaxError", true
+	}
+
+	// A statement run without one of its parameters, or with a parameter of a kind
+	// its use excludes (rmp #3926).
+	var epm *sema.ErrParamMissing
+	if errors.As(err, &epm) {
+		return "Neo.ClientError.Statement.ParameterMissing", true
+	}
+	var pte *sema.ParamTypeError
+	if errors.As(err, &pte) {
+		return "Neo.ClientError.Statement.TypeError", true
+	}
+
+	// An unsupported parameter type ([cypher.ErrUnsupportedParamType], wrapped
+	// by [cypher.BindParams] as "cypher: BindParams: key %q: …"). The request
+	// carried a value the engine cannot bind — a CLIENT fault — so it maps to
+	// the official Neo4j type-error code rather than falling through to the
+	// server-fault UnknownError. isClientFaultErr (derived from this function)
+	// then forwards the message, which names only the offending Go type and
+	// discloses nothing internal (task #1435).
+	if errors.Is(err, cypher.ErrUnsupportedParamType) {
+		return "Neo.ClientError.Statement.TypeError", true
+	}
+
+	// A value the statement tried to store as a property that is not a property
+	// type — a map, a nested list, a list with a null element, a node, a
+	// relationship or a path (TCK Set1 [10]: "TypeError: InvalidPropertyType").
+	// The value came from the client's own statement or parameters and the
+	// refusal is deterministic, so it is a CLIENT fault: it used to match no rule
+	// and reached the driver as the server-fault General.UnknownError with the
+	// internal-error text (rmp #2957). Statement.TypeError is the code the TCK
+	// class names. isClientFaultErr (derived from this function) then forwards
+	// the message, which names the refused kind and the client's own SET target
+	// and key: no Go type, no path, no server state.
+	if isInvalidPropertyTypeErr(err) {
+		return "Neo.ClientError.Statement.TypeError", true
+	}
+
+	// A date or time outside the years a property can hold (rmp #3926). A value that
+	// cannot be read back is a corruption, classified above.
+	if errors.Is(err, lpg.ErrInvalidTemporal) {
+		return "Neo.ClientError.Statement.ArgumentError", true
+	}
+	return "", false
+}
+
 // evalErrorCode classifies a runtime [*expr.EvalError] into a Neo4j status
 // code. The evaluator exposes no structured kind, only a message whose
 // leading token is the TCK-pinned error detail (e.g. "InvalidArgumentType:",
@@ -415,6 +580,7 @@ func FailureCode(err error) string {
 func evalErrorCode(ee *expr.EvalError) (code string, ok bool) {
 	switch {
 	case strings.HasPrefix(ee.Msg, "InvalidArgumentType:"),
+		strings.HasPrefix(ee.Msg, "TypeError:"),
 		strings.HasPrefix(ee.Msg, "MapElementAccessByNonString:"),
 		strings.HasPrefix(ee.Msg, "incompatible types for comparison"):
 		return "Neo.ClientError.Statement.TypeError", true
@@ -467,6 +633,18 @@ func isClientFaultErr(err error) bool {
 		!strings.HasPrefix(code, "Neo.ClientError.Security.")
 }
 
+// isAuthRefusal reports whether err refuses the credentials, and is not a fault of the
+// [AuthHandler].
+func isAuthRefusal(err error) bool {
+	return errors.Is(err, ErrAuthFailed) || errors.Is(err, ErrSchemeUnknown)
+}
+
+// isMemoryPoolErr reports whether the memory that all statements share did not suffice: the
+// statement pool, or the engine-wide ceiling of result bytes.
+func isMemoryPoolErr(err error) bool {
+	return errors.Is(err, cypher.ErrMemoryPoolExhausted) || errors.Is(err, cypher.ErrGlobalMemoryExceeded)
+}
+
 // isResourceLimitErr reports whether err is one of the engine's per-query
 // bounded-resource guards: the result-row cap ([cypher.ErrResultRowsExceeded]),
 // the aggregate-byte budget ([cypher.ErrResultBytesExceeded]), a buffering
@@ -475,8 +653,10 @@ func isClientFaultErr(err error) bool {
 // the memory cap of a pipeline-breaking operator or a projected row
 // ([exec.ErrSortMemoryExceeded], [exec.ErrDistinctMemoryExceeded],
 // [exec.ErrEagerMemoryExceeded], [exec.ErrAggMemoryExceeded],
-// [exec.ErrHashJoinMemoryExceeded], [exec.ErrProjectionRowTooLarge]; rmp #3382).
-// All are tripped while the statement executes, before any surplus rows reach
+// [exec.ErrHashJoinMemoryExceeded], [exec.ErrProjectionRowTooLarge]; rmp #3382),
+// or the step cap of a variable-length pattern ([exec.ErrVarLenCapExceeded]).
+// The last one is a result value nested deeper than PackStream carries
+// ([packstream.ErrNestingTooDeep], rmp #4067), met when its row is encoded. All others are tripped while the statement executes, before any surplus rows reach
 // the Bolt stream, so the server rejects the query cleanly rather than letting
 // it exhaust memory.
 //
@@ -495,11 +675,15 @@ func isResourceLimitErr(err error) bool {
 		errors.Is(err, exec.ErrEagerMemoryExceeded) ||
 		errors.Is(err, exec.ErrAggMemoryExceeded) ||
 		errors.Is(err, exec.ErrHashJoinMemoryExceeded) ||
-		errors.Is(err, exec.ErrProjectionRowTooLarge)
+		errors.Is(err, exec.ErrProjectionRowTooLarge) ||
+		errors.Is(err, exec.ErrVarLenCapExceeded) ||
+		errors.Is(err, packstream.ErrNestingTooDeep)
 }
 
 // txQuotaRefusalCode is the Bolt failure code for a BEGIN refused because the
-// principal is at its open-transaction cap ([Options.MaxOpenTxPerPrincipal]).
+// principal is at its open-transaction cap ([Options.MaxOpenTxPerPrincipal]), and
+// for a write refused because every write slot of the store is held
+// ([store.ErrNoWriteSlot]).
 //
 // It is Neo4j's own code for precisely this condition — "unable to start new
 // transaction since the maximum number of concurrently executing transactions is

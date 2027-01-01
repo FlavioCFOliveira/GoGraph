@@ -14,7 +14,7 @@ step s1c: COMMIT
 step s2i: MATCH (c:Counter {name:'c'}) SET c.n = c.n + 1 RETURN c.n AS n
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (c:Counter {name:'c'}) RETURN c.n AS n
 n
 -
@@ -31,7 +31,7 @@ step s2i: MATCH (c:Counter {name:'c'}) SET c.n = c.n + 1 RETURN c.n AS n
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (c:Counter {name:'c'}) RETURN c.n AS n
 n
 -
@@ -47,7 +47,7 @@ n
 step s2i: MATCH (c:Counter {name:'c'}) SET c.n = c.n + 1 RETURN c.n AS n
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (c:Counter {name:'c'}) RETURN c.n AS n
 n
@@ -64,7 +64,7 @@ n
 step s1i: MATCH (c:Counter {name:'c'}) SET c.n = c.n + 1 RETURN c.n AS n
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (c:Counter {name:'c'}) RETURN c.n AS n
 n
@@ -82,7 +82,7 @@ step s1i: MATCH (c:Counter {name:'c'}) SET c.n = c.n + 1 RETURN c.n AS n
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (c:Counter {name:'c'}) RETURN c.n AS n
 n
 -
@@ -99,7 +99,7 @@ step s2c: COMMIT
 step s1i: MATCH (c:Counter {name:'c'}) SET c.n = c.n + 1 RETURN c.n AS n
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (c:Counter {name:'c'}) RETURN c.n AS n
 n
 -

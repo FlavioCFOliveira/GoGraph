@@ -31,6 +31,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ── #2267 defect 1: a BOXED node cell ───────────────────────────────────────────
@@ -190,9 +191,8 @@ func TestCyclicIntersect_AbsoluteOracleWithTombstone(t *testing.T) {
 
 	t.Run("one_node_tombstoned", func(t *testing.T) {
 		g := cyclicGraph(t, 6, edges)
-		if err := g.RemoveNode("n5"); err != nil {
-			t.Fatalf("g.RemoveNode(\"n5\"): %v", err)
-		}
+		// The paged engine refuses RemoveNode on a connected node.
+		lpgtest.DetachDelete(t, g, "n5")
 		assertFusedAndAgrees(t, g, q, wantTombstoned)
 		// Anti-degeneracy: if the tombstone changed nothing, the case would prove
 		// nothing about visibility.

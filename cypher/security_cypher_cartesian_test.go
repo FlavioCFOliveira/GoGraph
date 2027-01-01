@@ -35,17 +35,16 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 const cartesianNotificationCode = "Neo.ClientNotification.Statement.CartesianProductWarning"
 
 // secCartesianEngine builds an engine seeded with n labelled nodes via the Go API
 // (no CREATE round-trip), so the Cartesian product has a real binding set.
-func secCartesianEngine(t *testing.T, n int) *cypher.Engine {
+func secCartesianEngine(t *testing.T, n int, opts *cypher.EngineOptions) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -55,7 +54,7 @@ func secCartesianEngine(t *testing.T, n int) *cypher.Engine {
 			t.Fatalf("SetNodeLabel %q: %v", key, err)
 		}
 	}
-	return cypher.NewEngine(g)
+	return cypher.NewEngineWithOptions(g, *opts)
 }
 
 // runNotifications runs q and returns the plan-time notifications attached to the
@@ -100,7 +99,7 @@ func hasCartesianNotification(ns []cypher.Notification) bool {
 // does NOT — so the warning is faithful and not spuriously raised.
 func TestSec_Cypher_Cartesian_EmitsNotification(t *testing.T) {
 	t.Parallel()
-	eng := secCartesianEngine(t, 4)
+	eng := secCartesianEngine(t, 4, &cypher.EngineOptions{})
 
 	cases := []struct {
 		name string
@@ -148,7 +147,7 @@ func TestSec_Cypher_Cartesian_EmitsNotification(t *testing.T) {
 // for the absent default budget is gone.
 func TestSec_Cypher_Cartesian_IsCancellable(t *testing.T) {
 	t.Parallel()
-	eng := secCartesianEngine(t, 60)
+	eng := secCartesianEngine(t, 60, &cypher.EngineOptions{})
 
 	const deadline = 300 * time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
@@ -183,18 +182,18 @@ func TestSec_Cypher_Cartesian_IsCancellable(t *testing.T) {
 // TestSec_Cypher_Cartesian_FinalRowCapDoesNotBoundIntermediateWork documents the
 // core of #1483: the result-rows cap bounds only OUTPUT rows, so a Cartesian
 // product collapsed by count(*) to ONE row sails past it while having streamed
-// N^k tuples. Here a 4-way product over 40 nodes streams 40^4 = 2.56M tuples yet
-// returns a single row well under DefaultMaxResultRows (1e7). This is why the
+// N^k tuples. Here a 4-way product over 20 nodes streams 20^4 = 160,000 tuples and
+// returns a single row under a cap of 1,000 rows. This is why the
 // notification (surfacing the risk) and the deadline (bounding it) are the
 // chosen mitigation rather than the output-row cap. Bounded (≈100ms).
 func TestSec_Cypher_Cartesian_FinalRowCapDoesNotBoundIntermediateWork(t *testing.T) {
 	t.Parallel()
-	const n = 40
-	eng := secCartesianEngine(t, n)
+	const n, limit = 20, 1000
+	eng := secCartesianEngine(t, n, &cypher.EngineOptions{MaxResultRows: limit})
 
-	// No deadline. This test asserts the 2.56M-tuple product *completes* (all
+	// No deadline. This test asserts the 160,000-tuple product *completes* (all
 	// intermediate tuples streamed, one row out, notification emitted), so the
-	// payload is BOUNDED by construction and self-terminating: 40^4 tuples of
+	// payload is BOUNDED by construction and self-terminating: 20^4 tuples of
 	// counting, and nothing here can wait on anything. A completion ceiling was
 	// therefore never a security bound, only a harness ceiling — and a harness
 	// ceiling on a bounded payload buys no detection at all, because the
@@ -233,12 +232,12 @@ func TestSec_Cypher_Cartesian_FinalRowCapDoesNotBoundIntermediateWork(t *testing
 	}
 	_ = res.Close()
 
-	want := int64(n) * int64(n) * int64(n) * int64(n) // n to the fourth power: 2_560_000 when n is 40
+	want := int64(n) * int64(n) * int64(n) * int64(n) // n to the fourth power: 160_000 when n is 20
 	if c != want {
 		t.Fatalf("count(*) over 4-way Cartesian = %d; want %d (the product semantics changed)", c, want)
 	}
 	if rows != 1 {
 		t.Fatalf("expected a single output row from count(*); got %d", rows)
 	}
-	t.Logf("#1483: 4-way Cartesian streamed %d tuples through count(*) yet returned 1 row (<< DefaultMaxResultRows=1e7); the row/byte caps do NOT bound intermediate N^k work — hence the notification + deadline mitigation.", want)
+	t.Logf("#1483: 4-way Cartesian streamed %d tuples through count(*) yet returned 1 row under MaxResultRows=%d; the row/byte caps do NOT bound intermediate N^k work — hence the notification + deadline mitigation.", want, limit)
 }

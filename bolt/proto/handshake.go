@@ -44,9 +44,12 @@ var SupportedVersions = []Version{
 // minor_range > 0 means the client accepts versions in the range
 // [minor-minor_range, minor], allowing a range offer in a single slot.
 //
-// Negotiate selects the highest version from SupportedVersions that falls
-// within any offered range, writes back 4 bytes ([0x00, 0x00, minor, major]),
-// and returns the agreed Version. The context deadline, if set, governs I/O
+// Negotiate walks the client's slots in order, the client's order of
+// preference, and selects from the first slot that matches any supported
+// version the highest SupportedVersions entry within that slot's range
+// (bolt/handshake.adoc: "if a match occurs for more than one version, the
+// first match should be selected"). It writes back 4 bytes
+// ([0x00, 0x00, minor, major]) and returns the agreed Version. The context deadline, if set, governs I/O
 // timeouts via conn.SetDeadline.
 //
 // Returns ErrBadMagic if the magic preamble is wrong, ErrNoCommonVersion if no
@@ -106,10 +109,11 @@ func Negotiate(ctx context.Context, conn net.Conn) (Version, error) {
 		offers = append(offers, versionOffer{major: major, minor: minor, minorRange: minorRange})
 	}
 
-	// Select the highest supported version that matches any offer.
-	// SupportedVersions is already ordered highest-first.
-	for _, sv := range SupportedVersions {
-		for _, o := range offers {
+	// Select from the client's first matching slot; within that slot, the
+	// highest supported version in its range (SupportedVersions is ordered
+	// highest-first).
+	for _, o := range offers {
+		for _, sv := range SupportedVersions {
 			if o.major != sv.Major {
 				continue
 			}

@@ -9,14 +9,11 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runWithDeadline runs fn and fails the test if it does not return within d. A
-// timeout is the signature of a held visibility barrier (a writer that errored
-// inside ApplyAtomically without releasing visMu would wedge every later reader
-// and writer), so this watchdog turns a deadlock into a clear test failure
+// timeout is the signature of a lock that a failed writer left held, so this watchdog turns a deadlock into a clear test failure
 // instead of a hung run.
 func runWithDeadline(t *testing.T, d time.Duration, what string, fn func()) {
 	t.Helper()
@@ -44,7 +41,7 @@ func runWithDeadline(t *testing.T, d time.Duration, what string, fn func()) {
 // watchdog would fire. A clean completion is evidence the barrier is released on
 // every error path.
 func TestConcurrent_AggregatorCapInBarrier_NoDeadlock(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxCollectItems: 8})
 	ctx := context.Background()
 
@@ -134,17 +131,15 @@ func TestConcurrent_ParallelBackfill_NoStarvation(t *testing.T) {
 		t.Skip("parallel backfill needs >= 2 GOMAXPROCS to engage; serial path covered elsewhere")
 	}
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
-	// Seed > backfillParallelMinNodes (8192) labelled+named nodes so CREATE INDEX
+	// Seed more than 8192 labelled+named nodes so CREATE INDEX
 	// engages the parallel backfill phase.
 	const n = 12_000
-	for i := 0; i < n; i++ {
-		if _, err := eng.RunInTxAny(ctx, fmt.Sprintf("CREATE (:P {name:'p%d'})", i), nil); err != nil {
-			t.Fatalf("seed %d: %v", i, err)
-		}
+	if _, err := eng.RunInTxAny(ctx, fmt.Sprintf("UNWIND range(1, %d) AS i CREATE (:P {name: 'p' + toString(i)})", n), nil); err != nil {
+		t.Fatalf("seed: %v", err)
 	}
 
 	var readsDuringBuild int64

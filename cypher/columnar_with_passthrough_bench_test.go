@@ -19,15 +19,15 @@ import (
 	"log/slog"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // benchPassthroughGraph builds an n-node graph whose nodes carry an integer "v"
 // (unique) and an integer "g" (v mod 8, a low-cardinality grouping key).
 func benchPassthroughGraph(tb testing.TB, n int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%07d", i)
 		if err := g.AddNode(key); err != nil {

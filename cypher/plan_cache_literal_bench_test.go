@@ -34,8 +34,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // planCacheLiteralVariants is the number of distinct query texts the miss arms
@@ -52,7 +51,7 @@ const planCacheSeedNodes = 64
 // newPlanCacheEngine builds a small :Account graph for the literal benchmarks.
 func newPlanCacheEngine(tb testing.TB) *cypher.Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	eng := cypher.NewEngine(g)
 	for i := range planCacheSeedNodes {
 		res, err := eng.RunInTx(context.Background(),
@@ -177,6 +176,7 @@ func BenchmarkPlanCacheMiss_InlinedLiteralNoComment(b *testing.B) {
 // asserted in package cypher (TestPlanCacheLiteralMissArmSharesOneEntry), which
 // can see the cache.
 func TestPlanCacheLiteralArmsAreValid(t *testing.T) {
+	t.Parallel()
 	// 1. Keyed on raw text, the miss arm must cycle MORE distinct texts than the
 	//    cache can hold, or its lookups would hit.
 	texts := planCacheLiteralTexts()

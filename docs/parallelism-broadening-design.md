@@ -1,5 +1,12 @@
 # Broadening Automatic Intra-Query Parallelism — Design (P6)
 
+> **Current state (sprint 382, 2026-12-16).** `LiveOrder()`, the in-memory
+> engine's live-node counter named below, was deleted with that engine in
+> `821f116a`. On the paged engine `exec.AllNodesCountScan` reads the node count
+> from its walker (`liveNodeCounter`), which the Cypher engine answers from the
+> count store's node counter at the query's snapshot, and falls back to a walk
+> when the counter declines.
+
 Status: design spike (#2111 / #2112 / #2113). No production code is changed by
 this document. Specialist inputs: concurrency-architect (admissibility
 boundary, deterministic combines, worker/governor contract, proof
@@ -100,7 +107,7 @@ that and must carry the `SuppressReorder` gate (§4).
 | Aggregate | Why it is inadmissible under §1.1 (not merely under openCypher) |
 |---|---|
 | **float `sum` / `avg`** | IEEE-754 addition is **non-associative**. A partitioned summation differs from the serial left-fold by the last ULP(s), so the result *value* — and therefore its `String()` — changes with partition boundaries. Conformant to openCypher, but the differential's stringified-value comparison **diverges**. |
-| **int `sum`** | `SumAgg.Step` carries an **order-sensitive overflow guard** (`ArithmeticOverflow` fires from the running prefix). Whether it fires depends on the partition boundaries: two partitions can each stay in int64 range while the serial prefix overflows, or vice-versa — an error-vs-value divergence. |
+| **int `sum`** | Superseded in part: the engine now adds integers exactly in 128 bits (`internal/exactsum`, rmp #4166), so its overflow does not depend on the order. At the time of this design: `SumAgg.Step` carries an **order-sensitive overflow guard** (`ArithmeticOverflow` fires from the running prefix). Whether it fires depends on the partition boundaries: two partitions can each stay in int64 range while the serial prefix overflows, or vice-versa — an error-vs-value divergence. |
 | **`collect`** | The list's **element order is the arrival order**, and the list is a *value*, compared by the differential inside its single row. Schedule-dependent → divergent. Also the value-trap `SuppressReorder` guards against. |
 | **`stdev` / `stdevp`** | Welford state (`n`, `mean`, `M2`) admits a mathematically correct parallel merge (Chan–Golub–LeVeque), but the merge is **non-associative in float** — the same last-ULP divergence as `sum`/`avg`. |
 | **`percentileCont` / `percentileDisc`** | Buffer-then-sort; requires full materialisation and is order-dependent. No streaming combine. |
@@ -283,7 +290,10 @@ model:
   graph's visibility-barrier RLock (`lpg.Graph.View`), so no worker goroutine
   outlives the barrier. The happens-before edge (worker return → `wg.Done` →
   `wg.Wait`) makes the combine race-free with no additional synchronisation.
-- **Result byte-budget (#1830 / #1841).** Thread `WithResultBudget(maxRows,
+- **Result byte-budget (#1830 / #1841). Superseded by rmp #4136:** a leaf must not end at a
+  budget of the result, because an operator above it takes the prefix for the whole input.
+  `ParallelScanProject` hands its rows over through a bounded window instead. The first
+  design was: thread `WithResultBudget(maxRows,
   maxBytes, estimateRow)` into every new leaf; workers check `overResultBudget`
   via shared atomics and stop accumulating at ≈ the budget plus one in-flight
   batch per worker. The drain layer then produces the canonical

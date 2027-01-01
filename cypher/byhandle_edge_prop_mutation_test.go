@@ -3,8 +3,8 @@ package cypher_test
 // byhandle_edge_prop_mutation_test.go — engine-level coverage for the
 // per-instance (by-handle) edge-property store maintained on a relationship
 // SET / REMOVE in multigraph mode (#1686), driving the PUBLIC Cypher engine
-// over a real lpg.Graph (so the actual forward-CSR handle resolution and the
-// undo log are exercised, not a stub).
+// over a real lpg.Graph (so the actual handle resolution and the storage
+// transaction's rollback are exercised, not a stub).
 //
 // The openCypher model is a multigraph: two CREATEs between the same ordered
 // pair yield two distinct relationships, each with its own properties. A SET on
@@ -21,16 +21,16 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 // inMemParallelEdgeEngine builds a store-less (in-memory) engine over a fresh
-// directed multigraph, exercising the lpgMutatorAdapter write path.
+// directed multigraph, exercising the Cypher write path.
 func inMemParallelEdgeEngine(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64]) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	return cypher.NewEngine(g), g
 }
 
@@ -39,21 +39,11 @@ func inMemParallelEdgeEngine(t *testing.T) (*cypher.Engine, *lpg.Graph[string, f
 // DIRECTLY from the by-handle store (the read path is not rerouted in #1686).
 func byHandlePropsForXY(t *testing.T, g *lpg.Graph[string, float64]) map[uint64]map[string]lpg.PropertyValue {
 	t.Helper()
-	srcID, ok := g.AdjList().Mapper().Lookup(keyNode(t, g, "x"))
-	if !ok {
-		t.Fatal("x not found")
-	}
-	dstID, ok := g.AdjList().Mapper().Lookup(keyNode(t, g, "y"))
-	if !ok {
-		t.Fatal("y not found")
-	}
+	srcKey, dstKey := keyNode(t, g, "x"), keyNode(t, g, "y")
 	out := make(map[uint64]map[string]lpg.PropertyValue)
-	g.WalkEdgeHandles(func(tr lpg.EdgeHandleTriple) bool {
-		if tr.Src == srcID && tr.Dst == dstID {
-			out[tr.Handle] = g.EdgePropertiesByHandleID(srcID, dstID, tr.Handle)
-		}
-		return true
-	})
+	for _, h := range portIHandles(t, g, srcKey, dstKey) {
+		out[h] = g.EdgePropertiesByHandle(srcKey, dstKey, h)
+	}
 	return out
 }
 
@@ -142,8 +132,7 @@ func TestByHandle_InMemory_RemoveOnOneParallelEdge_SiblingUntouched(t *testing.T
 // to the first matched parallel edge (its by-handle write included) must be
 // undone when the statement errors.
 func TestByHandle_RollbackRevertsByHandle(t *testing.T) {
-	eng, g, w, _ := walEngineWithGraph(t)
-	defer w.Close()
+	eng, g, _ := walEngineWithGraph(t)
 
 	mustRunWrite(t, eng, `CREATE (a:N {key:'x'})`)
 	mustRunWrite(t, eng, `CREATE (b:N {key:'y'})`)
@@ -182,8 +171,8 @@ func TestByHandle_RollbackRevertsByHandle(t *testing.T) {
 // statement that already removed a by-handle property on an earlier instance
 // must restore it.
 func TestByHandle_RollbackRevertsByHandle_Remove(t *testing.T) {
-	eng, g, w, _ := walEngineWithGraph(t)
-	defer w.Close()
+	t.Parallel()
+	eng, g, _ := walEngineWithGraph(t)
 
 	mustRunWrite(t, eng, `CREATE (a:N {key:'x'})`)
 	mustRunWrite(t, eng, `CREATE (b:N {key:'y'})`)
@@ -254,8 +243,8 @@ func TestByHandle_ConcurrentViewReaders_NoRace(t *testing.T) {
 	mustRunWrite(t, eng, `MATCH (a:N {key:'x'}),(b:N {key:'y'}) CREATE (a)-[:USES {w:1}]->(b)`)
 	mustRunWrite(t, eng, `MATCH (a:N {key:'x'}),(b:N {key:'y'}) CREATE (a)-[:CALLS {w:2}]->(b)`)
 
-	srcID, _ := g.AdjList().Mapper().Lookup(keyNode(t, g, "x"))
-	dstID, _ := g.AdjList().Mapper().Lookup(keyNode(t, g, "y"))
+	srcKey, dstKey := keyNode(t, g, "x"), keyNode(t, g, "y")
+	handles := portIHandles(t, g, srcKey, dstKey)
 
 	const (
 		readers    = 8
@@ -272,12 +261,9 @@ func TestByHandle_ConcurrentViewReaders_NoRace(t *testing.T) {
 			for !stop.Load() {
 				// Lock-free read of the by-handle store, bracketed in View so the
 				// cross-store read sees a consistent, non-partial snapshot.
-				g.WalkEdgeHandles(func(tr lpg.EdgeHandleTriple) bool {
-					if tr.Src == srcID && tr.Dst == dstID {
-						_ = g.EdgePropertiesByHandleID(srcID, dstID, tr.Handle)
-					}
-					return true
-				})
+				for _, h := range handles {
+					_ = g.EdgePropertiesByHandle(srcKey, dstKey, h)
+				}
 			}
 		}()
 	}

@@ -6,17 +6,30 @@ package dot
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
-var _ = io.Discard
+// ErrInvalidUTF8 is returned by every writer for a node key that is not valid
+// UTF-8. DOT is UTF-8 text: writing U+FFFD for the invalid bytes would rename the
+// node, and give two such keys one name (rmp #4000).
+var ErrInvalidUTF8 = errors.New("dot: node key is not valid UTF-8")
+
+// checkKey returns an error wrapping [ErrInvalidUTF8] when key is not valid UTF-8.
+func checkKey(key string) error {
+	if utf8.ValidString(key) {
+		return nil
+	}
+	return fmt.Errorf("%w: %q", ErrInvalidUTF8, key)
+}
 
 // Write streams a DOT document representing a to w as a 'digraph': every
 // stored edge is directed and is emitted once, as src -> dst.
@@ -68,6 +81,12 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 		live[uint64(id)] = true
 		return true
 	})
+	for id := range names {
+		if err := checkKey(names[id]); err != nil {
+			metrics.IncCounter("graph.io.dot.WriteCtx.errors", 1)
+			return err
+		}
+	}
 	// appeared[id] records whether a vertex was emitted as the source or
 	// target of any visible edge; vertices that never appear are written
 	// as bare node statements below so isolated nodes are not lost.

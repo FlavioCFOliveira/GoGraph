@@ -1066,9 +1066,9 @@ func TestTranslate_Merge(t *testing.T) {
 		},
 	}
 	plan := mustFromAST(t, q)
-	m, ok := plan.(*ir.Merge)
-	if !ok {
-		t.Fatalf("expected *ir.Merge, got %T", plan)
+	actions, m := mergeWithItems(t, plan)
+	if actions.OnCreate == nil || actions.OnMatch != nil {
+		t.Errorf("plans of the items: ON CREATE %v, ON MATCH %v, want the first alone", actions.OnCreate, actions.OnMatch)
 	}
 	if len(m.OnCreate) != 1 {
 		t.Errorf("OnCreate = %v, want 1 item", m.OnCreate)
@@ -1594,9 +1594,9 @@ func TestTranslate_Merge_OnMatch(t *testing.T) {
 		},
 	}
 	plan := mustFromAST(t, q)
-	m, ok := plan.(*ir.Merge)
-	if !ok {
-		t.Fatalf("expected *ir.Merge, got %T", plan)
+	actions, m := mergeWithItems(t, plan)
+	if actions.OnCreate != nil || actions.OnMatch == nil {
+		t.Errorf("plans of the items: ON CREATE %v, ON MATCH %v, want the second alone", actions.OnCreate, actions.OnMatch)
 	}
 	if len(m.OnMatch) != 1 {
 		t.Errorf("OnMatch = %v, want 1 item", m.OnMatch)

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestWriteWithProps_ByteReproducible pins rmp #2534: two exports of the same
@@ -17,7 +17,7 @@ import (
 // holds, so the labels come back from a Go map too.
 func TestWriteWithProps_ByteReproducible(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	for i := 0; i < 4; i++ {
 		n := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(n); err != nil {
@@ -60,7 +60,8 @@ func TestWriteWithProps_ByteReproducible(t *testing.T) {
 	}
 
 	// The export still round-trips: order is presentation, not content.
-	back, _, err := ReadWithProps(strings.NewReader(first), adjlist.Config{})
+	back, _, err := ReadWithProps(strings.NewReader(first), lpg.Config{})
+	lpgtest.Own(t, back)
 	if err != nil {
 		t.Fatalf("ReadWithProps: %v", err)
 	}

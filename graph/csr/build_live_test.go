@@ -1,11 +1,10 @@
 package csr_test
 
-// build_live_test.go — regression gate for #1790 (sprint 250): a tombstone-only
-// RemoveNode on an lpg.Graph used to leave ghost edges in a CSR built for
-// search, because BuildFromAdjList reads the raw adjacency and has no tombstone
-// awareness. BuildFromAdjListLive(adj, g.LiveNodeFilter()) must omit every arc
-// incident to a tombstoned node so the snapshot reflects exactly the live
-// topology.
+// build_live_test.go — regression gate for #1790 (sprint 250): a dead node
+// (tombstoned, its arcs still in the adjacency) used to leave ghost edges in a
+// CSR built for search, because BuildFromAdjList reads the raw adjacency.
+// BuildFromAdjListLive(adj, live) must omit every arc incident to a node live
+// reports dead, so the snapshot reflects exactly the live topology.
 
 import (
 	"testing"
@@ -13,7 +12,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // arcs reconstructs every (src,dst) arc in c from its offsets + edges arrays.
@@ -29,40 +27,45 @@ func arcs(c *csr.CSR[float64]) [][2]graph.NodeID {
 	return out
 }
 
-func TestBuildLive_NoGhostEdgesAfterTombstone_1790(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+// liveFixture returns a three-node adjacency list a->b->c and a liveness
+// filter under which b is dead: the shape a tombstone-only removal used to
+// leave behind (#1790), stated directly on the adjacency list now that the
+// in-memory engine that produced it is gone (task 3532).
+func liveFixture(t *testing.T) (*adjlist.AdjList[string, float64], graph.NodeID, func(graph.NodeID) bool) {
+	t.Helper()
+	a := adjlist.New[string, float64](adjlist.Config{})
 	for _, k := range []string{"a", "b", "c"} {
-		if err := g.AddNode(k); err != nil {
+		if err := a.AddNode(k); err != nil {
 			t.Fatalf("AddNode %s: %v", k, err)
 		}
 	}
-	if err := g.AddEdge("a", "b", 5); err != nil {
+	if err := a.AddEdge("a", "b", 5); err != nil {
 		t.Fatalf("AddEdge a->b: %v", err)
 	}
-	if err := g.AddEdge("b", "c", 5); err != nil {
+	if err := a.AddEdge("b", "c", 5); err != nil {
 		t.Fatalf("AddEdge b->c: %v", err)
 	}
-
-	// Tombstone b WITHOUT stripping its incident edges (the direct-Go-API path).
-	if err := g.RemoveNode("b"); err != nil {
-		t.Fatalf("g.RemoveNode(\"b\"): %v", err)
-	}
-	bID, ok := g.AdjList().Mapper().Lookup("b")
+	bID, ok := a.Mapper().Lookup("b")
 	if !ok {
-		t.Fatal("expected b to remain interned (NodeID stability)")
+		t.Fatal("b is not interned")
 	}
+	return a, bID, func(id graph.NodeID) bool { return id != bID }
+}
 
-	// Raw build is tombstone-agnostic: it still carries b's two ghost arcs.
-	raw := csr.BuildFromAdjList(g.AdjList())
+func TestBuildLive_NoGhostEdgesAfterTombstone_1790(t *testing.T) {
+	adj, bID, liveFn := liveFixture(t)
+
+	// Raw build is liveness-agnostic: it still carries b's two arcs.
+	raw := csr.BuildFromAdjList(adj)
 	if raw.Size() != 2 {
-		t.Fatalf("raw build size = %d, want 2 (documents tombstone-agnostic contract)", raw.Size())
+		t.Fatalf("raw build size = %d, want 2 (documents the liveness-agnostic contract)", raw.Size())
 	}
 
-	// Live build must omit every arc incident to the tombstoned node.
-	live := csr.BuildFromAdjListLive(g.AdjList(), g.LiveNodeFilter())
+	// Live build must omit every arc incident to the dead node.
+	live := csr.BuildFromAdjListLive(adj, liveFn)
 	for _, a := range arcs(live) {
 		if a[0] == bID || a[1] == bID {
-			t.Errorf("live CSR contains ghost arc %v incident to tombstoned node b (id=%d)", a, bID)
+			t.Errorf("live CSR contains ghost arc %v incident to dead node b (id=%d)", a, bID)
 		}
 	}
 	if live.Size() != 0 {
@@ -71,34 +74,17 @@ func TestBuildLive_NoGhostEdgesAfterTombstone_1790(t *testing.T) {
 }
 
 func TestBuildLive_NilFilterMatchesRaw_1790(t *testing.T) {
-	// On a tombstone-free graph the live build is identical to the raw build.
-	//
-	// The filter itself is NOT asserted nil. On a versioned graph every write,
-	// a plain AddNode included, runs as an implicit transaction and leaves a
-	// birth record until reclamation, and LiveNodeFilter answers at the newest
-	// committed state, so it returns a predicate while those records are
-	// retained. A retained record cannot tell an in-flight creation from a
-	// committed one without visiting it, so the nil fast path is kept only
-	// where no record exists; the contract asserted here is the build outcome,
-	// and that every node reads live.
-	g := lpg.New[string, float64](adjlist.Config{})
+	// With no liveness filter the live build is identical to the raw build.
+	adj := adjlist.New[string, float64](adjlist.Config{})
 	for _, k := range []string{"x", "y", "z"} {
-		_ = g.AddNode(k)
+		_ = adj.AddNode(k)
 	}
-	_ = g.AddEdge("x", "y", 1)
-	_ = g.AddEdge("y", "z", 2)
-	_ = g.AddEdge("x", "z", 3)
+	_ = adj.AddEdge("x", "y", 1)
+	_ = adj.AddEdge("y", "z", 2)
+	_ = adj.AddEdge("x", "z", 3)
 
-	if f := g.LiveNodeFilter(); f != nil {
-		for _, k := range []string{"x", "y", "z"} {
-			id, _ := g.AdjList().Mapper().Lookup(k)
-			if !f(id) {
-				t.Fatalf("LiveNodeFilter on a tombstone-free graph reports %q (id=%d) dead", k, id)
-			}
-		}
-	}
-	raw := csr.BuildFromAdjList(g.AdjList())
-	live := csr.BuildFromAdjListLive(g.AdjList(), g.LiveNodeFilter())
+	raw := csr.BuildFromAdjList(adj)
+	live := csr.BuildFromAdjListLive(adj, nil)
 	if raw.Size() != live.Size() || raw.Size() != 3 {
 		t.Fatalf("size mismatch: raw=%d live=%d want 3", raw.Size(), live.Size())
 	}

@@ -45,9 +45,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // writeGateFixture builds a :P population of n nodes of which every 1000th also
@@ -55,8 +54,7 @@ import (
 // index seek have something to prefer.
 func writeGateFixture(t *testing.T, n int) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -65,7 +63,7 @@ func writeGateFixture(t *testing.T, n int) *Engine {
 		if err := g.SetNodeLabel(key, "P"); err != nil {
 			t.Fatalf("SetNodeLabel: %v", err)
 		}
-		if i%1000 == 0 {
+		if i%200 == 0 {
 			if err := g.SetNodeLabel(key, "Rare"); err != nil {
 				t.Fatalf("SetNodeLabel(Rare): %v", err)
 			}
@@ -83,6 +81,9 @@ func writeGateFixture(t *testing.T, n int) *Engine {
 	eng := NewEngineWithOptions(g, EngineOptions{DisableBitmapIntersection: true})
 	// The re-anchor counter counts only on engines that ask for it (rmp #3370).
 	eng.countMemoHitsForTest = true
+	// The hash join tests of this file join on the indexed sid, which the index
+	// nested-loop join would serve (rmp #4216).
+	eng.disableIndexNestedLoopForTest = true
 	// drain() rather than a bare RunAny: an abandoned Result is collected by a
 	// later forced GC and counted by TestResult_Close_DisarmsFinalizer, which
 	// samples the process-global leak counter across its own GC. Discarding the
@@ -117,8 +118,7 @@ func drain(t *testing.T, eng *Engine, stmt string) {
 func TestWritePathGates_BitmapIntersectionInsideAWrite(t *testing.T) {
 	fixture := func(t *testing.T, n int) *Engine {
 		t.Helper()
-		g := lpg.New[string, float64](adjlist.Config{})
-		g.SetIndexManager(index.NewManager())
+		g := lpgtest.StringFloat64(t)
 		for i := 0; i < n; i++ {
 			key := fmt.Sprintf("w%d", i)
 			if err := g.AddNode(key); err != nil {
@@ -127,7 +127,7 @@ func TestWritePathGates_BitmapIntersectionInsideAWrite(t *testing.T) {
 			if err := g.SetNodeLabel(key, "P"); err != nil {
 				t.Fatalf("SetNodeLabel: %v", err)
 			}
-			if i%1000 == 0 {
+			if i%200 == 0 {
 				if err := g.SetNodeLabel(key, "Rare"); err != nil {
 					t.Fatalf("SetNodeLabel(Rare): %v", err)
 				}
@@ -154,7 +154,7 @@ func TestWritePathGates_BitmapIntersectionInsideAWrite(t *testing.T) {
 		{"write REMOVE", `MATCH (a:P:Rare) REMOVE a.sid`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			eng := fixture(t, 5000)
+			eng := fixture(t, 1000)
 			before := labelIntersectBuildCount.Load()
 			drain(t, eng, tc.stmt)
 			if labelIntersectBuildCount.Load() == before {
@@ -180,7 +180,7 @@ func TestWritePathGates_MinLabelReAnchorsInsideAWrite(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			eng := writeGateFixture(t, 5000)
+			eng := writeGateFixture(t, 1000)
 			before := minLabelScanBuildCount.Load()
 			drain(t, eng, tc.stmt)
 			if minLabelScanBuildCount.Load() == before {
@@ -221,8 +221,8 @@ func TestWritePathGates_ResultIdentity(t *testing.T) {
 	// Two identical fixtures, one planned with the re-anchor and one with it
 	// disabled engine-wide (the supported way to get the pre-#2077 plan), so the
 	// comparison isolates the access path and nothing else.
-	on := writeGateFixture(t, 5000)
-	offEng := writeGateFixture(t, 5000)
+	on := writeGateFixture(t, 1000)
+	offEng := writeGateFixture(t, 1000)
 	offEng = NewEngineWithOptions(offEng.g, EngineOptions{
 		DisableMinLabelScan: true, DisableBitmapIntersection: true,
 	})

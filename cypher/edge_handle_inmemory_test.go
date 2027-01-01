@@ -16,8 +16,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // inMemTypes runs MATCH (a)-[r]->(b) RETURN type(r) and returns the sorted
@@ -47,7 +46,7 @@ func inMemTypes(t *testing.T, eng *cypher.Engine) []string {
 // surface their own type via the handle read path (single engine, no reopen).
 func TestInMemory_ParallelTypedEdges_HandlePath(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -75,7 +74,7 @@ func TestInMemory_ParallelTypedEdges_HandlePath(t *testing.T) {
 // transaction and are appended in immediate succession.
 func TestInMemory_ParallelTypedEdges_SingleCreate(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -98,7 +97,7 @@ func TestInMemory_ParallelTypedEdges_SingleCreate(t *testing.T) {
 // slot compaction shifted positions.
 func TestInMemory_DeleteSibling_SurvivorKeepsType(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

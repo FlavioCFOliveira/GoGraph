@@ -7,16 +7,16 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newEngineWithRowCap builds a minimal in-process Cypher engine whose result-row
 // cap is set from the supplied EngineOptions.MaxResultRows value. It mirrors
 // newInProcEngine but threads the cap through so the in-package warning tests can
 // distinguish a capped engine from an explicitly-uncapped one.
-func newEngineWithRowCap(maxRows int64) *cypher.Engine {
-	g := lpg.New[string, float64](adjlist.Config{})
+func newEngineWithRowCap(tb testing.TB, maxRows int64) *cypher.Engine {
+	tb.Helper()
+	g := lpgtest.StringFloat64(tb)
 	return cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: maxRows})
 }
 
@@ -46,7 +46,7 @@ func TestNewServer_WarnsOnUncappedEngine(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	eng := newEngineWithRowCap(cypher.MaxResultRowsUnlimited)
+	eng := newEngineWithRowCap(t, cypher.MaxResultRowsUnlimited)
 	if got := eng.ResultRowCap(); got != 0 {
 		t.Fatalf("precondition: uncapped engine ResultRowCap() = %d, want 0 (unlimited)", got)
 	}
@@ -82,7 +82,7 @@ func TestNewServer_NoWarnOnCappedEngine(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	eng := newEngineWithRowCap(100)
+	eng := newEngineWithRowCap(t, 100)
 	if got := eng.ResultRowCap(); got != 100 {
 		t.Fatalf("precondition: capped engine ResultRowCap() = %d, want 100", got)
 	}
@@ -112,7 +112,7 @@ func TestNewServer_DefaultEngineIsCapped(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	eng := newInProcEngine() // cypher.NewEngine — zero-value options
+	eng := newInProcEngine(t) // cypher.NewEngine — zero-value options
 	if got := eng.ResultRowCap(); got != cypher.DefaultMaxResultRows {
 		t.Fatalf("default engine ResultRowCap() = %d, want DefaultMaxResultRows (%d)", got, cypher.DefaultMaxResultRows)
 	}

@@ -150,7 +150,6 @@ func labelCandidateLess(a, b labelCandidate) bool {
 func pickLabelIntersection(
 	sel *ir.Selection,
 	labelSrc labelResolverIface,
-	bmSrc labelCardinalitySource,
 ) (nodeVar string, ordered []string, ok bool) {
 	// Reuse the min-label recogniser so the two peepholes can never disagree
 	// about what shape they are looking at.
@@ -267,17 +266,20 @@ func pickLabelIntersection(
 	//
 	// A resolver that cannot produce the per-label bitmaps declines: nothing about
 	// the conjunction is then known, and the shipped plan is the honest answer.
-	if bmSrc == nil {
-		return "", nil, false
-	}
-	// Reuse the name buffer for the two smallest labels the gate asks about, so the
-	// question itself allocates nothing.
-	nameBuf[0], nameBuf[1] = cands[0].name, cands[1].name
-	inter, gateOK := exactIntersectionCardinality(bmSrc, nameBuf[:2])
-	if !gateOK {
-		return "", nil, false
-	}
-	if inter >= uint64(cands[0].count) {
+	//
+	// The paged engine (task 3531) answers from its token index: the population
+	// of the AND of every label's candidate bitsets, an upper bound that never
+	// under-counts (stale candidates await purge), at the cost of the labels'
+	// token-index entries and no record read. Its gate is NOT strict: a
+	// conjunction that removes no row still removes a record read per row. The
+	// alternative plan scans the smallest label, reading each candidate's record
+	// for the token recheck, and its residual label filter reads the record
+	// again; the intersection rechecks each candidate once for every label. So
+	// the paged gate admits whenever the bound does not exceed the smallest
+	// label, and vetoes only when stale candidates push the bound above it.
+	ps := pagedOfLabelSrc(labelSrc)
+	inter, gateOK := pagedLabelsCountBound(resolverContext(labelSrc), ps, names)
+	if !gateOK || inter > uint64(cands[0].count) {
 		return "", nil, false
 	}
 	return nodeVar, commit(), true
@@ -288,35 +290,6 @@ func pickLabelIntersection(
 // accidentally reach for the bitmap-producing path when it only needs a count.
 type labelCardinalitySource interface {
 	ResolveLabelsCardinality(names []string) (uint64, bool)
-}
-
-// exactIntersectionCardinality returns the EXACT size of the labels' intersection,
-// computed without materialising the result and without allocating.
-//
-// The first cut of this obtained the two per-label bitmaps and called
-// AndCardinality on them. That was allocation-free only in the sense that
-// AndCardinality itself allocates nothing — OBTAINING each bitmap clones the
-// label's live set, and measurement caught it: +85.8% B/op on a break-even query
-// the gate went on to DECLINE. A gate must cost less than the decision it informs,
-// so the count now comes from label.Index.IntersectCardinality, which runs against
-// the live bitmaps under one read-lock.
-//
-// Under MVCC churn the figure is an UPPER BOUND rather than the exact size (rmp
-// #3010, [lpg.Graph.LabelsCountBound]); it carries the same churn term as the
-// per-label bound it is compared with, so the gate compares raw counts.
-//
-// For three or more labels there is no k-way cardinality primitive, so the pairwise
-// count over the two SMALLEST labels is used. That is sound because it is an UPPER
-// bound — |L₁ ∩ … ∩ L_k| ≤ |L₁ ∩ L₂| — so a conjunction admitted on it can only
-// shrink as the remaining labels are ANDed in (design §3.1).
-//
-// ok is false when the resolver cannot answer, in which case the caller keeps
-// today's plan rather than guessing.
-func exactIntersectionCardinality(bmSrc labelCardinalitySource, ordered []string) (uint64, bool) {
-	if len(ordered) < 2 {
-		return 0, false
-	}
-	return bmSrc.ResolveLabelsCardinality(ordered[:2])
 }
 
 // buildLabelIntersectionIfEnabled is the gated entry point, invoked from the
@@ -343,22 +316,26 @@ func buildLabelIntersectionIfEnabled(
 	// probe, declined or not (escape analysis: "&execLabelAdapter{...} escapes to
 	// heap"). The adapter is built only once the path is COMMITTED, where the
 	// operator genuinely needs it.
-	counter, canCount := labelSrc.(labelCardinalitySource)
+	_, canCount := labelSrc.(labelCardinalitySource)
 	if !canCount {
 		return nil, false, nil
 	}
-	nodeVar, ordered, ok := pickLabelIntersection(sel, labelSrc, counter)
+	nodeVar, ordered, ok := pickLabelIntersection(sel, labelSrc)
 	// USING SCAN v:L (rmp #2165) fixes the scanned label.
 	if !ok || bopts.hints.forbidsIndex(nodeVar) {
 		return nil, false, nil
 	}
-	adapter := &execLabelAdapter{labelSrc: labelSrc}
 	// Bind the node at the next free schema slot — identical to what the default
 	// NodeByLabelScan build leaves, so anything above reads the same column.
-	schema[nodeVar] = schemaWidth(schema)
-	op := exec.NewNodeByLabelIntersectionScan(ordered, adapter)
+	bopts.bindLeaf(sel, schema, nodeVar)
+	// The paged engine (tasks 3451, 3531): a token-index scan over the AND of
+	// the labels' candidate bitsets, each survivor rechecked once at the
+	// snapshot.
+	ps := pagedOfLabelSrc(labelSrc)
 	labelIntersectBuildCount.Add(1)
-	return op, true, nil
+	scan := exec.NewPagedLabelScan(ps, ordered)
+	bopts.handNodes(scan, nodeVar, viewOfLabelSrc(labelSrc))
+	return scan, true, nil
 }
 
 // parallelIntersectionSource extends the intersection to the MORSEL-PARALLEL
@@ -395,33 +372,26 @@ func parallelIntersectionSource(
 	if bopts == nil || !bopts.bitmapIntersectEnabled || sel == nil {
 		return nil, 0, false
 	}
-	counter, canCount := labelSrc.(labelCardinalitySource)
-	if !canCount {
+	// The paged engine (task 3531): the same gate, then the conjunction is
+	// materialised through the AND of the labels' token-index bitsets, each
+	// survivor rechecked at the statement's snapshot, so the caller's parallel
+	// threshold judges the EXACT conjunction. Below it the statement stays
+	// serial and its Selection build takes the PagedNodeScan conjunction; above
+	// it the workers divide the conjunction's ids, never one label's.
+	ps := pagedOfLabelSrc(labelSrc)
+	if ps == nil {
 		return nil, 0, false
 	}
-	nodeVar, ordered, picked := pickLabelIntersection(sel, labelSrc, counter)
+	nodeVar, ordered, picked := pickLabelIntersection(sel, labelSrc)
 	if !picked || nodeVar != leafVar {
 		return nil, 0, false
 	}
-	return newLabelIntersectionWalker(ordered, labelSrc)
-}
-
-// newLabelIntersectionWalker builds a morsel source over the INTERSECTION of
-// names, the k-way counterpart of [newLabelWalker]. names must already be ordered
-// smallest-first by the planner (see [LabelIntersectResolver]).
-func newLabelIntersectionWalker(names []string, labelSrc labelResolverIface) (*lpgLabelWalker, uint64, bool) {
-	if labelSrc == nil || len(names) < 2 {
+	bm, err := pagedLabelBitmap(bopts.context(), ps, ordered)
+	if err != nil {
+		planReadFailed(ps, err)
 		return nil, 0, false
 	}
-	isect, isIntersect := labelSrc.(exec.LabelIntersectResolver)
-	if !isIntersect {
-		return nil, 0, false
-	}
-	bm := isect.ResolveLabelsBitmap(names)
-	if bm == nil {
-		return nil, 0, false
-	}
-	card := bm.GetCardinality()
+	card = bm.GetCardinality()
 	return &lpgLabelWalker{bm: bm, card: int(card)}, card, true
 }
 

@@ -46,9 +46,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // parallelSelectionNodes is comfortably more than one DefaultMorselSize (1024),
@@ -62,8 +61,7 @@ const parallelSelectionNodes = 4096
 // out-degree 2, which makes every count below hand-computable.
 func parallelSelectionFixture(t *testing.T) (*lpg.Graph[string, float64], *Engine) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < parallelSelectionNodes; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -82,12 +80,8 @@ func parallelSelectionFixture(t *testing.T) (*lpg.Graph[string, float64], *Engin
 		src := fmt.Sprintf("n%d", i)
 		for j := 1; j <= 2; j++ {
 			dst := fmt.Sprintf("n%d", (i+j)%parallelSelectionNodes)
-			h, err := g.AddEdgeH(src, dst, 1.0)
-			if err != nil {
-				t.Fatalf("AddEdgeH(%s->%s): %v", src, dst, err)
-			}
-			if err := g.SetEdgeLabelByHandle(src, dst, h, "K"); err != nil {
-				t.Fatal(err)
+			if err := g.AddEdgeLabeled(src, dst, 1.0, "K"); err != nil {
+				t.Fatalf("AddEdgeLabeled(%s->%s): %v", src, dst, err)
 			}
 		}
 	}

@@ -37,8 +37,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // estTableColumn returns the index of the column whose header cell is exactly
@@ -110,6 +110,7 @@ func estProfileTable(t *testing.T, e *Engine, q string) string {
 //   - the operator ABOVE it has no estimate and still reports rows, which proves the
 //     two columns are independently sourced.
 func TestProfileEstimate_EstimateSitsBesideTheMeasurementAndAgreesWhenExact(t *testing.T) {
+	t.Parallel()
 	const n = 25
 	e, _, _ := seedPersonGraph(t, n, 0.0)
 	table := estProfileTable(t, e, "MATCH (p:Person) RETURN p")
@@ -178,31 +179,33 @@ func TestProfileEstimate_EstimateSitsBesideTheMeasurementAndAgreesWhenExact(t *t
 // count is what the query actually returned.
 func seedSkewedGroupGraph(t *testing.T) (e *Engine, warmCount int) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	add := func(key, grp string) {
-		t.Helper()
-		if err := g.AddNode(key); err != nil {
-			t.Fatalf("AddNode(%s): %v", key, err)
-		}
-		if err := g.SetNodeLabel(key, "Person"); err != nil {
-			t.Fatalf("SetNodeLabel(%s): %v", key, err)
-		}
-		if err := g.SetNodeProperty(key, "grp", lpg.StringValue(grp)); err != nil {
-			t.Fatalf("SetNodeProperty(%s): %v", key, err)
-		}
-	}
-	for h := 0; h < 32; h++ {
-		for i := 0; i < 100; i++ {
-			add(fmt.Sprintf("hot%d-%d", h, i), fmt.Sprintf("hot%d", h))
-		}
-	}
+	g := lpgtest.StringFloat64(t)
 	warmCount = 90
-	for i := 0; i < warmCount; i++ {
-		add(fmt.Sprintf("warm-%d", i), "warm")
-	}
-	for i := 0; i < 400; i++ {
-		add(fmt.Sprintf("cold-%d", i), fmt.Sprintf("cold%d", i))
-	}
+	fillGraph(t, g, func(w nodeWriter) {
+		add := func(key, grp string) {
+			t.Helper()
+			if err := w.AddNode(key); err != nil {
+				t.Fatalf("AddNode(%s): %v", key, err)
+			}
+			if err := w.SetNodeLabel(key, "Person"); err != nil {
+				t.Fatalf("SetNodeLabel(%s): %v", key, err)
+			}
+			if err := w.SetNodeProperty(key, "grp", lpg.StringValue(grp)); err != nil {
+				t.Fatalf("SetNodeProperty(%s): %v", key, err)
+			}
+		}
+		for h := 0; h < 32; h++ {
+			for i := 0; i < 100; i++ {
+				add(fmt.Sprintf("hot%d-%d", h, i), fmt.Sprintf("hot%d", h))
+			}
+		}
+		for i := 0; i < warmCount; i++ {
+			add(fmt.Sprintf("warm-%d", i), "warm")
+		}
+		for i := 0; i < 400; i++ {
+			add(fmt.Sprintf("cold-%d", i), fmt.Sprintf("cold%d", i))
+		}
+	})
 	e = NewEngine(g)
 	t.Cleanup(func() { _ = e.Close() })
 	if err := e.RefreshStatistics(context.Background()); err != nil {
@@ -220,6 +223,7 @@ func seedSkewedGroupGraph(t *testing.T) (e *Engine, warmCount int) {
 // and falls back to the 1/NDV average, which under-predicts by an order of
 // magnitude — and the table says so, on one line, without arithmetic.
 func TestProfileEstimate_AWrongEstimateIsVisiblyWrongOnItsOwnLine(t *testing.T) {
+	t.Parallel()
 	e, warmCount := seedSkewedGroupGraph(t)
 	table := estProfileTable(t, e, `MATCH (p:Person) WHERE p.grp = 'warm' RETURN p`)
 
@@ -282,6 +286,7 @@ func TestProfileEstimate_AWrongEstimateIsVisiblyWrongOnItsOwnLine(t *testing.T) 
 // prevent, because it would look like every other estimate while standing on data
 // the engine has already disowned. Both renderings must show the absence.
 func TestProfileEstimate_StaleStatisticRendersDashNotAFabricatedNumber(t *testing.T) {
+	t.Parallel()
 	const n = 400
 	e, _, _ := seedPersonGraph(t, n, 0.30)
 	ctx := context.Background()
@@ -356,6 +361,7 @@ func TestProfileEstimate_StaleStatisticRendersDashNotAFabricatedNumber(t *testin
 // It matters because it is what keeps every existing reader of this table seeing
 // the columns it always had for a plan that has nothing to say about estimates.
 func TestProfileEstimate_ColumnIsAbsentWhenNothingWasEstimated(t *testing.T) {
+	t.Parallel()
 	e, _, _ := seedPersonGraph(t, 40, 0.0)
 
 	// A plan that reads no stored graph at all: no operator in it is the lowering of
@@ -392,6 +398,7 @@ func TestProfileEstimate_ColumnIsAbsentWhenNothingWasEstimated(t *testing.T) {
 // starts deriving physical estimates independently fails here rather than silently
 // putting two different numbers on two surfaces describing one plan.
 func TestProfileEstimate_PhysicalAndLogicalAgreeAboutTheSameNode(t *testing.T) {
+	t.Parallel()
 	const n = 3000
 	e, heavyCount, _ := seedPersonGraph(t, n, 0.40)
 	if err := e.RefreshStatistics(context.Background()); err != nil {
@@ -447,10 +454,11 @@ func TestProfileEstimate_PhysicalAndLogicalAgreeAboutTheSameNode(t *testing.T) {
 // that collected no estimates would also mutate nothing, and would satisfy a
 // weaker version of this test while delivering none of the feature.
 func TestProfileEstimate_ExplainCollectsEstimatesAndStillExecutesNothing(t *testing.T) {
+	t.Parallel()
 	const n = 60
 	e, _, _ := seedPersonGraph(t, n, 0.0)
 	g := e.g
-	beforeOrder := g.LiveOrder()
+	beforeOrder := lpgtest.Order(t, g)
 
 	// The subject: a read whose plan carries estimates.
 	plan, err := e.Explain("MATCH (p:Person) RETURN p", nil)
@@ -470,7 +478,7 @@ func TestProfileEstimate_ExplainCollectsEstimatesAndStillExecutesNothing(t *test
 	if _, err := e.ExplainTable("MATCH (p:Person) DETACH DELETE p", nil); err != nil {
 		t.Fatalf("ExplainTable(DETACH DELETE): %v", err)
 	}
-	if order := g.LiveOrder(); order != beforeOrder {
+	if order := lpgtest.Order(t, g); order != beforeOrder {
 		t.Fatalf("EXPLAIN changed the graph: %d live nodes before, %d after. A "+
 			"diagnostic that executes its own control arm is not a diagnostic",
 			beforeOrder, order)
@@ -489,6 +497,7 @@ func TestProfileEstimate_ExplainCollectsEstimatesAndStillExecutesNothing(t *test
 // rendering could hide the work: the estimate might be computed and then not
 // printed, which is precisely the cost the ULTRA EFFICIENT mandate forbids.
 func TestProfileEstimate_RunCarriesNoEstimates(t *testing.T) {
+	t.Parallel()
 	const n = 30
 	e, _, _ := seedPersonGraph(t, n, 0.0)
 	ctx := context.Background()
@@ -551,7 +560,8 @@ func countEstimatedNodes(n *exec.PlanNode) int {
 // no-estimate glyph would hide exactly the prediction a reader of an empty result
 // most wants to check.
 func TestProfileEstimate_EveryEstimatedNodeShapeReachesThePhysicalPlan(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	t.Cleanup(func() { _ = e.Close() })
 	ctx := context.Background()
@@ -580,14 +590,14 @@ func TestProfileEstimate_EveryEstimatedNodeShapeReachesThePhysicalPlan(t *testin
 		},
 		{
 			name: "Expand", query: "MATCH (n:Person)-[:KNOWS]->(m) RETURN n, m",
-			operator: "Expand", want: "3",
-			why: "the exact count-store degree D(Person, KNOWS, Out) — the rows the " +
+			operator: "Expand", want: "~3",
+			why: "the degree D(Person, KNOWS, Out) of a sample — the rows the " +
 				"expansion emits when driven by every Person",
 		},
 		{
 			name: "ExpandZero", query: "MATCH (n:Person)-[:FOLLOWS]->(m) RETURN n, m",
 			operator: "Expand", want: "0",
-			why: "a degree cell of zero is a REAL estimate and renders \"0\"; rendering " +
+			why: "a degree of zero is a REAL estimate and renders \"0\"; rendering " +
 				"it as \"-\" would hide the planner's prediction that nothing matches",
 		},
 	} {
@@ -620,6 +630,7 @@ func TestProfileEstimate_EveryEstimatedNodeShapeReachesThePhysicalPlan(t *testin
 // number would put a confident-looking "0" beside a measured 200, which reads as a
 // catastrophic planner error rather than as the silence it is.
 func TestProfileEstimate_AnUnderivableShapeRendersDashNotZero(t *testing.T) {
+	t.Parallel()
 	const n = 200
 	e, _, _ := seedPersonGraph(t, n, 0.30)
 	if err := e.RefreshStatistics(context.Background()); err != nil {
@@ -674,6 +685,7 @@ func (noGraphWalker) WalkNodeIDs(func(graph.NodeID) bool) {}
 // silently putting a filtered estimate on an operator that filters nothing. A rule
 // with no gate is a rule that can be deleted without anything going red.
 func TestPlanEstimate_AttributionRules(t *testing.T) {
+	t.Parallel()
 	const n = 600
 	e, _, _ := seedPersonGraph(t, n, 0.0)
 	// The statistics have to exist, or the Selection below carries no estimate and
@@ -681,8 +693,8 @@ func TestPlanEstimate_AttributionRules(t *testing.T) {
 	if err := e.RefreshStatistics(context.Background()); err != nil {
 		t.Fatalf("RefreshStatistics: %v", err)
 	}
-	src := &lpgLabelResolver{g: e.g.ReadAt(nil), eng: e}
-	walker := &lpgNodeWalker{g: e.g.ReadAt(nil)}
+	src := &lpgLabelResolver{g: portCView(t, e.g), eng: e}
+	walker := &lpgNodeWalker{g: portCView(t, e.g)}
 
 	scan := ir.NewNodeByLabelScan("p", "Person")
 	// A Selection the estimator CAN estimate, over that scan. Its estimate is the

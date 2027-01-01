@@ -93,6 +93,17 @@ var dbHitsCensus = map[string]struct {
 	"ParallelCountScan":     {classMeasured, "as ParallelScanProject; its worker already accumulates the morsel lengths for the count itself, and publishes the same figure once per morsel (rmp #2762)"},
 	"ShortestPath":          {classMeasured, "reports the adjacency slots every one of its five searches read — the two-sided BFS above all, which is the common path and was uncounted; charged one add per adjacency RUN, whose length is the scan loop's own bound, never per slot (rmp #2763)"},
 	"AllShortestPaths":      {classMeasured, "as ShortestPath, over its four searches; its BFS is level-synchronous rather than two-sided, and its rows mis-estimate the walk in both directions (rmp #2763)"},
+	// The paged engine's operators (sprint 382; census entries added by rmp #3483).
+	"PagedExpand":           {classMeasured, "reports the relationship records its traversal cursor read, kept and rejected alike (op.slots)"},
+	"columnarPagedExpand":   {classMeasured, "embeds *PagedExpand and inherits its counter"},
+	"PagedExpandIntersect":  {classMeasured, "reports the adjacency entries both traversal cursors read: N_in(a) collected and N_out(b) walked (op.slots)"},
+	"PagedVarLengthExpand":  {classMeasured, "reports the relationships its traversal read over its life (op.t.reads)"},
+	"PagedRelListWalk":      {classMeasured, "reports the relationships of the lists it read (op.t.reads)"},
+	"PagedShortestPath":     {classMeasured, "reports the relationships its searches read (op.s.t.reads)"},
+	"PagedAllShortestPaths": {classMeasured, "as PagedShortestPath (op.s.t.reads)"},
+	"PagedNodeScan":         {classMeasured, "reports one record read per emitted row (op.rows); the candidates the label-conjunction form reads and discards are not counted"},
+	"PagedNodeCount":        {classMeasured, "reports one count-store read, plus the nodes a declined count scanned (op.hits)"},
+	"PagedRelCount":         {classMeasured, "reports one count-store read per type, plus the relationships a declined counter scanned (op.hits)"},
 	"AllNodesCountScan": {classMeasured, "PATH-AWARE: one db-hit when the O(1) live-node counter answers — the per-read " +
 		"charge Neo4j 5.26.0 makes for NodeCountFromCountStore (DelegatingQueryContext.scala:596 singleDbHit), adopted " +
 		"as user decision D4 (rmp #2789; it was a measured 0 before) — and one per node id consumed when the counter " +
@@ -101,7 +112,7 @@ var dbHitsCensus = map[string]struct {
 		"consumed). The charge is one add per Init and none per record"},
 	// rmp #2777 left this "?" because ResolveLabelCountAsOf reports only (count, ok):
 	// the operator cannot tell whether the raw counter answered or
-	// lpg.Graph.LabelCountAsOf resolved the filtered bitmap below the interface
+	// the graph resolved the filtered bitmap below the interface
 	// (measured 0.00 against 14.00 allocs/op), and the bitmap arm reads containers,
 	// not node references. rmp #2789 settles it by the UNIT rather than the arm: one
 	// db-hit per count read, which is what Neo4j 5.26.0 charges per
@@ -128,6 +139,7 @@ var dbHitsCensus = map[string]struct {
 	"Limit":                  {classZero, "forwards rows up to a build-time count"},
 	"ColumnarLimit":          {classZero, "embeds Limit and inherits its marker"},
 	"Skip":                   {classZero, "forwards rows after a build-time count"},
+	"EntityCheck":            {classZero, "tests the kind of values already bound in the row"},
 	"Eager":                  {classZero, "buffers and re-emits its child's rows"},
 	"Distinct":               {classZero, "hashes values already bound in the row"},
 	"CountRows":              {classZero, "counts its child's rows"},
@@ -181,12 +193,14 @@ var dbHitsCensus = map[string]struct {
 	"DeleteRelationship": {classUnknown, "reads the relationship it deletes"},
 	"DetachDelete":       {classUnknown, "walks the node's adjacency to detach it"},
 	"SetProperty":        {classUnknown, "reads the entity and maintains indexes"},
+	"WriteList":          {classUnknown, "reads the entity and maintains indexes"},
 	"SetAllProperties":   {classUnknown, "reads the entity and maintains indexes"},
 	"SetLabels":          {classUnknown, "reads the node and maintains label sets"},
 	"RemoveLabels":       {classUnknown, "reads the node and maintains label sets"},
 	"RemoveProperty":     {classUnknown, "reads the entity and maintains indexes"},
 	"Merge":              {classUnknown, "searches for a match before creating"},
 	"MergePattern":       {classUnknown, "searches for a matching pattern before creating"},
+	"MergeActions":       {classUnknown, "reads the entities again that several rows of one search hold"},
 	"MergeRelationship":  {classUnknown, "searches for a matching relationship before creating"},
 }
 

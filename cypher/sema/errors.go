@@ -70,6 +70,10 @@ const (
 	// function calls.
 	KindUnknownFunction ErrorKind = "UNKNOWN_FUNCTION"
 
+	// KindInvalidNumberOfArguments is reported when an aggregate function is called
+	// with another number of arguments than it takes.
+	KindInvalidNumberOfArguments ErrorKind = "INVALID_NUMBER_OF_ARGUMENTS"
+
 	// KindRelationshipUniqueness is reported when a relationship
 	// variable is introduced more than once within the same path
 	// pattern (e.g. `MATCH (a)-[r]->()-[r]->(a)`). openCypher 9
@@ -97,6 +101,12 @@ const (
 	// point (openCypher 9 §3.3.2 forbids a star projection with an
 	// empty scope).
 	KindNoVariablesInScope ErrorKind = "NO_VARIABLES_IN_SCOPE"
+
+	// KindDifferentColumnsInUnion is reported when the branches of a UNION do not
+	// return the same columns (openCypher 9, UNION: "The number and the names of
+	// the fields must be identical in all queries combined by using UNION").
+	// Surfaces as SyntaxError(DifferentColumnsInUnion).
+	KindDifferentColumnsInUnion ErrorKind = "DIFFERENT_COLUMNS_IN_UNION"
 
 	// KindNoExpressionAlias is reported when a WITH projection item is
 	// neither a bare Variable nor aliased via AS. openCypher 9 §5.1.2
@@ -131,7 +141,9 @@ const (
 	//   - A whole-entity SET (`SET n = …` / `SET n += …`) whose right-hand side
 	//     is a statically-known non-null, non-map literal (integer, float,
 	//     string, boolean, list): the RHS must be a map, node, or relationship.
-	// openCypher/Neo4j classify both as TypeError, so this kind maps to
+	//   - A property of a scalar or a list (`WITH 1 AS x RETURN x.num`; TCK
+	//     Graph6 [9], Map1 [6]).
+	// openCypher/Neo4j classify them as TypeError, so this kind maps to
 	// [CategoryTypeError] (unlike the scope violations, which are SyntaxError).
 	KindTypeMismatch ErrorKind = "TYPE_MISMATCH"
 )
@@ -203,6 +215,36 @@ func invalidBooleanOperandError(op, gotKind string, pos ast.Position) *ScopeErro
 	}
 }
 
+// variableInCountError constructs a KindInvalidArgumentType ScopeError for a SKIP or LIMIT that
+// reads a variable; clause is its name.
+func variableInCountError(clause string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: clause + " is evaluated once and not for each row, so it cannot read a variable",
+	}
+}
+
+// nonConstantAggregationError constructs a KindInvalidArgumentType ScopeError for a call of
+// rand() or randomUUID() in the argument of an aggregate.
+func nonConstantAggregationError(pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "rand() and randomUUID() cannot be used inside an aggregate function",
+	}
+}
+
+// writtenRelationshipError constructs a KindInvalidArgumentType ScopeError for a
+// relationship that CREATE or MERGE cannot write; rule says what it must be.
+func writtenRelationshipError(rule string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "a relationship to write " + rule,
+	}
+}
+
 // nonListSourceError constructs a KindInvalidArgumentType ScopeError for the
 // source of a list comprehension, quantifier or reduce that is statically
 // known not to be a List; got describes it (e.g. "Integer literal",
@@ -212,6 +254,38 @@ func nonListSourceError(got string, pos ast.Position) *ScopeError {
 		Kind:    KindInvalidArgumentType,
 		Pos:     pos,
 		Message: "the iteration source of a list comprehension, quantifier or reduce must be a List, got " + got,
+	}
+}
+
+// sliceOperandError constructs a KindInvalidArgumentType ScopeError for a slice of
+// a value statically known not to be a List; got describes it as in
+// [nonListSourceError] (rmp #4138).
+func sliceOperandError(got string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "a slice needs a List, got " + got,
+	}
+}
+
+// sliceBoundError constructs a KindInvalidArgumentType ScopeError for a slice bound
+// statically known not to be an Integer; got describes it as in
+// [nonListSourceError] (rmp #4138).
+func sliceBoundError(got string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "a slice bound must be an Integer, got " + got,
+	}
+}
+
+// propertyAccessError constructs a KindTypeMismatch ScopeError for a property of a
+// value statically known to be a scalar or a list.
+func propertyAccessError(pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindTypeMismatch,
+		Pos:     pos,
+		Message: "property access needs a map, a node or a relationship",
 	}
 }
 
@@ -261,6 +335,16 @@ func aggregationInWhereError(pos ast.Position) *ScopeError {
 	}
 }
 
+// misplacedAggregationError constructs a KindInvalidAggregation ScopeError for a call of
+// the aggregate function name outside the items and sort keys of RETURN and WITH.
+func misplacedAggregationError(name string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidAggregation,
+		Pos:     pos,
+		Message: fmt.Sprintf("aggregate function %s() is allowed only in an item or a sort key of RETURN or WITH, outside a comprehension", name),
+	}
+}
+
 // ambiguousAggregationError constructs a KindAmbiguousAggregationExpression
 // ScopeError for a non-grouped Variable / Property reference that appears
 // outside an aggregate call in an aggregating projection item.
@@ -294,13 +378,13 @@ func noExpressionAliasError(pos ast.Position) *ScopeError {
 }
 
 // variableAlreadyBoundError constructs a KindVariableAlreadyBound ScopeError
-// for a CREATE node pattern that re-uses a bound variable AND attempts to
-// declare new labels or properties on it.
+// for a clause that declares a variable the scope already has, or adds labels or
+// properties to a bound node in CREATE or MERGE.
 func variableAlreadyBoundError(name string, pos ast.Position) *ScopeError {
 	return &ScopeError{
 		Kind:    KindVariableAlreadyBound,
 		Pos:     pos,
-		Message: fmt.Sprintf("variable %q is already bound; CREATE cannot augment its labels or properties", name),
+		Message: fmt.Sprintf("variable %q is already bound and cannot be declared again", name),
 	}
 }
 
@@ -314,6 +398,16 @@ func columnNameConflictError(name string, pos ast.Position) *ScopeError {
 	}
 }
 
+// differentColumnsError constructs a KindDifferentColumnsInUnion ScopeError for a
+// UNION branch that returns got where the first branch returns want.
+func differentColumnsError(want, got []string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindDifferentColumnsInUnion,
+		Pos:     pos,
+		Message: fmt.Sprintf("all UNION branches must return the same columns: %q in the first, %q here", want, got),
+	}
+}
+
 // unknownFunctionError constructs a KindUnknownFunction ScopeError for a
 // function-call expression whose name does not resolve to any registered
 // scalar built-in or recognised aggregate.
@@ -322,6 +416,36 @@ func unknownFunctionError(name string, pos ast.Position) *ScopeError {
 		Kind:    KindUnknownFunction,
 		Pos:     pos,
 		Message: fmt.Sprintf("unknown function %q", name),
+	}
+}
+
+// quantifierCallError constructs the ScopeError for a quantifier written as a function of
+// a list.
+func quantifierCallError(name string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindUnknownFunction,
+		Pos:     pos,
+		Message: fmt.Sprintf("unknown function %q; the predicate is written %s(x IN list WHERE ...)", name, name),
+	}
+}
+
+// argumentCountError constructs a KindInvalidNumberOfArguments ScopeError for a call of
+// the aggregate function name.
+func argumentCountError(name string, want, got int, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidNumberOfArguments,
+		Pos:     pos,
+		Message: fmt.Sprintf("%s() takes %d argument(s), got %d", name, want, got),
+	}
+}
+
+// distinctFunctionError constructs the ScopeError for DISTINCT in the call of a
+// function that is not an aggregate.
+func distinctFunctionError(name string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidAggregation,
+		Pos:     pos,
+		Message: fmt.Sprintf("Invalid use of DISTINCT with function '%s'", name),
 	}
 }
 
@@ -432,6 +556,10 @@ const (
 	// [TypeError] use.
 	SubTypeInvalidArgumentType = "InvalidArgumentType"
 
+	// SubTypeNestedAggregation is the TCK sub-type for an aggregate function in
+	// the argument of another one.
+	SubTypeNestedAggregation = "NestedAggregation"
+
 	// SubTypeInvalidAggregation is the TCK sub-type for an aggregation
 	// used in ORDER BY when the projection does not itself aggregate.
 	SubTypeInvalidAggregation = "InvalidAggregation"
@@ -444,9 +572,17 @@ const (
 	// projection that declares duplicate output column names.
 	SubTypeColumnNameConflict = "ColumnNameConflict"
 
+	// SubTypeDifferentColumnsInUnion is the TCK sub-type for UNION branches with
+	// other columns.
+	SubTypeDifferentColumnsInUnion = "DifferentColumnsInUnion"
+
 	// SubTypeUnknownFunction is the canonical TCK sub-type for
 	// references to functions the engine does not implement.
 	SubTypeUnknownFunction = "UnknownFunction"
+
+	// SubTypeInvalidNumberOfArguments is the canonical TCK sub-type for a call with
+	// too few or too many arguments.
+	SubTypeInvalidNumberOfArguments = "InvalidNumberOfArguments"
 
 	// SubTypeRelationshipUniqueness is the canonical TCK sub-type for
 	// a relationship variable introduced more than once in the same
@@ -501,26 +637,29 @@ type SemanticError struct {
 	// Errors holds every scope violation reported by [Analyse] in source
 	// order. Always non-empty when SemanticError is non-nil.
 	Errors []ScopeError
+
+	// named is the index in Errors of the error Category and SubType name.
+	named int
 }
 
 // Error implements the error interface. The format is:
 //
-//	"cypher: <Category>.<SubType>: <first underlying ScopeError message>"
+//	"cypher: <Category>.<SubType>: <message of the ScopeError they name>"
 func (e *SemanticError) Error() string {
 	if len(e.Errors) == 0 {
 		return fmt.Sprintf("cypher: %s.%s", e.Category, e.SubType)
 	}
-	return fmt.Sprintf("cypher: %s.%s: %s", e.Category, e.SubType, e.Errors[0].Error())
+	return fmt.Sprintf("cypher: %s.%s: %s", e.Category, e.SubType, e.Errors[e.named].Error())
 }
 
-// Unwrap returns the first underlying [ScopeError] so [errors.As] can recover
-// it. Only the first error is exposed because errors.Unwrap is single-valued;
+// Unwrap returns the [ScopeError] that Category and SubType name, so [errors.As] can
+// recover it. Only that error is exposed because errors.Unwrap is single-valued;
 // callers needing the full set should read [SemanticError.Errors] directly.
 func (e *SemanticError) Unwrap() error {
 	if len(e.Errors) == 0 {
 		return nil
 	}
-	return &e.Errors[0]
+	return &e.Errors[e.named]
 }
 
 // boltMapping pairs an ErrorKind with its TCK Category/SubType. The ordering
@@ -539,18 +678,22 @@ type boltMapping struct {
 //   - KindUndefinedVar and KindScopeLeak both surface as "variable not in
 //     scope" to the user; the TCK consistently expects SyntaxError /
 //     UndefinedVariable for them.
-//   - KindRedeclaration is the analyser's signal that a name has been
-//     introduced twice with conflicting roles (e.g. a node variable reused
-//     as a relationship variable). The TCK label is VariableTypeConflict.
+//   - KindRedeclaration is the analyser's signal that a name is used in
+//     conflicting roles (e.g. a node variable reused as a relationship
+//     variable). The TCK label is VariableTypeConflict. A name declared where it
+//     exists already is KindVariableAlreadyBound.
 var kindMappings = []boltMapping{
 	{Kind: KindUndefinedVar, Category: CategorySyntaxError, SubType: SubTypeUndefinedVariable},
 	{Kind: KindScopeLeak, Category: CategorySyntaxError, SubType: SubTypeUndefinedVariable},
 	{Kind: KindRedeclaration, Category: CategorySyntaxError, SubType: SubTypeVariableTypeConflict},
 	{Kind: KindInvalidArgumentType, Category: CategorySyntaxError, SubType: SubTypeInvalidArgumentType},
+	{Kind: KindNestedAggregation, Category: CategorySyntaxError, SubType: SubTypeNestedAggregation},
 	{Kind: KindInvalidAggregation, Category: CategorySyntaxError, SubType: SubTypeInvalidAggregation},
 	{Kind: KindVariableAlreadyBound, Category: CategorySyntaxError, SubType: SubTypeVariableAlreadyBound},
 	{Kind: KindColumnNameConflict, Category: CategorySyntaxError, SubType: SubTypeColumnNameConflict},
+	{Kind: KindDifferentColumnsInUnion, Category: CategorySyntaxError, SubType: SubTypeDifferentColumnsInUnion},
 	{Kind: KindUnknownFunction, Category: CategorySyntaxError, SubType: SubTypeUnknownFunction},
+	{Kind: KindInvalidNumberOfArguments, Category: CategorySyntaxError, SubType: SubTypeInvalidNumberOfArguments},
 	{Kind: KindRelationshipUniqueness, Category: CategorySyntaxError, SubType: SubTypeRelationshipUniqueness},
 	{Kind: KindNegativeIntegerArgument, Category: CategorySyntaxError, SubType: SubTypeNegativeIntegerArgument},
 	{Kind: KindAmbiguousAggregationExpression, Category: CategorySyntaxError, SubType: SubTypeAmbiguousAggregationExpression},
@@ -577,12 +720,13 @@ func MapToBolt(errs []ScopeError) *SemanticError {
 		return nil
 	}
 	for _, m := range kindMappings {
-		for _, e := range errs {
-			if e.Kind == m.Kind {
+		for i := range errs {
+			if errs[i].Kind == m.Kind {
 				return &SemanticError{
 					Category: m.Category,
 					SubType:  m.SubType,
 					Errors:   errs,
+					named:    i,
 				}
 			}
 		}

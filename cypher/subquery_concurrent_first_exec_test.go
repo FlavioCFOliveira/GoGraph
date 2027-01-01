@@ -8,8 +8,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newConcurrentSubqueryEngine builds a small fixed graph: A KNOWS B, A KNOWS C,
@@ -17,7 +16,7 @@ import (
 // EMPTY — which is the whole point, see the file-level note on priming below.
 func newConcurrentSubqueryEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	runSetup(t, eng, `CREATE (:Person {name:'A', age:30})-[:KNOWS {since:2020}]->(:Person {name:'B', age:40})`)
 	runSetup(t, eng, `MATCH (a:Person {name:'A'}) CREATE (a)-[:KNOWS {since:1999}]->(:Person {name:'C', age:50})`)
@@ -125,6 +124,11 @@ func TestSubqueryConcurrentFirstExecution_2508(t *testing.T) {
 			name:  "exists_multi_hop_anonymous_middle",
 			path:  "ir.matchPathPatternWithArg with a chained hop, so a synthetic name is READ back",
 			query: `MATCH (n:Person) RETURN EXISTS { MATCH (n)-[:KNOWS]->()-[:KNOWS]->(z:Person) } AS c ORDER BY c`,
+		},
+		{
+			name:  "count_bound_list_anonymous_head",
+			path:  "ir.matchPathPatternWithArg — a head that is not bound, named to be read by the walk (rmp #3904)",
+			query: `MATCH (:Person {name:'A'})-[r]->() WITH r, [r] AS rs RETURN COUNT { MATCH ()-[rs*]-(:Person) } AS c, COUNT { MATCH ()-[rs*0..]-(:Company) } AS d ORDER BY c, d`,
 		},
 		{
 			name:  "count_with_orderby_in_body",

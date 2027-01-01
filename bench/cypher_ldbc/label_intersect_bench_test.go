@@ -40,8 +40,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -90,7 +91,7 @@ func buildLabelIntersectGraph(tb testing.TB) *lpg.Graph[string, float64] {
 	// Directed + Multigraph is the openCypher storage model, and it also stops the
 	// engine logging its non-directed / non-multigraph warnings, which would
 	// interleave with the benchmark output and make benchstat drop samples.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(tb)
 
 	set := func(key string, labels ...string) {
 		if err := g.AddNode(key); err != nil {

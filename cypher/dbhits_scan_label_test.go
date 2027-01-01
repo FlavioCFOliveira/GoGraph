@@ -18,8 +18,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestDbHits_ScanLabel is the T913 acceptance test.
@@ -43,7 +42,7 @@ func TestDbHits_ScanLabel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			g := lpg.New[string, float64](adjlist.Config{})
+			g := lpgtest.StringFloat64(t)
 
 			// Add tc.labeled nodes with label "Person".
 			for i := range tc.labeled {
@@ -104,7 +103,7 @@ func TestDbHits_ScanLabel(t *testing.T) {
 func TestDbHits_ScanLabel_MultiLabel(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 
 	labels := map[string]int{"Engineer": 4, "Manager": 2, "Intern": 7}
 	var idx int
@@ -154,7 +153,7 @@ func TestDbHits_ScanLabel_MultiLabel(t *testing.T) {
 func TestDbHits_ScanLabel_Monotone(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	var prev int

@@ -25,7 +25,7 @@ c
 step s2w: CREATE (n:K {k:42, v:'s2'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -52,7 +52,7 @@ step s1c: COMMIT
 step s2w: CREATE (n:K {k:42, v:'s2'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -76,10 +76,10 @@ c
 0
 (1 row)
 step s2w: CREATE (n:K {k:42, v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -103,9 +103,9 @@ c
 0
 (1 row)
 step s2w: CREATE (n:K {k:42, v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
@@ -133,7 +133,7 @@ step s1c: COMMIT
 step s2w: CREATE (n:K {k:42, v:'s2'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -157,10 +157,10 @@ v
 "s1"
 (1 row)
 step s2w: CREATE (n:K {k:42, v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -184,9 +184,9 @@ v
 "s1"
 (1 row)
 step s2w: CREATE (n:K {k:42, v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
@@ -211,9 +211,9 @@ v
 "s2"
 (1 row)
 step s1w: CREATE (n:K {k:42, v:'s1'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
@@ -238,10 +238,10 @@ v
 "s2"
 (1 row)
 step s1w: CREATE (n:K {k:42, v:'s1'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -268,7 +268,7 @@ step s2c: COMMIT
 step s1w: CREATE (n:K {k:42, v:'s1'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -295,7 +295,7 @@ step s1c: COMMIT
 step s2w: CREATE (n:K {k:42, v:'s2'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -319,10 +319,10 @@ v
 "s1"
 (1 row)
 step s2w: CREATE (n:K {k:42, v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -346,9 +346,9 @@ v
 "s1"
 (1 row)
 step s2w: CREATE (n:K {k:42, v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
@@ -373,9 +373,9 @@ v
 "s2"
 (1 row)
 step s1w: CREATE (n:K {k:42, v:'s1'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
@@ -400,10 +400,10 @@ v
 "s2"
 (1 row)
 step s1w: CREATE (n:K {k:42, v:'s1'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -430,7 +430,7 @@ step s2c: COMMIT
 step s1w: CREATE (n:K {k:42, v:'s1'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -454,9 +454,9 @@ c
 0
 (1 row)
 step s1w: CREATE (n:K {k:42, v:'s1'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
@@ -481,10 +481,10 @@ c
 0
 (1 row)
 step s1w: CREATE (n:K {k:42, v:'s1'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -511,7 +511,7 @@ step s2c: COMMIT
 step s1w: CREATE (n:K {k:42, v:'s1'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----
@@ -538,7 +538,7 @@ c
 step s1w: CREATE (n:K {k:42, v:'s1'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value 42 already exists
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k |v   
 --+----

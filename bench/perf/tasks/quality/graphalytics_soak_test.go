@@ -23,7 +23,7 @@ const (
 
 // graphalyticsRoot returns the dataset cache root of the soak checks:
 // $GOGRAPH_GRAPHALYTICS_DIR, which must point at the artefact disk (for
-// example /Volumes/DataAUX/cache/graphalytics), never the home cache.
+// example /Volumes/BKUP/cache/graphalytics), never the home cache.
 func graphalyticsRoot(t *testing.T) string {
 	t.Helper()
 	testlayers.RequireSoak(t)

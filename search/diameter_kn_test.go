@@ -18,7 +18,7 @@ package search
 import (
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -31,11 +31,12 @@ func TestDiameter_Kn_Shapegen(t *testing.T) {
 			t.Parallel()
 
 			g, err := shapegen.Complete(n, false).Build(defaultCfg())
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Complete(%d).Build: %v", n, err)
 			}
 
-			c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+			c := lpgtest.CSR(t, g).BuildSymmetric()
 			lo, hi, exact := Diameter(c)
 
 			const want = 1

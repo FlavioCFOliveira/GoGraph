@@ -12,7 +12,7 @@ import (
 // operations on the same label complete without data races, panics, or
 // goroutine leaks, and that the resulting Count is in the valid range
 // [0, rangeLen] regardless of the linearisation order.
-// Goroutine-leak detection is handled by TestMain via goleak.VerifyTestMain.
+// Goroutine-leak detection is handled by TestMain via testfw.Main.
 func TestConcurrentRange(t *testing.T) {
 	t.Parallel()
 

@@ -38,7 +38,12 @@ func openTestStoreDB(t *testing.T) *StoreDB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &StoreDB{fx: fx, base: fx.Graph().LiveOrder(), baseE: fx.Graph().AdjList().Size()}
+	n, err1 := fx.Graph().Order(ctx)
+	e, err2 := fx.Graph().Size(ctx)
+	if err := errors.Join(err1, err2); err != nil {
+		t.Fatal(err)
+	}
+	s := &StoreDB{fx: fx, base: n, baseE: e}
 	s.cur.Store(&generation{opened: fx.Opened()})
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil {
@@ -73,7 +78,7 @@ func reopenVerify(t *testing.T, s *StoreDB) error {
 	if s.Opened() == nil || s.Opened().Graph() != s.Graph() {
 		t.Fatal("Opened does not follow the reopened generation")
 	}
-	return s.Verify()
+	return s.Verify(context.Background())
 }
 
 // TestExternalLedger: Verify accounts for nodes and edges committed through

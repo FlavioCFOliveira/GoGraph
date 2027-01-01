@@ -4,16 +4,149 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
+	"testing"
 
 	"github.com/cucumber/godog"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
+
+// tckPagedCacheBytes is the page-cache arena of each scenario's paged store.
+// TCK graphs hold at most a few hundred records, so 4 MiB (256 frames) keeps
+// every scenario resident while 3,897 stores open and close in sequence.
+const tckPagedCacheBytes = 4 << 20
+
+// scenarioConfig is the configuration every scenario of one suite run opens
+// its store and engine with. It is a value owned by the suite that builds it
+// ([newScenarioConfig]): TestTCKExecution uses [defaultScenarioConfig], and
+// TestTCKRandomConfig a configuration drawn by internal/testfw/engcfg. It is
+// shared by pointer and never modified once built, so the worlds of one suite
+// read it without synchronisation.
+type scenarioConfig struct {
+	store  store.Options[string, float64]
+	paged  paged.Options
+	engine cypher.EngineOptions
+	// template is the data directory of an empty paged store created with
+	// store and paged and closed cleanly; every scenario opens a copy of it.
+	template string
+}
+
+// newScenarioConfig returns the configuration of one suite run and creates
+// its template store: one empty paged store opened with so and po and closed,
+// in a directory under os.TempDir that t's cleanup removes. po and eo are
+// copied.
+//
+// Creating a paged store (bulk build of the six page files, statistics and
+// checkpoint) cost 159.6 s of the 194.7 s TestTCKExecution run under -race,
+// 82 % of it, once per scenario; opening a copy of a closed empty store costs
+// about 40 % of a creation (rmp #3707). Each scenario still gets its own empty
+// store, opened through the regular open and recovery path with the suite's
+// options, so no scenario observes another's state.
+func newScenarioConfig(t testing.TB, so store.Options[string, float64], po *paged.Options, eo *cypher.EngineOptions) *scenarioConfig {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "tck-template-")
+	if err != nil {
+		t.Fatalf("tck: template store directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("tck: remove template store: %v", err)
+		}
+	})
+	cfg := &scenarioConfig{store: so, paged: *po, engine: *eo, template: filepath.Join(dir, "db")}
+	o, err := store.OpenPaged(cfg.template, cfg.store, &cfg.paged)
+	if err != nil {
+		t.Fatalf("tck: create template store: %v", err)
+	}
+	if err := o.CloseCtx(context.Background()); err != nil {
+		t.Fatalf("tck: close template store: %v", err)
+	}
+	return cfg
+}
+
+// defaultScenarioConfig returns the configuration of TestTCKExecution: the
+// string codec, a no-fsync paged store with a [tckPagedCacheBytes] page cache,
+// and [tckEngineOptions].
+func defaultScenarioConfig(t testing.TB) *scenarioConfig {
+	t.Helper()
+	return newScenarioConfig(t,
+		store.Options[string, float64]{Codec: txn.NewStringCodec()},
+		&paged.Options{NoSync: true, PageCacheBytes: tckPagedCacheBytes},
+		new(tckEngineOptions()))
+}
+
+// openScenarioEngine opens the scenario's graph and engine on a fresh copy of
+// cfg's template store (store.OpenPaged, rmp #3483, #3707), and returns the
+// opened store and its directory, which [world.closeStore] closes and removes.
+// The directory is created under os.TempDir, so TMPDIR places it (the RAM
+// drive under the project's test rules).
+func openScenarioEngine(cfg *scenarioConfig) (*lpg.Graph[string, float64], *cypher.Engine, *store.Opened[string, float64], string, error) {
+	dir, err := os.MkdirTemp("", "tck-paged-")
+	if err != nil {
+		return nil, nil, nil, "", fmt.Errorf("tck: paged store directory: %w", err)
+	}
+	db := filepath.Join(dir, "db")
+	if err := copyTree(cfg.template, db); err != nil {
+		return nil, nil, nil, "", errors.Join(fmt.Errorf("tck: copy template store: %w", err), os.RemoveAll(dir))
+	}
+	o, err := store.OpenPaged(db, cfg.store, &cfg.paged)
+	if err != nil {
+		return nil, nil, nil, "", errors.Join(fmt.Errorf("tck: open paged store: %w", err), os.RemoveAll(dir))
+	}
+	g := o.Graph()
+	return g, cypher.NewEngineWithOptions(g, cfg.engine), o, dir, nil
+}
+
+// copyTree copies the directory tree src to dst, which must not exist:
+// directories with mode 0o700, regular files with mode 0o600. Any other file
+// type is refused.
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		switch {
+		case d.IsDir():
+			return os.Mkdir(target, 0o700)
+		case d.Type().IsRegular():
+			return copyFile(path, target)
+		}
+		return fmt.Errorf("%s: not a regular file or directory", path)
+	})
+}
+
+// copyFile copies the regular file src to the new file dst.
+func copyFile(src, dst string) (err error) {
+	in, err := os.Open(src) //nolint:gosec // G304: src is a file of the suite's own template store under os.TempDir, never external input
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, in.Close()) }()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: dst is a new file in the scenario's own temporary directory, never external input
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		return errors.Join(err, out.Close())
+	}
+	return out.Close()
+}
 
 // tckEngineOptions returns the EngineOptions every scenario engine is built with.
 //
@@ -40,9 +173,21 @@ func tckEngineOptions() cypher.EngineOptions {
 //
 // world is NOT safe for concurrent use.
 type world struct {
+	// cfg configures every store and engine the world opens, including the
+	// fresh pair of each later "an empty graph" step.
+	cfg *scenarioConfig
+
 	g      *lpg.Graph[string, float64]
 	eng    *cypher.Engine
 	result *cypher.Result
+
+	// opened and dir are the scenario's paged store and its directory; nil
+	// and empty on the legacy engine. openErr is the error of the last
+	// [openScenarioEngine]; it fails every step that needs the engine.
+	opened  *store.Opened[string, float64]
+	dir     string
+	openErr error
+
 	err    error
 	params map[string]any
 
@@ -57,18 +202,11 @@ type world struct {
 	// It is used to abort result iteration if the engine goroutines hang.
 	queryCancel context.CancelFunc
 
-	// nodesBefore / relsBefore capture graph size before the test query runs,
-	// enabling lightweight side-effect verification.
-	nodesBefore int64
-	relsBefore  int64
-	// Per-direction counters snapshotted before the test query runs.
-	// openCypher's side-effect spec tracks ADDITIONS and REMOVALS
-	// separately (not net change), so the comparator subtracts the
-	// before-snapshot from the after-snapshot of each counter.
-	nodesAddedBefore   uint64
-	nodesRemovedBefore uint64
-	edgesAddedBefore   uint64
-	edgesRemovedBefore uint64
+	// counters are the write effects the test query applied (Result.Counters),
+	// nil when it failed or wrote nothing. openCypher's side-effect spec
+	// tracks ADDITIONS and REMOVALS separately (not net change), which the
+	// counters do.
+	counters *exec.QueryCounters
 
 	// pristine is true from [newWorld] until the scenario's first step ends:
 	// the graph and engine are then exactly what "an empty graph" would build,
@@ -76,20 +214,45 @@ type world struct {
 	pristine bool
 }
 
-// newWorld allocates a fresh world backed by an empty directed graph.
-func newWorld() *world {
-	g := lpg.New[string, float64](adjlist.Config{})
-	return &world{g: g, eng: cypher.NewEngineWithOptions(g, tckEngineOptions()), pristine: true}
+// newWorld allocates a fresh world backed by an empty directed graph on a
+// store and engine configured by cfg.
+func newWorld(cfg *scenarioConfig) *world {
+	w := &world{cfg: cfg, pristine: true}
+	w.g, w.eng, w.opened, w.dir, w.openErr = openScenarioEngine(cfg)
+	return w
 }
 
-// release cancels the last query and drops every reference the world holds, so
-// the scenario's graph and engine can be collected once it ends; godog keeps
-// the step closures, and therefore w itself, until the suite ends.
-func (w *world) release() {
+// closeStore closes the world's paged store, if any, and removes its
+// directory. The open result is closed only after the last result set: the
+// caller cancels the query and closes w.result first.
+func (w *world) closeStore() error {
+	if w.opened == nil {
+		return nil
+	}
+	err := errors.Join(w.opened.CloseCtx(context.Background()), os.RemoveAll(w.dir))
+	w.opened, w.dir = nil, ""
+	if err != nil {
+		return fmt.Errorf("tck: close paged store: %w", err)
+	}
+	return nil
+}
+
+// release cancels the last query, closes the scenario's store and drops every
+// reference the world holds, so the scenario's graph and engine can be
+// collected once it ends; godog keeps the step closures, and therefore w
+// itself, until the suite ends. It returns the store's close error.
+func (w *world) release() error {
 	if w.queryCancel != nil {
 		w.queryCancel()
 	}
+	if w.result != nil {
+		// The scenario's verdict is already decided; the result is closed only
+		// so that the store below closes with no open read.
+		_ = w.result.Close()
+	}
+	err := w.closeStore()
 	*w = world{}
+	return err
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -100,15 +263,24 @@ func (w *world) release() {
 // already holds one, built by [newWorld], and is kept.
 func (w *world) givenAnEmptyGraph(_ context.Context) error {
 	if w.pristine {
-		return nil
+		return w.openErr
 	}
 	if w.queryCancel != nil {
 		w.queryCancel()
 		w.queryCancel = nil
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
-	w.g = g
-	w.eng = cypher.NewEngineWithOptions(g, tckEngineOptions())
+	if w.result != nil {
+		// A result from an earlier step is never read again once the graph is
+		// replaced; it is closed so the old store closes with no open read.
+		_ = w.result.Close()
+	}
+	if err := w.closeStore(); err != nil {
+		return err
+	}
+	w.g, w.eng, w.opened, w.dir, w.openErr = openScenarioEngine(w.cfg)
+	if w.openErr != nil {
+		return w.openErr
+	}
 	w.result = nil
 	w.err = nil
 	w.params = nil
@@ -116,7 +288,7 @@ func (w *world) givenAnEmptyGraph(_ context.Context) error {
 }
 
 // givenAnyGraph is a no-op — the existing graph (empty by default) is used.
-func (w *world) givenAnyGraph(_ context.Context) error { return nil }
+func (w *world) givenAnyGraph(_ context.Context) error { return w.openErr }
 
 // givenBinaryTree1 builds the canonical openCypher TCK binary-tree-1 graph.
 // 13 nodes (a:A + b1..b4:X + c11..c42:X), edges :KNOWS / :FOLLOWS / :FRIEND.
@@ -406,6 +578,9 @@ func topLevelColonIdx(s string) int {
 // idempotent: TCK backgrounds sometimes declare the same procedure on
 // multiple Given/And lines.
 func (w *world) thereExistsAProcedure(_ context.Context, sig string, table *godog.Table) error {
+	if w.openErr != nil {
+		return w.openErr
+	}
 	parsed, err := parseProcedureSignature(sig)
 	if err != nil {
 		return fmt.Errorf("there exists a procedure: %w", err)
@@ -434,6 +609,9 @@ func (w *world) thereExistsAProcedure(_ context.Context, sig string, table *godo
 // Panics from the engine are recovered and returned as errors so that the
 // godog scenario fails gracefully.
 func (w *world) runSetup(ctx context.Context, query string) (retErr error) {
+	if w.openErr != nil {
+		return w.openErr
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			retErr = fmt.Errorf("setup panic: %v", r)
@@ -451,13 +629,4 @@ func (w *world) runSetup(ctx context.Context, query string) (retErr error) {
 		return fmt.Errorf("setup query iteration: %w", err)
 	}
 	return res.Close()
-}
-
-// snapshotCounts records the current node and relationship counts and the
-// per-direction side-effect counters before the test query runs so the
-// comparator can verify ADD-vs-REMOVE counts independently.
-func (w *world) snapshotCounts() {
-	w.nodesBefore = int64(w.g.LiveOrder())
-	w.relsBefore = int64(w.g.AdjList().Size())
-	w.nodesAddedBefore, w.nodesRemovedBefore, w.edgesAddedBefore, w.edgesRemovedBefore = w.g.SideEffectCounters()
 }

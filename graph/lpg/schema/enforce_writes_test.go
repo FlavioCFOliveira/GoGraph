@@ -4,9 +4,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/schema"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestSchema_EnforceWrites verifies that a Graph with an installed SchemaValidator
@@ -15,7 +15,7 @@ import (
 func TestSchema_EnforceWrites(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[int, int64](adjlist.Config{})
+	g := lpgtest.IntInt64(t)
 
 	// Add nodes up-front; each subtest uses its own node ID to avoid
 	// shared-state races between parallel subtests.
@@ -31,7 +31,7 @@ func TestSchema_EnforceWrites(t *testing.T) {
 		t.Fatalf("pre-validator SetNodeProperty: %v", err)
 	}
 
-	s := schema.New(g.Registry(), g.PropertyKeys())
+	s := schema.New(nil, nil)
 	if _, err := s.RegisterProperty("age", lpg.PropInt64); err != nil {
 		t.Fatalf("RegisterProperty: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestSchema_EnforceWrites(t *testing.T) {
 func TestSchema_EnforceEdgeWrites(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[int, int64](adjlist.Config{})
+	g := lpgtest.IntInt64(t)
 	// Add three independent edges, each used by a separate subtest.
 	for _, e := range [][2]int{{1, 2}, {3, 4}, {5, 6}} {
 		if err := g.AddEdge(e[0], e[1], 0); err != nil {
@@ -125,7 +125,7 @@ func TestSchema_EnforceEdgeWrites(t *testing.T) {
 		}
 	}
 
-	s := schema.New(g.Registry(), g.PropertyKeys())
+	s := schema.New(nil, nil)
 	if _, err := s.RegisterProperty("weight", lpg.PropFloat64); err != nil {
 		t.Fatalf("RegisterProperty: %v", err)
 	}

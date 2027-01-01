@@ -15,10 +15,8 @@ package cypher
 //     ParallelScanThreshold (DefaultParallelScanThreshold = 50 000).
 //
 // Neither condition has anything to do with whether the read is correct —
-// exactness is enforced one layer down by lpg.Graph.LabelCountExact, which is
-// exact-or-nothing, with exec.LabelCountScan falling back to the cardinality of
-// LabelBitmapAsOf under this query's pinned snapshot, the same snapshot-aware
-// source exec.NodeByLabelScan reads. Nor has either anything to do with whether
+// exactness is enforced one layer down, by the count at this query's pinned
+// snapshot, the one exec.NodeByLabelScan reads. Nor has either anything to do with whether
 // the read is worth doing: LabelCountScan spawns no worker at all.
 //
 // Every test below FAILS on the pre-#2654 build. That was verified, not assumed:
@@ -34,8 +32,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // The two physical plans a bare labelled count can compile to. Pinning the exact
@@ -43,7 +41,9 @@ import (
 // substring match. Kept in step with the same constants in
 // bench/audit352/labelcount_gate_ab_test.go.
 const (
-	lcPlanPushdown = "Project\n└─ LabelCountScan"
+	// The paged engine renders the constant-time labelled count as
+	// PagedNodeCount: the durable N(label) counter at the statement's snapshot.
+	lcPlanPushdown = "Project\n└─ PagedNodeCount"
 	// The serial CONTROL plan for `MATCH (p:Item) RETURN count(p) AS c`. Since rmp
 	// #2657 the control is exec.CountRows rather than
 	// GlobalAggregateAdapter/EagerAggregation/ColumnarProject: count(<bare
@@ -58,13 +58,23 @@ const (
 		"   └─ NodeByLabelScan [Item]"
 )
 
+// lcThreshold is the ParallelScanThreshold of the size-boundary tests. The deleted gate
+// read the option, so the boundary does not need the 50 000 nodes of the default, which
+// take two minutes to write under -race (rmp #3623).
+const lcThreshold = 1000
+
+// lcThresholdEngines is [labelCountEngines] with that threshold.
+func lcThresholdEngines(g *lpg.Graph[string, float64]) (on, off *Engine) {
+	opts := EngineOptions{ParallelScanThreshold: lcThreshold}
+	return NewEngineWithOptions(g, opts), withoutLabelCountPushdown(NewEngineWithOptions(g, opts))
+}
+
 // buildLeanLabelGraph creates total nodes carrying `label`, with no properties
 // and no edges — the shape a bare labelled count actually reads. It is the cheap
-// fixture for the size-boundary tests, which need tens of thousands of nodes and
-// nothing else about them.
+// fixture for the size-boundary tests, which need nothing else about the nodes.
 func buildLeanLabelGraph(t *testing.T, total int, label string) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range total {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -81,21 +91,15 @@ func buildLeanLabelGraph(t *testing.T, total int, label string) *lpg.Graph[strin
 // #2654: a bare labelled count engages the pushdown at every size, and returns
 // the value the serial control returns.
 //
-// 50 000 is not an arbitrary third size: DefaultParallelScanThreshold is 50 000
-// and the deleted gate was STRICT (>), so a graph of exactly 50 000 live nodes is
-// the largest graph the old build refused — the boundary case, and the one where
-// the measured cost of refusing was greatest (929x time, 220x bytes, 1 718x
-// allocations).
+// The third size is not arbitrary: the deleted gate was STRICT (>), so a graph of exactly
+// ParallelScanThreshold live nodes is the largest graph the old build refused — the
+// boundary case, and, at the default of 50 000, the one where the measured cost of
+// refusing was greatest (929x time, 220x bytes, 1 718x allocations).
 func TestLabelCount_EngagesBelowAndAtThreshold(t *testing.T) {
-	if DefaultParallelScanThreshold != 50_000 {
-		t.Fatalf("DefaultParallelScanThreshold = %d, want 50000: this test's 50 000-node "+
-			"case is the strict-> boundary of the DELETED gate and stops being the "+
-			"boundary if the constant moves", DefaultParallelScanThreshold)
-	}
-	for _, n := range []int{1_000, 10_000, 50_000} {
+	for _, n := range []int{20, 200, lcThreshold} {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			g := buildLeanLabelGraph(t, n, "Item")
-			on, off := labelCountEngines(g)
+			on, off := lcThresholdEngines(g)
 			want := fmt.Sprintf("c=%d", n)
 
 			for _, q := range []string{
@@ -201,9 +205,10 @@ func TestLabelCount_DisableParallelScanKeepsConstantTimeCount(t *testing.T) {
 // plan LabelCountScan, and the assertion on the ratio keeps the test's purpose
 // legible: it is about which cardinality is read, not merely about two plans.
 func TestLabelCount_LabelCardinalityNotGraphOrder(t *testing.T) {
+	t.Parallel()
 	// Tiny label inside a large graph: what the old gate ADMITTED.
-	big := lpg.New[string, float64](adjlist.Config{})
-	const bigOrder, rareN = 60_000, 100
+	big := lpgtest.StringFloat64(t)
+	const bigOrder, rareN = lcThreshold + lcThreshold/5, 2
 	for i := range bigOrder {
 		k := fmt.Sprintf("b%d", i)
 		if err := big.AddNode(k); err != nil {
@@ -217,12 +222,12 @@ func TestLabelCount_LabelCardinalityNotGraphOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	bigOn := NewEngineWithOptions(big, EngineOptions{})
+	bigOn, _ := lcThresholdEngines(big)
 
 	// Whole graph labelled, exactly at the threshold: what the old gate REFUSED.
-	const denseN = 50_000
+	const denseN = lcThreshold
 	dense := buildLeanLabelGraph(t, denseN, "Item")
-	denseOn, denseOff := labelCountEngines(dense)
+	denseOn, denseOff := lcThresholdEngines(dense)
 
 	rarePlan, err := bigOn.Explain(`MATCH (n:Rare) RETURN count(n) AS c`, nil)
 	if err != nil {
@@ -311,18 +316,11 @@ func autocommitLC(t *testing.T, e *Engine, query string) {
 
 // TestLabelCount_ReadTxPinsPushedDownCount is acceptance criteria 4 and 5 of rmp
 // #2654 together: inside Engine.BeginReadTx the pushed-down labelled count keeps
-// answering the PINNED number while other transactions commit outside it, and it
-// does so through the bitmap fallback because the exact path declines.
-//
-// The two halves are inseparable, and the oracle is the same fact in both
-// directions. Once a commit lands after the read transaction's instant, MVCC
-// history is live, so lpg.Graph.LabelCountExact DECLINES for the pinned snapshot
-// — asserted directly below — and exec.LabelCountScan must fall back to
-// ResolveLabelBitmap, i.e. to LabelBitmapAsOf under that same snapshot. The raw
-// index cardinality is a DIFFERENT number by then (203 after the inserts, and the
-// deferred-removal count after the deletes), so a pushdown that read the raw
-// count instead of the fallback fails this test with a wrong answer rather than
-// merely a different plan.
+// answering the PINNED number while other transactions commit outside it. A
+// pushdown that read the current count instead of the snapshot's fails this test
+// with a wrong answer rather than merely a different plan. (The in-memory
+// engine's exact-count decline this test once asserted as its premise was
+// deleted with that engine, D642.)
 //
 // The count is also compared against a serial control transaction opened at the
 // same point, so the assertion is differential and not merely absolute.
@@ -333,15 +331,6 @@ func autocommitLC(t *testing.T, e *Engine, query string) {
 // test deliberately exercises a different store — the snapshot-aware node label
 // index — and must not be read as covering the other one.
 func TestLabelCount_ReadTxPinsPushedDownCount(t *testing.T) {
-	itemLID := func(g *lpg.Graph[string, float64]) lpg.LabelID {
-		t.Helper()
-		lid, ok := g.Registry().Lookup("Item")
-		if !ok {
-			t.Fatal(`label "Item" is not interned; the fixture never labelled anything`)
-		}
-		return lid
-	}
-
 	t.Run("outside-insert", func(t *testing.T) {
 		g := buildLabelCountGraph(t, 200)
 		on := NewEngineWithOptions(g, EngineOptions{})
@@ -373,22 +362,6 @@ func TestLabelCount_ReadTxPinsPushedDownCount(t *testing.T) {
 		// both read transactions are open.
 		for i := range 3 {
 			autocommitLC(t, on, fmt.Sprintf("CREATE (:Item {v: %d})", 1000+i))
-		}
-
-		// The exact path must now decline for the pinned snapshot — this is what
-		// makes the assertion below a test of the FALLBACK and not of the exact
-		// read that happened to be available at the first statement.
-		if _, exact := g.LabelCountExact(itemLID(g), onTx.view.snap); exact {
-			t.Fatal("lpg.Graph.LabelCountExact still reports an EXACT count for the pinned " +
-				"snapshot after three outside commits: the premise of this test is gone and " +
-				"the bitmap fallback is no longer the path under test")
-		}
-		// And the raw index now holds a different number, so reading it instead of
-		// the snapshot-filtered bitmap is observable rather than benign.
-		if raw, exact := g.LabelCountExact(itemLID(g), nil); exact && raw == 200 {
-			t.Fatal("the raw label index still says 200 after three commits: the outside " +
-				"writes did not land, so this test cannot distinguish the pinned answer " +
-				"from the current one")
 		}
 
 		got, pushed = countItemsInTx(t, onTx)
@@ -443,11 +416,6 @@ func TestLabelCount_ReadTxPinsPushedDownCount(t *testing.T) {
 		// the removal is deferred while a reader can still reach the node, so the
 		// index over-reports for the current value and under-reports nothing.
 		autocommitLC(t, on, `MATCH (p:Item) WHERE p.v < 50 DETACH DELETE p`)
-
-		if _, exact := g.LabelCountExact(itemLID(g), onTx.view.snap); exact {
-			t.Fatal("LabelCountExact still reports an EXACT count for the pinned snapshot " +
-				"after 50 outside deletes: the bitmap fallback is not the path under test")
-		}
 
 		got, pushed := countItemsInTx(t, onTx)
 		if !pushed {

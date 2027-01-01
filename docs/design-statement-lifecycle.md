@@ -1,5 +1,12 @@
 # Statement lifecycle: result-lifetime snapshots and batched transactions
 
+> **Current state (sprint 382, 2026-12-16).** Two mechanisms named below were
+> deleted with the in-memory engine in `821f116a`: the retention budget setter
+> `SetMVCCRetentionBudget` (the paged engine bounds retained undo with its own
+> retention budget, `paged.Options.UndoRetentionBytes`, and revokes readers
+> opened with `lpg.Graph.BeginReadRevocable`), and `txn.Tx.CommitWALOnly` (a
+> statement now commits through its storage transaction).
+
 **rmp #3224 (spike) and #3201 · sprint 376 · 2026-12-03 · status: APPROVED (D1–D10 as recommended); steps 1 and 2 implemented, see Part D**
 
 Audited at HEAD `e18f4ecb`. Every `file:line` below was read at that commit.
@@ -52,7 +59,7 @@ statement's read snapshot and transactions — and the single mechanism both use
 | The statement is drained before return and validated once | `r.materialize()` `api.go:3015`; `CheckSnapshot` `api.go:3022` |
 | A revocable reader must validate after the reads it uses | `graph/lpg/mvcc_retention.go:203-225`, `CheckSnapshot` `:246` |
 | A plain reader is never revoked and escapes the budget | `mvcc_retention.go:30-34`; `BeginRead` doc `graph/lpg/snapshot.go:289-304` |
-| The horizon has 1024 slots; past them reclamation suspends and nobody can be revoked | `graph/mvcc/horizon.go:99,104-108`; `RevokeSuspended` `mvcc_retention.go:194` |
+| The horizon had 1024 slots; past them reclamation suspended and nobody could be revoked (since rmp #3959 every reader has a slot) | `graph/mvcc/horizon.go:99,104-108`; `RevokeSuspended` `mvcc_retention.go:194` |
 | Bolt accepts 1024 connections by default | `bolt/server/serve.go:30` |
 | `Result.Close` is idempotent (CAS) and a finalizer counts leaks | `api.go:7722`, `finalizeResult` `:7851` |
 | Parallel operators join every worker on the first `Next`; `Close` cancels and joins | `cypher/exec/parallel_scan_project.go:884,1025-1029` |
@@ -379,7 +386,6 @@ failure — the semantics Neo4j defines for implicit transactions (sources in
 `runInTransactions`, owned by the statement lifecycle (Part C):
 
 ```
-schema gate: WeakLockCtxAuto(ctx)                 -- held for the statement (D8)
 outer snapshot S0 := BeginReadRevocable()         -- owned by stmtLife
 outer operator tree built at S0
 lsess := statement-scoped lpg.Session (or the caller's Session)
@@ -394,10 +400,11 @@ for k := 1; ; k++ {
         materialise inner rows (returning body) into the statement's output
         commitUnderBarrier()                       -- conflict, NOT NULL, fsync, index, publish
     })
+                                                   -- the schema gate is held weakly inside the batch (D8)
     on failure: rollbackUnderBarrier() ran for batch k; return InTransactionsError{Batch:k, Committed:k-1}
     hook: batch k committed (test seam; crash point)
 }
-EndRead(S0); release schema gate
+EndRead(S0)
 ```
 
 * **Reuse, not a new commit path.** Each batch is today's autocommit write
@@ -451,8 +458,8 @@ semantics Neo4j defines. The contract is stated in the godoc and in
 statement: serialization conflict, NOT NULL and property-type checks on touched
 nodes, UNIQUE reservations (`conTxn`), index-buffer and count-store commit
 (`api.go:7468-7580`). Each committed batch leaves the graph satisfying every
-declared invariant; the catalog cannot change between batches while the schema
-gate is held (D8).
+declared invariant; the catalog can change between two batches, and each batch
+is built, run and checked against the catalog of its own instant (D8).
 
 **Isolation.** The outer query reads at S0, a revocable snapshot validated after
 each batch's inputs are read (B.2.2), so every outer row is exact at S0 (Part A
@@ -636,8 +643,11 @@ Each is numbered for reference; one is to be answered at a time.
   outer re-reading rows the body created.
 * **D8 — Schema gate during a batched statement.** a) Hold it weakly for the
   whole statement (DDL waits, bounded by its own context). b) Take it per batch
-  and re-validate the plan's catalog version before each batch. **Recommended:
-  a)** — today's per-statement rule, no plan revalidation machinery.
+  and re-validate the plan's catalog version before each batch. a) was built
+  first. **Replaced by b) in rmp #4011**, without revalidation: a batch waits for
+  a write-admission slot, and a wait that holds the gate closes a cycle with
+  `DROP INDEX` and the slot holders. The logical plan is made before the gate is
+  taken in every write, and each batch builds its own physical plan under it.
 * **D9 — Bolt codes.** Refusal in `BEGIN`: a) `Neo.ClientError.Statement.SemanticError`;
   b) `Neo.ClientError.Transaction.ForbiddenDueToTransactionType`. Batch failure:
   a) the cause's code, except a transient cause becomes
@@ -765,7 +775,9 @@ Steps 3 and #1826 are implemented; #1825 is not (D.6).
    panic now ends the exchange with `RUN SUCCESS` then `PULL FAILURE
    Neo.DatabaseError.General.UnknownError`, where it used to fail the `RUN`. It
    is the one change in Bolt message order outside D5 and the revocation case
-   A.2.3 already names.
+   A.2.3 already names. On every path, streamed or not, a recovered panic closes
+   the operator tree before the snapshot or the transaction of the statement ends
+   (rmp #4016); a second panic, raised by the closing, is dropped.
 6. **`RowAt` on a streamed Result panics for any row but the current one**,
    as it already panics for an index out of range (D2).
 
@@ -868,6 +880,14 @@ leaf keeps them after its walk. The mid-walk abandonment has nothing to abandon
 in this mode: no id is collected up front. The leaf's fleet-wide result budget is not applied in this mode:
 consumed in order, a per-worker stop would end the stream short of the cap. The
 streamed Result enforces the caps row by row.
+
+Since rmp #4136 every `ParallelScanProject` the engine plans runs in this mode, streamed or
+not. The result budget of the other mode ended the leaf at the first rows, which an
+operator above it took for all of them. Under a limit of memory the window has an account of
+its own (`WithWindowMemory`): a worker waits for the consumer when the window holds half of it,
+but never the worker of the morsel the consumer asks for, so one can always go on. When the
+account refuses more, the scan ends its workers and runs the remaining morsels, the refused one
+first, on the goroutine of the consumer (`WithSerialFallback`).
 
 Fixed on the way: a PULL n (or DISCARD n) whose peek at row n+1 met an error
 answered SUCCESS `has_more: false` and lost the error; a streamed result makes

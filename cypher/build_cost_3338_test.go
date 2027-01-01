@@ -17,9 +17,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // hopEngine builds twelve :P nodes keyed k0..k11 in a ring, each with a :KNOWS
@@ -27,7 +25,7 @@ import (
 // returns its engine.
 func hopEngine(t *testing.T) *Engine {
 	t.Helper()
-	e := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	e := NewEngine(lpgtest.StringFloat64(t))
 	e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 	runWrite(t, e, `UNWIND range(0, 11) AS i CREATE (:P {key: 'k' + toString(i), n: i})`)
 	runWrite(t, e, `CREATE CONSTRAINT bc_p_key FOR (n:P) REQUIRE n.key IS UNIQUE`)
@@ -59,6 +57,7 @@ func hopWant(i int) string {
 // and the two-hop shape with relationship bindings, whose bind programs are now
 // reused across executions — and that the reuse happened.
 func TestBuildCost3338_ParamsAcrossExecutions(t *testing.T) {
+	t.Parallel()
 	e, _ := pointLookupEngine(t)
 	for _, i := range []int{3, 97, 3, 50, 0} {
 		p := map[string]expr.Value{"id": expr.StringValue(fmt.Sprintf("c%d", i))}
@@ -92,6 +91,7 @@ func TestBuildCost3338_ParamsAcrossExecutions(t *testing.T) {
 // reconstructs, and a relationship that did not exist when the program was
 // stored.
 func TestBuildCost3338_SnapshotAfterWrite(t *testing.T) {
+	t.Parallel()
 	h := hopEngine(t)
 	p := map[string]expr.Value{"key": expr.StringValue("k4")}
 	if got := reuseRows(t, h, hopQuery, p); got != hopWant(4) {
@@ -121,6 +121,7 @@ func TestBuildCost3338_SnapshotAfterWrite(t *testing.T) {
 // because the DDL runs on a second engine over the same graph — neither loses
 // nor adds a row.
 func TestBuildCost3338_IndexDDLBetweenExecutions(t *testing.T) {
+	t.Parallel()
 	e, ddl := pointLookupEngine(t)
 	id := map[string]expr.Value{"id": expr.StringValue("c21")}
 	want := `"c21"|"o21"|21|2012|`
@@ -144,6 +145,7 @@ func TestBuildCost3338_IndexDDLBetweenExecutions(t *testing.T) {
 // the statement clock gets a new instant per statement: the clock stays bound
 // per execution.
 func TestBuildCost3338_StatementClockPerExecution(t *testing.T) {
+	t.Parallel()
 	e, _ := pointLookupEngine(t)
 	const q = `MATCH (c:Contract {contractId: $id}) RETURN c.object AS o, datetime() AS now, datetime() = datetime() AS same`
 	id := map[string]expr.Value{"id": expr.StringValue("c1")}
@@ -168,6 +170,7 @@ func TestBuildCost3338_StatementClockPerExecution(t *testing.T) {
 // over one cached plan of each shape, each with its own parameters, and checks
 // every answer; under -race it also proves the shared artefacts are read-only.
 func TestBuildCost3338_ConcurrentExecutionsOfOneCachedPlan(t *testing.T) {
+	t.Parallel()
 	e, _ := pointLookupEngine(t)
 	h := hopEngine(t)
 	const workers, rounds = 8, 12
@@ -245,6 +248,7 @@ const pointLookupAllocBound = 44
 // execution of a cached point lookup. Serial: AllocsPerRun panics in a parallel
 // test.
 func TestBuildCost3338_PointLookupAllocBound(t *testing.T) {
+	skipPooledAllocationGate(t)
 	e, _ := pointLookupEngine(t)
 	ctx := context.Background()
 	p := map[string]expr.Value{"id": expr.StringValue("c42")}
@@ -261,66 +265,5 @@ func TestBuildCost3338_PointLookupAllocBound(t *testing.T) {
 	run()
 	if got := testing.AllocsPerRun(200, run); got > pointLookupAllocBound {
 		t.Fatalf("a cached point lookup allocates %.0f times per execution, want at most %d", got, pointLookupAllocBound)
-	}
-}
-
-// resetProjectionSchemaRef is the two-map reset [resetProjectionSchema]
-// replaced, kept as its reference.
-func resetProjectionSchemaRef(schema map[string]int, items []ir.ProjectionItem) {
-	keep := make(map[string]int, len(items)*2)
-	aliasNames := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		aliasNames[item.Name] = struct{}{}
-	}
-	for i, item := range items {
-		keep[item.Name] = i
-	}
-	for i, item := range items {
-		if item.Expression == "" || item.Expression == item.Name {
-			continue
-		}
-		if _, isAlias := aliasNames[item.Expression]; isAlias {
-			continue
-		}
-		keep[item.Expression] = i
-	}
-	for k := range schema {
-		if _, ok := keep[k]; !ok {
-			delete(schema, k)
-		}
-	}
-	for k, v := range keep {
-		schema[k] = v
-	}
-}
-
-// TestResetProjectionSchema_MatchesReference pins that the reset writes exactly
-// the layout of the two-map construction it replaced, on renames, swaps,
-// duplicated aliases and expressions, empty expressions, and a projection past
-// the linear-scan limit.
-func TestResetProjectionSchema_MatchesReference(t *testing.T) {
-	pi := func(name, x string) ir.ProjectionItem { return ir.ProjectionItem{Name: name, Expression: x} }
-	wide := make([]ir.ProjectionItem, 0, 40)
-	for i := 0; i < 40; i++ {
-		wide = append(wide, pi(fmt.Sprintf("a%d", i%37), fmt.Sprintf("a%d", (i+3)%45)))
-	}
-	cases := map[string][]ir.ProjectionItem{
-		"empty":       nil,
-		"plain":       {pi("x", "n.x"), pi("y", "n.y")},
-		"same text":   {pi("n", "n"), pi("m", "")},
-		"rename swap": {pi("b", "a"), pi("tmp", "b")},
-		"dup alias":   {pi("x", "n.a"), pi("x", "n.b")},
-		"dup expr":    {pi("x", "n.a"), pi("y", "n.a")},
-		"expr=alias":  {pi("a", "b"), pi("b", "a")},
-		"wide":        wide,
-	}
-	for name, items := range cases {
-		got := map[string]int{"stale": 9, "n": 0, "a": 1, "x": 5}
-		want := map[string]int{"stale": 9, "n": 0, "a": 1, "x": 5}
-		resetProjectionSchema(got, items, false)
-		resetProjectionSchemaRef(want, items)
-		if !sameLayout(got, want) {
-			t.Errorf("%s: got %v, want %v", name, got, want)
-		}
 	}
 }

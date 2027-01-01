@@ -3,6 +3,8 @@ package cypher
 import (
 	"sync"
 	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 )
 
 // layoutMemoMaxEntries bounds each site map of a [layoutMemo]. A cached plan
@@ -30,7 +32,7 @@ const layoutMemoMaxEntries = 256
 // [Engine.buildReadPhysical]); content equality is what makes it exact.
 //
 // The one observable difference is the ORDER of names that share a column in
-// the walk (secondary expression keys): [newSchemaWalk] sorts by column with an
+// the walk (a named path and its first node): [newSchemaWalk] sorts by column with an
 // unstable sort over map iteration order, so that order was already arbitrary
 // per build; a cached walk fixes one of the orders a fresh build could produce.
 //
@@ -44,8 +46,7 @@ const layoutMemoMaxEntries = 256
 // per-row binding ladder). Executions therefore share only read-only state.
 type layoutMemo struct {
 	filter    sync.Map // ast.Expression (pointer) -> *rowSchema
-	projInput sync.Map // *ir.ProjectionItem -> *rowSchema (cols only is read)
-	projGen   sync.Map // *ir.ProjectionItem -> *rowSchema
+	projInput sync.Map // *ir.ProjectionItem -> *rowSchema
 
 	// programs holds the resolved binding programs of the entry's row-binding
 	// sites (rmp #3098): site key (a predicate or projection-item pointer) ->
@@ -57,10 +58,18 @@ type layoutMemo struct {
 	// -> *fusionUnionEntry. See [buildOpts.fusionUnion].
 	fusion sync.Map
 
+	// bodyNames and idCarriers hold what the build reads from a part of the plan and
+	// that no execution changes (rmp #3381), keyed by that part: the [bodyNames] of a
+	// body and the id carriers of a plan ([buildOpts.idCarriersOf]). See [planFact];
+	// planFactsEntries counts the entries of both.
+	bodyNames        sync.Map
+	idCarriers       sync.Map
+	planFactsEntries atomic.Int64
+
 	entries       atomic.Int64
 	progEntries   atomic.Int64
 	fusionEntries atomic.Int64
-	// counting enables the five counters below. They exist only so a test can
+	// counting enables the seven counters below. They exist only so a test can
 	// prove the memo is consulted, so production never writes them: a shared
 	// atomic add on every execution of a cached plan is a cross-core cache-line
 	// write (rmp #3363). Set from [Engine.countMemoHitsForTest] before the entry
@@ -72,6 +81,10 @@ type layoutMemo struct {
 	// did not; progHits and progMisses do the same for programs.
 	hits, misses         atomic.Int64
 	progHits, progMisses atomic.Int64
+	// progProofs counts the full comparisons of a stored program with what the
+	// execution would resolve ([bindProgram.reusableFor]), and factMisses the plan
+	// facts derived by a walk of the plan.
+	progProofs, factMisses atomic.Int64
 
 	// bindPlanHint is the most [rowBindPlan]s one execution of the entry has made,
 	// at most [bindPlanHintMax] (rmp #3345). A build reads it once and carves its
@@ -205,20 +218,41 @@ func (b *buildOpts) filterRowSchema(pred any, schema map[string]int) rowSchema {
 	return b.layoutMemo.rowSchemaAt(&b.layoutMemo.filter, pred, schema)
 }
 
-// projInputSchema is the read-only copy of a Projection's input schema; key is
-// the projection's first item.
-func (b *buildOpts) projInputSchema(key any, schema map[string]int) map[string]int {
+// projInputSchema is the read-only snapshot of a Projection's input schema; key is
+// the projection's first item. Its walk is nil when no memo answers: only the items
+// of the general path need one, and [rowSchema.withWalk] makes it then.
+func (b *buildOpts) projInputSchema(key any, schema map[string]int) rowSchema {
 	if b == nil || b.layoutMemo == nil {
-		return copySchema(schema)
+		return rowSchema{cols: copySchema(schema)}
 	}
-	return b.layoutMemo.rowSchemaAt(&b.layoutMemo.projInput, key, schema).cols
+	return b.layoutMemo.rowSchemaAt(&b.layoutMemo.projInput, key, schema)
 }
 
-// projGeneralRowSchema is the [rowSchema] a Projection's general-path items bind
-// against; key is the projection's first item.
-func (b *buildOpts) projGeneralRowSchema(key any, schema map[string]int) rowSchema {
-	if b == nil || b.layoutMemo == nil {
-		return newRowSchema(copySchema(schema))
+// withWalk returns rs with its column walk, made from cols when rs has none.
+func (rs rowSchema) withWalk() rowSchema {
+	if rs.walk != nil {
+		return rs
 	}
-	return b.layoutMemo.rowSchemaAt(&b.layoutMemo.projGen, key, schema)
+	return newRowSchema(rs.cols)
+}
+
+// planFact returns derive(part), from facts, a map of lm, when an earlier execution
+// stored it there (rmp #3381). derive must depend on nothing but the cached plan, and its
+// result is shared by every execution, so nothing may change it. A full memo derives
+// afresh.
+func planFact[T any](lm *layoutMemo, facts *sync.Map, part ir.LogicalPlan, derive func(ir.LogicalPlan) T) T {
+	if v, ok := facts.Load(part); ok {
+		//nolint:forcetypeassert // each map holds one type of fact
+		return v.(T)
+	}
+	if lm.counting {
+		lm.factMisses.Add(1)
+	}
+	fact := derive(part)
+	if lm.planFactsEntries.Load() < layoutMemoMaxEntries {
+		if _, loaded := facts.LoadOrStore(part, fact); !loaded {
+			lm.planFactsEntries.Add(1)
+		}
+	}
+	return fact
 }

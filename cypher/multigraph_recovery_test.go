@@ -16,88 +16,22 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
-	"path/filepath"
 	"sort"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
-func mgRecOpts() recovery.Options[string, float64] {
-	return recovery.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-}
-
-func mgStoreOpts() txn.Options[string, float64] {
-	return txn.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-}
-
-// mgWriteCycle reopens dir, runs each query, commits, then persists. When
-// snap is true it writes a full snapshot and truncates the WAL; otherwise it
-// only fsyncs the WAL (pure WAL-replay recovery on the next open).
 func mgWriteCycle(t *testing.T, dir string, snap bool, queries ...string) {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, mgRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	store := txn.NewStoreWithOptions[string, float64](res.Graph, w, mgStoreOpts())
-	eng := cypher.NewEngineWithStore(store)
-	for _, q := range queries {
-		r, err := eng.RunInTxAny(context.Background(), q, nil)
-		if err != nil {
-			w.Close()
-			t.Fatalf("RunInTx(%q): %v", q, err)
-		}
-		for r.Next() { // drain to run the write to completion
-		}
-		if rerr := r.Err(); rerr != nil {
-			_ = r.Close()
-			w.Close()
-			t.Fatalf("result err (%q): %v", q, rerr)
-		}
-		if err := r.Close(); err != nil {
-			w.Close()
-			t.Fatalf("Close(%q): %v", q, err)
-		}
-	}
-	if snap {
-		if err := checkpointTestStore(dir, res.Graph, w, nil); err != nil {
-			w.Close()
-			t.Fatalf("checkpoint: %v", err)
-		}
-	}
-	if err := w.Sync(); err != nil {
-		w.Close()
-		t.Fatalf("Sync: %v", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("wal.Close: %v", err)
-	}
+	bhWriteCycle(t, dir, snap, queries...)
 }
 
-// mgReadTypes reopens dir and returns the sorted relationship types between
-// the (key:'x') -> (key:'y') ordered pair.
 func mgReadTypes(t *testing.T, dir string) []string {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, mgRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open(read): %v", err)
-	}
-	r, err := cypher.NewEngine(res.Graph).RunAny(context.Background(),
+	_, eng, closeStore := portIOpenDir(t, dir)
+	defer closeStore()
+	r, err := eng.RunAny(context.Background(),
 		`MATCH (:N {key:'x'})-[r]->(:N {key:'y'}) RETURN type(r) AS t`, nil)
 	if err != nil {
 		t.Fatalf("read types: %v", err)

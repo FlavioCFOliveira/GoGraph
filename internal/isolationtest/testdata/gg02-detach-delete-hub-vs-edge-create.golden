@@ -15,7 +15,7 @@ step s1c: COMMIT
 step s2e: MATCH (x:N {name:'x'}), (h:N {name:'hub'}) CREATE (x)-[:R {id:4}]->(h) RETURN count(*) AS created
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final rels: MATCH ()-[r:R]->() RETURN count(r) AS rels
 rels
 ----
@@ -49,7 +49,7 @@ step s2e: MATCH (x:N {name:'x'}), (h:N {name:'hub'}) CREATE (x)-[:R {id:4}]->(h)
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final rels: MATCH ()-[r:R]->() RETURN count(r) AS rels
 rels
 ----
@@ -82,7 +82,7 @@ deleted
 step s2e: MATCH (x:N {name:'x'}), (h:N {name:'hub'}) CREATE (x)-[:R {id:4}]->(h) RETURN count(*) AS created
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final rels: MATCH ()-[r:R]->() RETURN count(r) AS rels
 rels
@@ -114,12 +114,9 @@ created
 1      
 (1 row)
 step s1d: MATCH (h:N {name:'hub'}) DETACH DELETE h RETURN count(*) AS deleted
-deleted
--------
-1      
-(1 row)
-step s1c: COMMIT
 ERROR: serialization conflict
+step s1c: COMMIT
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final rels: MATCH ()-[r:R]->() RETURN count(r) AS rels
 rels
@@ -156,13 +153,10 @@ created
 1      
 (1 row)
 step s1d: MATCH (h:N {name:'hub'}) DETACH DELETE h RETURN count(*) AS deleted
-deleted
--------
-1      
-(1 row)
+ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: serialization conflict
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final rels: MATCH ()-[r:R]->() RETURN count(r) AS rels
 rels
 ----
@@ -199,12 +193,9 @@ created
 (1 row)
 step s2c: COMMIT
 step s1d: MATCH (h:N {name:'hub'}) DETACH DELETE h RETURN count(*) AS deleted
-deleted
--------
-1      
-(1 row)
-step s1c: COMMIT
 ERROR: serialization conflict
+step s1c: COMMIT
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final rels: MATCH ()-[r:R]->() RETURN count(r) AS rels
 rels
 ----

@@ -132,8 +132,8 @@ func TestDynamicChunkPutValueNull(t *testing.T) {
 
 func TestDynamicChunkRowByteEstimate(t *testing.T) {
 	c := NewDynamicChunk(8, 4)
-	c.PutInt64(0, 1)                                    // fixed-width → overhead
-	c.PutString(1, "abcd")                              // overhead + 4
+	c.PutInt64(0, 1)                                    // expr.HeapSize
+	c.PutString(1, "abcd")                              // expr.HeapSize
 	c.PutValue(2, expr.ListValue{expr.IntegerValue(1)}) // boxed → estimateBoxed
 	c.PutNull(3)                                        // null → overhead
 	const overhead = int64(16)
@@ -144,7 +144,7 @@ func TestDynamicChunkRowByteEstimate(t *testing.T) {
 		return overhead
 	}
 	got := c.RowByteEstimate(0, overhead, estimateBoxed)
-	want := overhead + (overhead + 4) + 99 + overhead
+	want := expr.HeapSize(expr.IntegerValue(1)) + expr.HeapSize(expr.StringValue("abcd")) + 99 + overhead
 	if got != want {
 		t.Errorf("RowByteEstimate = %d, want %d", got, want)
 	}

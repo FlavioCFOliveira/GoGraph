@@ -35,6 +35,10 @@
 // the bare family name. Label sets are built once at package initialisation
 // from closed value sets, so an emission allocates nothing and the number of
 // series stays bounded.
+//
+// Periodic publication. A component that counts its events with its own
+// atomics exposes a Publish method; a [Publisher] runs those methods on one
+// owned goroutine every interval and once more on Close (publisher.go).
 package metrics
 
 import (
@@ -94,6 +98,26 @@ func current() Backend {
 	return noopBackend{}
 }
 
+// installed reports whether a backend other than the no-op default is there. One atomic
+// load and a type test.
+func installed() bool {
+	p := backendPtr.Load()
+	if p == nil {
+		return false
+	}
+	_, noop := (*p).(noopBackend)
+	return !noop
+}
+
+// now returns the time for the start of a stopwatch, and the zero time, without a look at
+// the clock, when no backend would receive the duration.
+func now() time.Time {
+	if !installed() {
+		return time.Time{}
+	}
+	return time.Now()
+}
+
 // SetBackend swaps the global metrics sink. Pass nil to restore the
 // no-op default. The function is safe to call from any goroutine at
 // any time; in-flight events on the previous backend complete
@@ -133,8 +157,11 @@ func ObserveLatency(name string, d time.Duration) {
 // returned by value, so the idiomatic `defer metrics.Time("op").Stop()` records
 // no per-call heap allocation: the value lives in the caller's frame and the
 // deferred value-receiver call is open-coded.
+//
+// The clock is read only for a backend: a Stopwatch started while none is installed measures
+// nothing, and its Stop reports nothing, also when a backend has been installed meanwhile.
 type Stopwatch struct {
-	start time.Time
+	start time.Time // zero when no backend was installed at the start
 	name  string
 }
 
@@ -142,22 +169,25 @@ type Stopwatch struct {
 //
 //	defer metrics.Time("search.dijkstra").Stop()
 //
-// On the no-op backend the overhead is two atomic loads + a time.Now pair
-// (~50 ns) and no allocation, payable once per call site.
+// Without a backend it costs one atomic load and reads no clock. It never allocates.
 func Time(name string) Stopwatch {
-	return Stopwatch{name: name, start: time.Now()}
+	return Stopwatch{name: name, start: now()}
 }
 
 // Stop records the time elapsed since the Stopwatch was started, as the latency
-// of its operation on the current backend.
+// of its operation on the current backend. It does nothing when no backend was installed at
+// the start.
 func (s Stopwatch) Stop() {
+	if s.start.IsZero() {
+		return
+	}
 	current().ObserveLatency(s.name, time.Since(s.start))
 }
 
 // LabelledStopwatch is the labelled counterpart of [Stopwatch]: obtain it from
 // [TimeLabelled] and call [LabelledStopwatch.Stop] to record the elapsed time on
 // the series (name, labels). Like Stopwatch it is a value, so a deferred Stop
-// records no heap allocation.
+// records no heap allocation, and like Stopwatch it reads the clock only for a backend.
 type LabelledStopwatch struct {
 	start  time.Time
 	name   string
@@ -167,11 +197,15 @@ type LabelledStopwatch struct {
 // TimeLabelled starts a [LabelledStopwatch] for the labelled series
 // (name, labels).
 func TimeLabelled(name string, labels Labels) LabelledStopwatch {
-	return LabelledStopwatch{name: name, labels: labels, start: time.Now()}
+	return LabelledStopwatch{name: name, labels: labels, start: now()}
 }
 
 // Stop records the time elapsed since the LabelledStopwatch was started on the
-// current backend; see [LabelledBackend] for a backend without label support.
+// current backend; see [LabelledBackend] for a backend without label support. It does nothing
+// when no backend was installed at the start.
 func (s LabelledStopwatch) Stop() {
+	if s.start.IsZero() {
+		return
+	}
 	ObserveLatencyLabelled(s.name, s.labels, time.Since(s.start))
 }

@@ -77,12 +77,12 @@ package exec
 //
 // # Atomicity
 //
-// MergePattern performs no transaction/undo-log bookkeeping of its own — it
-// only calls plain [GraphMutator] methods, each of which records its own
-// inverse on the caller's undo log. Atomicity across the whole created
+// MergePattern performs no transaction or undo bookkeeping of its own — it
+// only calls plain [GraphMutator] methods, each a write of the caller's
+// storage transaction. Atomicity across the whole created
 // pattern (all nodes and relationships appearing together, or not at all)
-// is provided entirely by the standard commit/rollback barrier
-// (Engine.RunInTx / ApplyAtomically), exactly as for [MergeRelationship] and
+// is provided entirely by the statement's storage transaction
+// (Engine.RunInTx), exactly as for [MergeRelationship] and
 // [CreateNode]/[CreateRelationship].
 
 import (
@@ -110,8 +110,10 @@ type mergePatternNode struct {
 	// in a cyclic pattern such as `MERGE (a)-[:R]->(b)-[:R]->(a)`; 0 when the
 	// position introduces its own node (rmp #3209).
 	aliasOf int
-	bound   bool
-	parsed  bool
+	// reads are the positions whose nodes the property map reads.
+	reads  []int
+	bound  bool
+	parsed bool
 }
 
 // mergePatternHop describes one relationship hop connecting chain positions
@@ -136,16 +138,15 @@ type mergePatternHop struct {
 	relProps       []propLiteral
 	relCol         int // -1 if anonymous
 	parsed         bool
-	// relPropsRefsPatternNode is true when this hop's inline property map
-	// references an earlier same-pattern node variable (e.g.
+	// reads are the positions whose nodes the property map reads (e.g.
 	// `(a)-[:R {k: a.id}]->(b)`). Such a hop cannot use the once-per-driving-row
 	// property precomputation (which is evaluated before any position is bound);
 	// it is re-evaluated per binding against a row widened with the bound nodes,
-	// on both the search and create paths (#2024). Left false for the common
+	// on both the search and create paths (#2024). Empty for the common
 	// case, which keeps the precompute fast path intact.
-	relPropsRefsPatternNode bool
-	undirected              bool
-	reversed                bool // true for `<-`: the edge runs position i+1 → position i
+	reads      []int
+	undirected bool
+	reversed   bool // true for `<-`: the edge runs position i+1 → position i
 }
 
 // storageOrder returns the (src, dst) chain-position indices in EDGE-STORAGE
@@ -162,7 +163,7 @@ func (h *mergePatternHop) storageOrder(i int) (srcIdx, dstIdx int) {
 // walking from a chain position's key: forward only for a plain hop,
 // reverse only when reversed, or both when undirected. Shared by
 // [MergePattern.expandCandidates] (neighbour walk) and
-// [MergePattern.hopMultiplicity] (parallel-edge count) so the two stay in
+// [MergePattern.appendHopInstances] (parallel-edge count) so the two stay in
 // lockstep.
 func (h *mergePatternHop) directions() (checkForward, checkReverse bool) {
 	return h.undirected || !h.reversed, h.undirected || h.reversed
@@ -172,6 +173,8 @@ func (h *mergePatternHop) directions() (checkForward, checkReverse bool) {
 // in which at least one node is not already bound. See the package doc
 // above for the full algorithm.
 type MergePattern struct {
+	batch writeBatch // of the ON CREATE and ON MATCH items
+
 	child   Operator
 	mutator GraphMutator
 	ctx     context.Context //nolint:containedctx // stored for per-Next ctx check
@@ -180,7 +183,7 @@ type MergePattern struct {
 	// [MergeActionEvalKey]) to a per-row RHS evaluator for a non-literal
 	// ON CREATE / ON MATCH SET expression targeting any chain node or hop
 	// relationship variable (e.g. `ON MATCH SET n.num = n.num + 1`). nil
-	// when every action's RHS is a literal. See [MergePattern.applyAction].
+	// when every action's RHS is a literal. See [MergePattern.applyItems].
 	onCreateEvals map[string]ValueEvalFn
 	onMatchEvals  map[string]ValueEvalFn
 
@@ -213,6 +216,7 @@ type MergePattern struct {
 	// iteration state, reset per child row
 	matched    []Row
 	createdRow Row
+	mem        rowMemory // of the bindings of a search, then of matched
 	// hopPropsForRow holds each hop's effective inline relationship property set
 	// (literals merged with any non-literal per-row values) computed ONCE per
 	// driving row in [MergePattern.runForRow]. Both the search predicate
@@ -223,6 +227,9 @@ type MergePattern struct {
 	// not re-evaluated once per frontier binding. Indexed by hop position; len
 	// == len(hops) after runForRow computes it.
 	hopPropsForRow [][]propLiteral
+	// nodePropsForRow is the same per node position; an entry whose map reads another
+	// position is nil.
+	nodePropsForRow [][]propLiteral
 	// handleBuf is the reusable buffer [GraphMutator.EdgeHandles] appends a
 	// pair's slot handles to while a hop's instances are enumerated, so the
 	// per-candidate enumeration does not allocate once it has grown. It starts
@@ -231,6 +238,7 @@ type MergePattern struct {
 	handleArr [4]uint64
 
 	matchedIdx int
+	gaveNew    bool // the last row given is a created one
 
 	created   bool
 	done      bool
@@ -245,6 +253,8 @@ type MergePattern struct {
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
 	pull Row
+	// fresh holds the first position of each fresh variable, for [MergePattern.AddFreshNode].
+	fresh map[string]int
 }
 
 // NewMergePattern creates an empty MergePattern; call AddBoundNode/
@@ -278,11 +288,13 @@ func (op *MergePattern) AddBoundNode(varName string, col int) *MergePattern {
 func (op *MergePattern) AddFreshNode(varName string, labels []string, props ast.Expression, outCol int) *MergePattern {
 	n := mergePatternNode{varName: varName, bound: false, labels: labels, propsMap: props, outCol: outCol}
 	if varName != "" {
-		for i := range op.nodes {
-			if !op.nodes[i].bound && op.nodes[i].aliasOf == 0 && op.nodes[i].varName == varName {
-				n.aliasOf = i + 1
-				break
+		if i, seen := op.fresh[varName]; seen {
+			n.aliasOf = i + 1
+		} else {
+			if op.fresh == nil {
+				op.fresh = make(map[string]int)
 			}
+			op.fresh[varName] = len(op.nodes)
 		}
 	}
 	op.nodes = append(op.nodes, n)
@@ -308,12 +320,32 @@ func (op *MergePattern) WithLabelSource(src MergeLabelSource) *MergePattern {
 // this, a node position's parameterised properties would be silently
 // dropped from both the search predicate and the created node — the same
 // defect class this operator exists to eliminate.
+//
+// The map may read every node to its left; [MergePattern.WithNodePropsReading] says
+// which ones it reads.
 func (op *MergePattern) WithNodePropsEvalFn(fn PropsEvalFn) *MergePattern {
-	if len(op.nodes) == 0 || fn == nil {
-		return op
+	last := len(op.nodes) - 1
+	return op.WithNodePropsReading(last, fn, positionsBelow(last))
+}
+
+// WithNodePropsReading is [MergePattern.WithNodePropsEvalFn] for position i and a map
+// that reads the nodes at the positions reads, on either side of i. A map that reads
+// none is evaluated once per driving row. The others are evaluated against the nodes of
+// a binding; the references must not form a cycle.
+func (op *MergePattern) WithNodePropsReading(i int, fn PropsEvalFn, reads []int) *MergePattern {
+	if i >= 0 && i < len(op.nodes) && fn != nil {
+		op.nodes[i].propsEvalFn, op.nodes[i].reads = fn, reads
 	}
-	op.nodes[len(op.nodes)-1].propsEvalFn = fn
 	return op
+}
+
+// positionsBelow returns the positions 0 to n-1.
+func positionsBelow(n int) []int {
+	out := make([]int, 0, max(n, 0))
+	for i := range n {
+		out = append(out, i)
+	}
+	return out
 }
 
 // effectiveNodeProps returns n's property predicate for childRow: its
@@ -348,8 +380,17 @@ func (op *MergePattern) WithHopPropsEvalFn(fn PropsEvalFn) *MergePattern {
 // its properties are evaluated per binding rather than via the once-per-row
 // precomputation (#2024). Returns op for chaining.
 func (op *MergePattern) MarkHopRefsPatternNode() *MergePattern {
-	if len(op.hops) > 0 {
-		op.hops[len(op.hops)-1].relPropsRefsPatternNode = true
+	if last := len(op.hops) - 1; last >= 0 {
+		op.hops[last].reads = positionsBelow(last + 1)
+	}
+	return op
+}
+
+// WithHopPropsReading is [MergePattern.WithHopPropsEvalFn] for a map that reads the nodes
+// at the positions reads, on either side of the hop.
+func (op *MergePattern) WithHopPropsReading(fn PropsEvalFn, reads []int) *MergePattern {
+	if last := len(op.hops) - 1; last >= 0 && fn != nil {
+		op.hops[last].relPropsEvalFn, op.hops[last].reads = fn, reads
 	}
 	return op
 }
@@ -391,7 +432,7 @@ func (op *MergePattern) WithParams(params map[string]expr.Value) (*MergePattern,
 		}
 		props, err := propMapWithParams(n.propsMap, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergePattern: parse node %q properties %q: %w", n.varName, propMapText(n.propsMap), err)
+			return nil, fmt.Errorf("exec: MergePattern: parse node %q properties %q: %w", n.varName, propMapTextAsWritten(n.propsMap, params), err)
 		}
 		n.props = props
 		n.parsed = true
@@ -403,7 +444,7 @@ func (op *MergePattern) WithParams(params map[string]expr.Value) (*MergePattern,
 		}
 		props, err := propMapWithParams(h.relPropsMap, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergePattern: parse relationship properties %q: %w", propMapText(h.relPropsMap), err)
+			return nil, fmt.Errorf("exec: MergePattern: parse relationship properties %q: %w", propMapTextAsWritten(h.relPropsMap, params), err)
 		}
 		h.relProps = props
 		h.parsed = true
@@ -411,10 +452,14 @@ func (op *MergePattern) WithParams(params map[string]expr.Value) (*MergePattern,
 	return op, nil
 }
 
-// WithActions parses and attaches ON CREATE / ON MATCH SET items (the same
-// opaque-string representation [Merge] uses). Each item may target any
+// WithActions parses and attaches ON CREATE / ON MATCH SET items given as text
+// (see [parseMergeActions] for its limits). Each item may target any
 // variable in the chain (a fresh node, a bound node, or a hop's relationship
 // variable) — dispatched at apply time by the parsed action's target name.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergePattern) WithActions(onCreateStrs, onMatchStrs []string) (*MergePattern, error) {
 	oc, err := parseMergeActions(onCreateStrs)
 	if err != nil {
@@ -434,6 +479,10 @@ func (op *MergePattern) WithActions(onCreateStrs, onMatchStrs []string) (*MergeP
 // (keyed by [MergeActionEvalKey] on the target variable and property key).
 // Without these, an expression such as `ON MATCH SET n.num = n.num + 1`
 // fails to parse as a literal and is dropped (#1965). Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergePattern) WithActionEvals(onCreate, onMatch map[string]ValueEvalFn) *MergePattern {
 	op.onCreateEvals = onCreate
 	op.onMatchEvals = onMatch
@@ -446,6 +495,10 @@ func (op *MergePattern) WithActionEvals(onCreate, onMatch map[string]ValueEvalFn
 // (rmp #2511). The map must be the snapshot taken after every one of this
 // pattern's own columns was assigned, so it describes the emitted row exactly.
 // Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergePattern) WithSchema(schema map[string]int) *MergePattern {
 	op.rowScope = schema
 	return op
@@ -456,6 +509,10 @@ func (op *MergePattern) WithSchema(schema map[string]int) *MergePattern {
 // the row. Without it such a variable's column holds a bare handle this operator
 // cannot tell from a NodeID, so an action targeting it could not be resolved
 // (rmp #2511). May be nil. Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergePattern) WithOuterRelCols(cols map[string]RelCols) *MergePattern {
 	op.outerRelCols = cols
 	return op
@@ -477,6 +534,10 @@ func (op *MergePattern) resolveOuterEntity(varName string, row Row) (entityBindi
 // (`SET n = <expr>` / `SET n += <expr>`) on a chain node variable, which the
 // per-property action path cannot represent. Each is evaluated per row and
 // applied via [applyWholeEntityValueToNode] (#2031). Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergePattern) WithSetAllActions(onCreate, onMatch []MergeSetAllAction) *MergePattern {
 	op.onCreateSetAll = onCreate
 	op.onMatchSetAll = onMatch
@@ -485,15 +546,15 @@ func (op *MergePattern) WithSetAllActions(onCreate, onMatch []MergeSetAllAction)
 
 // applySetAllAction applies one whole-entity SET action to the chain node OR
 // chain relationship it names (resolved via b), dispatching on the target
-// variable exactly as [MergePattern.applyAction] does for the per-property
+// variable exactly as [MergePattern.applyItems] does for the per-property
 // form.
 //
 // The relationship arm used to be absent: a relationship target was skipped as
 // "left to the relationship machinery", meaning [MergeRelationship]'s KVAction
 // path. But that path only runs when BOTH endpoints are already bound and the
-// right-hand side is an all-literal map — every other shape routes here, so the
-// write had no owner and was lost silently, with no error and no +properties
-// (rmp #2510). The per-property form (`ON CREATE SET r.k = v`) was never lost
+// right-hand side is an all-literal map — every other shape routes here, a
+// variable included (rmp #3908), so the write had no owner and was lost silently,
+// with no error and no +properties (rmp #2510). The per-property form (`ON CREATE SET r.k = v`) was never lost
 // because applyAction has always had the relationship arm; that asymmetry is
 // what hid the defect.
 //
@@ -600,12 +661,17 @@ func (op *MergePattern) Init(ctx context.Context) error {
 	op.created = false
 	op.done = false
 	op.firedOnce = false
+	op.mem.begin(ctx)
 	seedNodeKeySequence(op.mutator)
 	return op.child.Init(ctx)
 }
 
 // Close closes the child operator.
-func (op *MergePattern) Close() error { return op.child.Close() }
+func (op *MergePattern) Close() error {
+	op.matched = nil
+	op.mem.end()
+	return op.child.Close()
+}
 
 // Next drives one search-or-create cycle per input row, buffering multiple
 // matches (Merge5-style multiplicity, generalised: a joint pattern can have
@@ -622,10 +688,12 @@ func (op *MergePattern) Next(out *Row) (bool, error) {
 		if op.matchedIdx < len(op.matched) {
 			*out = op.matched[op.matchedIdx]
 			op.matchedIdx++
+			op.gaveNew = false
 			return true, nil
 		}
 		if op.created {
 			op.created = false
+			op.gaveNew = true
 			*out = op.createdRow
 			return true, nil
 		}
@@ -659,10 +727,17 @@ func (op *MergePattern) Next(out *Row) (bool, error) {
 	}
 }
 
+// branch implements mergeSource.
+func (op *MergePattern) branch() (created, more bool) {
+	return op.gaveNew, op.matchedIdx < len(op.matched)
+}
+
 // runForRow executes one search-or-create cycle against childRow, buffering
 // the resulting row(s) into op.matched or op.createdRow for Next to drain.
 func (op *MergePattern) runForRow(childRow Row) error {
+	clear(op.matched)
 	op.matched = op.matched[:0]
+	op.mem.drop()
 	op.matchedIdx = 0
 	op.created = false
 	op.createdRow = nil
@@ -680,7 +755,7 @@ func (op *MergePattern) runForRow(childRow Row) error {
 		op.hopPropsForRow = op.hopPropsForRow[:len(op.hops)]
 	}
 	for i := range op.hops {
-		if op.hops[i].relPropsRefsPatternNode {
+		if len(op.hops[i].reads) > 0 {
 			// This hop's inline properties reference a fresh same-pattern node,
 			// which is not bound until search/create binds it; evaluating here
 			// (before any binding) would read null. It is evaluated per binding
@@ -694,6 +769,18 @@ func (op *MergePattern) runForRow(childRow Row) error {
 		}
 		op.hopPropsForRow[i] = props
 	}
+	// The same for the nodes: a value computed again for the create could differ from
+	// the one the search looked for (rmp #3864).
+	op.nodePropsForRow = append(op.nodePropsForRow[:0], make([][]propLiteral, len(op.nodes))...)
+	for i := range op.nodes {
+		if n := &op.nodes[i]; !n.bound && len(n.reads) == 0 {
+			props, err := op.effectiveNodeProps(n, childRow)
+			if err != nil {
+				return err
+			}
+			op.nodePropsForRow[i] = props
+		}
+	}
 	bindings, err := op.search(childRow)
 	if err != nil {
 		return fmt.Errorf("exec: MergePattern: search: %w", err)
@@ -705,6 +792,9 @@ func (op *MergePattern) runForRow(childRow Row) error {
 				return err
 			}
 			if err := op.applyItems(b, row, op.onMatchActions, op.onMatchEvals, op.onMatchSetAll); err != nil {
+				return err
+			}
+			if err := op.mem.keep(row); err != nil {
 				return err
 			}
 			op.matched = append(op.matched, row)
@@ -776,6 +866,9 @@ type bindingSlot struct {
 // hop connecting positions i and i+1 is described by slot i+1.
 type binding []bindingSlot
 
+// bindingBytes is the memory of a binding of n positions, in a list that grows.
+func bindingBytes(n int) int64 { return 40 + 24*int64(n) }
+
 // hopStorageOrder returns the chain-position indices, in EDGE-STORAGE order, of
 // the relationship instance bound for hop i.
 func (b binding) hopStorageOrder(i int) (srcIdx, dstIdx int) {
@@ -828,6 +921,78 @@ type hopCandidate struct {
 	fwd    bool
 }
 
+// nodeProps returns the property set of position i against the binding evalRow holds, or
+// the one of the driving row when the map reads no node of the pattern.
+func (op *MergePattern) nodeProps(i int, evalRow Row) ([]propLiteral, error) {
+	if n := &op.nodes[i]; len(n.reads) > 0 {
+		return op.effectiveNodeProps(n, evalRow)
+	}
+	return op.nodePropsForRow[i], nil
+}
+
+// readsBeyond reports whether reads holds a position after last, which a binding of
+// the positions up to last does not have.
+func readsBeyond(reads []int, last int) bool {
+	for _, p := range reads {
+		if p > last {
+			return true
+		}
+	}
+	return false
+}
+
+// searchNodeProps is [MergePattern.nodeProps] while the positions up to i are bound:
+// the literal entries alone when the map reads a later one, for
+// [MergePattern.satisfiesLateMaps] to complete.
+func (op *MergePattern) searchNodeProps(i int, evalRow Row) ([]propLiteral, error) {
+	if readsBeyond(op.nodes[i].reads, i) {
+		return op.nodes[i].props, nil
+	}
+	return op.nodeProps(i, evalRow)
+}
+
+// satisfiesLateMaps reports whether the complete binding b satisfies the property maps
+// that read a position to their right, which the search could not evaluate on its way
+// (rmp #3865).
+func (op *MergePattern) satisfiesLateMaps(childRow Row, b binding) (bool, error) {
+	var evalRow Row
+	row := func() Row {
+		if evalRow == nil {
+			evalRow = op.bindingEvalRow(childRow, b, len(b))
+		}
+		return evalRow
+	}
+	for i := range op.nodes {
+		if !readsBeyond(op.nodes[i].reads, i) {
+			continue
+		}
+		props, err := op.nodeProps(i, row())
+		if err != nil {
+			return false, err
+		}
+		key, ok := op.mutator.ResolveNodeLabel(b[i].node)
+		if !ok || !nodeMatchesAllPropertiesInTx(op.mutator, key, props) {
+			return false, nil
+		}
+	}
+	for i := range op.hops {
+		if !readsBeyond(op.hops[i].reads, i) {
+			continue
+		}
+		props, err := op.effectiveHopProps(&op.hops[i], row())
+		if err != nil {
+			return false, err
+		}
+		s, d := b.hopStorageOrder(i)
+		src, okS := op.mutator.ResolveNodeLabel(b[s].node)
+		dst, okD := op.mutator.ResolveNodeLabel(b[d].node)
+		if !okS || !okD || !nodeMatchesAllProperties(props, relInstanceProps(op.mutator, src, dst, b.hopHandle(i))) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // search returns every complete joint binding of the chain against the live
 // graph, honouring childRow's bound-column values. Returns an empty slice
 // (not an error) when no joint solution exists.
@@ -845,11 +1010,14 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 			// treats a MERGE pattern referencing a null-bound entity as a
 			// runtime error rather than a silent no-op, since it can
 			// neither be matched against nor safely created.
-			return nil, fmt.Errorf("exec: MergePattern: bound variable %q is null", first.varName)
+			return nil, errNullEndpoint("MERGE", first.varName)
+		}
+		if err := op.mem.keepBytes(bindingBytes(1)); err != nil {
+			return nil, err
 		}
 		frontier = []binding{{{node: id}}}
 	} else {
-		firstProps, epErr := op.effectiveNodeProps(first, childRow)
+		firstProps, epErr := op.searchNodeProps(0, childRow)
 		if epErr != nil {
 			return nil, epErr
 		}
@@ -862,6 +1030,9 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 			id, ok := nodeIDFromValue(r[0])
 			if !ok {
 				continue
+			}
+			if err := op.mem.keepBytes(bindingBytes(1)); err != nil {
+				return nil, err
 			}
 			frontier = append(frontier, binding{{node: id}})
 		}
@@ -884,7 +1055,11 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 			// properties can reference an earlier same-pattern node (#2024).
 			evalRow := op.bindingEvalRow(childRow, b, len(b))
 			hopProps := op.hopPropsForRow[hopIdx]
-			if op.hops[hopIdx].relPropsRefsPatternNode {
+			switch {
+			case readsBeyond(hop.reads, hopIdx):
+				// The map reads a node this binding does not have yet.
+				hopProps = hop.relProps
+			case len(hop.reads) > 0:
 				// The hop's inline properties reference an earlier same-pattern
 				// node; evaluate them against this binding rather than the
 				// once-per-row precomputation (which cannot see the binding).
@@ -899,9 +1074,9 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 			if target.aliasOf > 0 {
 				// The target repeats an earlier position of this binding: the
 				// only admissible node is the one bound there (rmp #3209).
-				cands, err = op.aliasCandidates(b[target.aliasOf-1].node, fromKey, hop, target, evalRow, hopProps)
+				cands, err = op.aliasCandidates(b[target.aliasOf-1].node, fromKey, hop, hopIdx+1, evalRow, hopProps)
 			} else {
-				cands, err = op.expandCandidates(fromKey, hop, target, evalRow, hopProps)
+				cands, err = op.expandCandidates(fromKey, hop, hopIdx+1, evalRow, hopProps)
 			}
 			if err != nil {
 				return nil, err
@@ -910,21 +1085,54 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 				if b.reusesRelationship(fromID, c) {
 					continue
 				}
+				if err := op.mem.keepBytes(bindingBytes(len(b) + 1)); err != nil {
+					return nil, err
+				}
 				extended := make(binding, len(b), len(b)+1)
 				copy(extended, b)
 				next = append(next, append(extended, bindingSlot(c)))
 			}
 		}
+		op.mem.dropBytes(int64(len(frontier)) * bindingBytes(hopIdx+1))
 		frontier = next
 	}
-	return frontier, nil
+	if !op.hasLateMaps() {
+		return frontier, nil
+	}
+	kept := frontier[:0]
+	for _, b := range frontier {
+		ok, err := op.satisfiesLateMaps(childRow, b)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			kept = append(kept, b)
+		}
+	}
+	return kept, nil
+}
+
+// hasLateMaps reports whether [MergePattern.satisfiesLateMaps] has a map to evaluate.
+func (op *MergePattern) hasLateMaps() bool {
+	for i := range op.nodes {
+		if readsBeyond(op.nodes[i].reads, i) {
+			return true
+		}
+	}
+	for i := range op.hops {
+		if readsBeyond(op.hops[i].reads, i) {
+			return true
+		}
+	}
+	return false
 }
 
 // aliasCandidates is [MergePattern.expandCandidates] for a target position that
 // repeats an earlier position of the binding: it yields the hop's instances
 // from fromKey to that already-bound node, provided the node also satisfies
 // the repeated position's own labels and properties.
-func (op *MergePattern) aliasCandidates(id graph.NodeID, fromKey string, hop *mergePatternHop, target *mergePatternNode, evalRow Row, hopProps []propLiteral) ([]hopCandidate, error) {
+func (op *MergePattern) aliasCandidates(id graph.NodeID, fromKey string, hop *mergePatternHop, position int, evalRow Row, hopProps []propLiteral) ([]hopCandidate, error) {
+	target := &op.nodes[position]
 	key, ok := op.mutator.ResolveNodeLabel(id)
 	if !ok {
 		return nil, nil
@@ -932,7 +1140,7 @@ func (op *MergePattern) aliasCandidates(id graph.NodeID, fromKey string, hop *me
 	if !nodeMatchesAllLabels(target.labels, labelsInTx(op.mutator, key)) {
 		return nil, nil
 	}
-	props, err := op.effectiveNodeProps(target, evalRow)
+	props, err := op.searchNodeProps(position, evalRow)
 	if err != nil {
 		return nil, err
 	}
@@ -947,7 +1155,8 @@ func (op *MergePattern) aliasCandidates(id graph.NodeID, fromKey string, hop *me
 // (an exact-value filter when target is bound, a label/property filter when
 // fresh). Parallel matching relationships to one node yield one candidate each
 // (rmp #1875), each carrying its own instance (rmp #2939).
-func (op *MergePattern) expandCandidates(fromKey string, hop *mergePatternHop, target *mergePatternNode, childRow Row, hopProps []propLiteral) ([]hopCandidate, error) {
+func (op *MergePattern) expandCandidates(fromKey string, hop *mergePatternHop, position int, childRow Row, hopProps []propLiteral) ([]hopCandidate, error) {
+	target := &op.nodes[position]
 	// hopProps is the hop's effective inline relationship property predicate for
 	// THIS driving row (literals merged with any non-literal per-row values,
 	// e.g. `{kind: row.pk}`), pre-computed once per row by runForRow, so the
@@ -959,12 +1168,12 @@ func (op *MergePattern) expandCandidates(fromKey string, hop *mergePatternHop, t
 			return nil, err
 		}
 		if !ok {
-			return nil, fmt.Errorf("exec: MergePattern: bound variable %q is null", target.varName)
+			return nil, errNullEndpoint("MERGE", target.varName)
 		}
 		return op.appendHopInstances(nil, fromKey, key, id, hop, hopProps), nil
 	}
 
-	targetProps, tpErr := op.effectiveNodeProps(target, childRow)
+	targetProps, tpErr := op.searchNodeProps(position, childRow)
 	if tpErr != nil {
 		return nil, tpErr
 	}
@@ -997,6 +1206,12 @@ func (op *MergePattern) expandCandidates(fromKey string, hop *mergePatternHop, t
 	if checkReverse {
 		for _, n := range op.mutator.InNeighbours(fromKey) {
 			tryNeighbour(n)
+		}
+		// InNeighbours leaves self-loops out, and OutNeighbours lists them only
+		// when the hop also admits the forward direction. Two node positions may
+		// bind one node, as in MATCH (rmp #3781).
+		if !checkForward {
+			tryNeighbour(fromKey)
 		}
 	}
 	return out, nil
@@ -1076,7 +1291,7 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 				return nil, err
 			}
 			if !ok {
-				return nil, fmt.Errorf("bound variable %q is null", n.varName)
+				return nil, errNullEndpoint("MERGE", n.varName)
 			}
 			b[i].node, keys[i] = id, key
 			continue
@@ -1087,33 +1302,13 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 			// occurrence; only its own labels and properties are added below.
 			key = keys[n.aliasOf-1]
 		} else {
-			key = op.freshNodeKey()
-			if _, err := op.mutator.AddNode(key); err != nil {
+			var err error
+			if key, err = op.freshNode(); err != nil {
 				return nil, fmt.Errorf("AddNode %q: %w", n.varName, err)
 			}
 		}
-		for _, lbl := range n.labels {
-			if err := op.mutator.SetNodeLabel(key, lbl); err != nil {
-				return nil, fmt.Errorf("SetNodeLabel %q: %w", n.varName, err)
-			}
-		}
-		// Widen the row with the nodes created to this position's left so this
-		// fresh node's inline properties can reference an earlier same-pattern
-		// node (#2024), matching CREATE's left-to-right resolution.
-		props, epErr := op.effectiveNodeProps(n, op.bindingEvalRow(childRow, b, i))
-		if epErr != nil {
-			return nil, epErr
-		}
-		for _, p := range props {
-			// Reserved inside SetNodeProperty (rmp #2358); the labels are attached
-			// before this loop, so the reservation sees the full label set.
-			if err := op.mutator.SetNodeProperty(key, p.key, p.value); err != nil {
-				if isConstraintViolation(err) {
-					// Marked when it is the concurrent-MERGE creation race (rmp #2987).
-					return nil, classifyMergeUniqueViolation(op.ctx, op.mutator, op.labelSrc, nil, n.labels, p, err)
-				}
-				return nil, fmt.Errorf("SetNodeProperty %q.%s: %w", n.varName, p.key, err)
-			}
+		if err := setNodeLabels(op.mutator, key, n.labels); err != nil {
+			return nil, fmt.Errorf("SetNodeLabel %q: %w", n.varName, err)
 		}
 		id, ok := op.mutator.ResolveNodeID(key)
 		if !ok {
@@ -1121,11 +1316,14 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 		}
 		b[i].node, keys[i] = id, key
 	}
+	if err := op.setNodeProps(childRow, b, keys); err != nil {
+		return nil, err
+	}
 	for i := range op.hops {
 		hop := &op.hops[i]
 		srcIdx, dstIdx := hop.storageOrder(i)
 		srcKey, dstKey := keys[srcIdx], keys[dstIdx]
-		_, _, handle, err := op.mutator.AddEdgeH(srcKey, dstKey, 0)
+		_, _, handle, err := addEdgeTyped(op.mutator, srcKey, dstKey, 0, hop.relType)
 		if err != nil {
 			return nil, fmt.Errorf("AddEdge: %w", err)
 		}
@@ -1149,8 +1347,8 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 		// computed once per driving row by runForRow (op.hopPropsForRow), so a
 		// non-deterministic value is stored identically to how it was searched.
 		hopProps := op.hopPropsForRow[i]
-		if hop.relPropsRefsPatternNode {
-			// The hop's inline properties reference an earlier same-pattern node
+		if len(hop.reads) > 0 {
+			// The hop's inline properties reference a same-pattern node
 			// (e.g. `(a)-[:R {k: a.id}]->(b)`); evaluate them against the created
 			// binding so the stored value matches the search predicate (#2024).
 			hp, hpErr := op.effectiveHopProps(hop, op.bindingEvalRow(childRow, b, len(op.nodes)))
@@ -1160,22 +1358,77 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 			hopProps = hp
 		}
 		// Written to the new relationship's own slot only (rmp #3137).
-		for _, p := range hopProps {
-			if err := op.mutator.SetEdgePropertyByHandle(srcKey, dstKey, handle, p.key, p.value); err != nil {
-				return nil, fmt.Errorf("SetEdgePropertyByHandle %s: %w", p.key, err)
-			}
+		if err := setNewRelProps(op.mutator, srcKey, dstKey, handle, hopProps); err != nil {
+			return nil, fmt.Errorf("SetEdgePropertyByHandle: %w", err)
 		}
 	}
 	return b, nil
 }
 
-// freshNodeKey mints a synthetic node key from the same process-wide counter
-// [CreateNode]/[Merge] use, with the same "merge_" infix so the
-// [parseSynthKeySuffix] recovery re-seed scan recognises it without any
-// changes there, and that op.mutator's graph does not hold (see
-// [mintNodeKey]).
-func (op *MergePattern) freshNodeKey() string {
-	return mintNodeKey(op.mutator, mergeKeyInfix)
+// freshNode creates a node without labels and properties and returns the key that names it in
+// the writes after it: a minted one for a mutator whose nodes need a user key.
+func (op *MergePattern) freshNode() (string, error) {
+	kc, ok := op.mutator.(KeylessNodeCreator)
+	if !ok {
+		key := mintNodeKey(op.mutator, mergeKeyInfix)
+		_, err := op.mutator.AddNode(key)
+		return key, err
+	}
+	id, err := kc.CreateNode(nil, nil)
+	if err != nil {
+		return "", err
+	}
+	key, ok := op.mutator.ResolveNodeLabel(id)
+	if !ok {
+		return "", fmt.Errorf("freshly created node %d has no key", id)
+	}
+	return key, nil
+}
+
+// setNodeProps writes the properties of the fresh nodes of b, whose nodes all exist: of
+// every position after those its map reads, wherever they stand (rmp #3865).
+func (op *MergePattern) setNodeProps(childRow Row, b binding, keys []string) error {
+	done := make([]bool, len(op.nodes))
+	var set func(i int) error
+	set = func(i int) error {
+		n := &op.nodes[i]
+		if done[i] || n.bound {
+			return nil
+		}
+		done[i] = true
+		for _, j := range n.reads {
+			if err := set(j); err != nil {
+				return err
+			}
+		}
+		props := op.nodePropsForRow[i]
+		if len(n.reads) > 0 {
+			var err error
+			if props, err = op.effectiveNodeProps(n, op.bindingEvalRow(childRow, b, len(b))); err != nil {
+				return err
+			}
+		}
+		// Reserved inside the property write (rmp #2358); the labels are attached
+		// before it, so the reservation sees the full label set.
+		err := setProps(op.mutator, &entityBinding{nodeKey: keys[i]}, propEntries(props, new([]PropEntry)))
+		if isConstraintViolation(err) {
+			// Marked when it is the concurrent-MERGE creation race (rmp #2987).
+			for _, p := range props {
+				err = classifyMergeUniqueViolation(op.ctx, op.mutator, op.labelSrc, nil, n.labels, p, err)
+			}
+			return err
+		}
+		if err != nil {
+			return fmt.Errorf("SetNodeProperty %q: %w", n.varName, err)
+		}
+		return nil
+	}
+	for i := range op.nodes {
+		if err := set(i); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // emitRow extends childRow with every chain position's binding (fresh
@@ -1247,15 +1500,29 @@ func (op *MergePattern) emitRow(childRow Row, b binding) (Row, error) {
 // by a preceding clause by [refreshRowEntityValue]; a chain node is emitted as
 // a NodeID and read live.
 func (op *MergePattern) applyItems(b binding, row Row, actions []mergeAction, evals map[string]ValueEvalFn, setAll []MergeSetAllAction) error {
-	return applyMergeItemsInOrder(actions, setAll,
+	batch := &op.batch
+	batch.op = "MergePattern"
+	batch.start(op.mutator, row)
+	err := applyMergeItemsInOrder(actions, setAll,
 		func(a *mergeAction) error {
-			if err := op.applyAction(b, row, a, evals); err != nil {
-				return err
+			if err := op.ctx.Err(); err != nil {
+				return err // the list can be as long as the statement
 			}
-			op.refreshWritten(row, b, a.nodeVar)
-			return nil
+			return batch.action(a, mergeActionOf{
+				bind: func() (entityBinding, Row, bool) {
+					ent, ok := op.actionTarget(b, row, a.nodeVar)
+					return ent, row, ok
+				},
+				refresh: func(row Row, _ entityBinding) { op.refreshWritten(row, b, a.nodeVar) },
+				value: func(evalRow Row) (lpg.PropertyValue, bool, bool, error) {
+					return op.actionValue(a, evalRow, evals)
+				},
+			})
 		},
 		func(a MergeSetAllAction) error {
+			if err := batch.flush(); err != nil {
+				return err
+			}
 			if err := op.applySetAllAction(b, row, a); err != nil {
 				return err
 			}
@@ -1263,6 +1530,10 @@ func (op *MergePattern) applyItems(b binding, row Row, actions []mergeAction, ev
 			return nil
 		},
 	)
+	if err != nil {
+		return batch.fail(err)
+	}
+	return batch.flush()
 }
 
 // refreshWritten refreshes the value row holds for varName after an item wrote
@@ -1332,59 +1603,33 @@ func (op *MergePattern) bindingEvalRow(childRow Row, b binding, nBound int) Row 
 	return row
 }
 
-// applyAction applies one pre-parsed ON CREATE / ON MATCH action to
-// whichever chain entity its nodeVar names — a fresh or bound node position,
-// or a hop's relationship variable — resolved against b.
-// evalRow is the schema-consistent row emitted for this binding (nodes as
-// IntegerValue at their output columns, relationships as RelationshipValue at
-// theirs); it feeds the per-row RHS evaluators in evals so an expression
-// action such as `ON MATCH SET n.num = n.num + 1` reads the entity's current
-// value instead of being dropped as a literal-parse failure (#1965).
-func (op *MergePattern) applyAction(b binding, evalRow Row, act *mergeAction, evals map[string]ValueEvalFn) error {
-	if idx, ok := op.nodeIndexByVar(act.nodeVar); ok {
+// actionTarget returns the entity the variable name of an action holds: a node or a
+// relationship of the pattern as b binds it, or one bound by a preceding clause, which is
+// still a legitimate target (rmp #2511). ok is false for a name that is no entity in scope,
+// or null: the action is skipped, as Merge does.
+func (op *MergePattern) actionTarget(b binding, row Row, name string) (ent entityBinding, ok bool) {
+	if idx, isNode := op.nodeIndexByVar(name); isNode {
 		key, ok := op.mutator.ResolveNodeLabel(b[idx].node)
-		if !ok {
-			return nil
-		}
-		if err := op.applyNodeAction(key, act, evalRow, evals); err != nil {
-			return err
-		}
-		return nil
+		return entityBinding{nodeKey: key}, ok
 	}
-	if hopIdx, ok := op.hopIndexByRelVar(act.nodeVar); ok {
+	if hopIdx, isHop := op.hopIndexByRelVar(name); isHop {
 		srcIdx, dstIdx := b.hopStorageOrder(hopIdx)
 		srcKey, ok1 := op.mutator.ResolveNodeLabel(b[srcIdx].node)
 		dstKey, ok2 := op.mutator.ResolveNodeLabel(b[dstIdx].node)
-		if !ok1 || !ok2 {
-			return nil
-		}
-		handle := b.hopHandle(hopIdx)
-		if err := op.applyRelAction(srcKey, dstKey, handle, act, evalRow, evals); err != nil {
-			return err
-		}
-		return nil
+		return entityBinding{isRel: true, relSrcKey: srcKey, relDstKey: dstKey, relHandle: b.hopHandle(hopIdx)}, ok1 && ok2
 	}
-	// Not a chain variable: a node or relationship bound by a preceding clause
-	// is still a legitimate target, and skipping it lost the write silently
-	// (rmp #2511). A relationship resolved here carries the row's own
-	// stable handle, so the write pins the bound instance.
-	if ent, ok := op.resolveOuterEntity(act.nodeVar, evalRow); ok {
-		if ent.isRel {
-			if err := op.applyRelAction(ent.relSrcKey, ent.relDstKey, ent.relHandle, act, evalRow, evals); err != nil {
-				return err
-			}
-			return nil
-		}
-		if err := op.applyNodeAction(ent.nodeKey, act, evalRow, evals); err != nil {
-			return err
-		}
-		return nil
+	return op.resolveOuterEntity(name, row)
+}
+
+// actionValue returns the value of a property item: see resolveNonLiteral. ok is false for
+// an item that does nothing, remove is true for one that removes the property.
+func (op *MergePattern) actionValue(act *mergeAction, evalRow Row, evals map[string]ValueEvalFn) (pv lpg.PropertyValue, ok, remove bool, err error) {
+	pv, parseErr := parsePropValue(act.value)
+	if parseErr == nil {
+		return pv, true, false, nil
 	}
-	// act.nodeVar names no entity in scope — parseMergeActions only recognises
-	// the `var.key = value` and `var:Label` shapes, so an unbound, null, or
-	// unrecognised target is simply not one this operator can apply; skip
-	// rather than error, matching Merge's own tolerant behaviour.
-	return nil
+	remove, ok, pv, err = op.resolveNonLiteral(act, parseErr, evalRow, evals)
+	return pv, ok, remove, err
 }
 
 // nodeIndexByVar returns the chain position index whose variable name
@@ -1407,98 +1652,6 @@ func (op *MergePattern) hopIndexByRelVar(v string) (int, bool) {
 		}
 	}
 	return -1, false
-}
-
-// applyNodeAction applies one mergeAction (a property write or a label-set)
-// to the node identified by key. evalRow / evals feed the per-row RHS
-// evaluator for a non-literal expression (#1965); see [MergePattern.applyAction].
-func (op *MergePattern) applyNodeAction(key string, act *mergeAction, evalRow Row, evals map[string]ValueEvalFn) error {
-	if len(act.setLabels) > 0 {
-		// Attaching a label puts the node under every UNIQUE constraint declared
-		// on that label, so reserve before writing — see
-		// cypher/exec/label_constraints.go. The pattern-MERGE action path is a
-		// distinct label-write site from both the SetLabels operator and the
-		// single-node MERGE action, and all three need the same enforcement or the
-		// duplicate simply commits through whichever one was left out (rmp #2352).
-		for _, lbl := range act.setLabels {
-			// Reserved inside SetNodeLabel, at the mutator choke point (rmp #2358).
-			if err := op.mutator.SetNodeLabel(key, lbl); err != nil {
-				if isConstraintViolation(err) {
-					return err
-				}
-				return fmt.Errorf("exec: MergePattern: SetNodeLabel: %w", err)
-			}
-		}
-		return nil
-	}
-	v, parseErr := parsePropValue(act.value)
-	if parseErr != nil {
-		remove, resolved, val, evalErr := op.resolveNonLiteral(act, parseErr, evalRow, evals)
-		if evalErr != nil {
-			return evalErr
-		}
-		if remove {
-			// SET x.k = null (literal or expression→null) removes the property;
-			// DelNodeProperty releases its old constrained value, so a UNIQUE slot
-			// is not leaked as a phantom reservation (#1904, rmp #2358).
-			if err := op.mutator.DelNodeProperty(key, act.key); err != nil {
-				return err
-			}
-			return nil
-		}
-		if !resolved {
-			// Non-literal RHS with no evaluator, or an evaluator no-op (eval
-			// error / unstorable type — matching regular SET): no write.
-			return nil
-		}
-		v = val
-	}
-	// Released-then-reserved inside SetNodeProperty (rmp #2358), which is what stops
-	// the replaced value leaking as a permanent phantom reservation (#1904) and an
-	// idempotent self-set being rejected as its own duplicate.
-	if err := op.mutator.SetNodeProperty(key, act.key, v); err != nil {
-		if isConstraintViolation(err) {
-			return err
-		}
-		return fmt.Errorf("exec: MergePattern: SetNodeProperty: %w", err)
-	}
-	return nil
-}
-
-// applyRelAction applies one mergeAction to the relationship instance pinned by
-// (srcKey, dstKey, handle), where handle is 0 when no stable per-edge identity is
-// available. The caller resolves the handle because the two call sites know
-// different things: the chain-hop arm has only the resolved node pair, while an
-// outer relationship target carries its own handle in the row (rmp #2511).
-// Only the single-property write and label-set shapes are handled here; the
-// whole-entity forms travel [MergePattern.applySetAllAction].
-func (op *MergePattern) applyRelAction(srcKey, dstKey string, handle uint64, act *mergeAction, evalRow Row, evals map[string]ValueEvalFn) error {
-	if len(act.setLabels) > 0 {
-		// A relationship has no labels beyond its single type; SET r:Foo
-		// is rejected at compile time (sema), so this shape cannot occur
-		// for a relationship target. Defensive no-op.
-		return nil
-	}
-	v, parseErr := parsePropValue(act.value)
-	if parseErr != nil {
-		remove, resolved, val, evalErr := op.resolveNonLiteral(act, parseErr, evalRow, evals)
-		if evalErr != nil {
-			return evalErr
-		}
-		if remove {
-			// The merge-bound instance alone; -properties is gated on its own
-			// cells (#2501, rmp #3137).
-			return delRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, act.key)
-		}
-		if !resolved {
-			return nil
-		}
-		v = val
-	}
-	if err := setRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, act.key, v); err != nil {
-		return fmt.Errorf("exec: MergePattern: SetEdgeProperty: %w", err)
-	}
-	return nil
 }
 
 // resolveNonLiteral handles a MergePattern property-set action whose RHS did

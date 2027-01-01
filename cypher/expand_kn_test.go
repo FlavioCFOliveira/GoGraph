@@ -13,15 +13,15 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildK4 constructs K4 with nodes "a","b","c","d" and all upper-triangular
 // directed edges.
 func buildK4(tb testing.TB) (*lpg.Graph[string, float64], *cypher.Engine) {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 
 	nodes := []string{"a", "b", "c", "d"}
 	for _, n := range nodes {
@@ -66,6 +66,7 @@ func extractStringCol(tb testing.TB, rows []map[string]interface{}, col string) 
 }
 
 func TestExpandK4_FromA(t *testing.T) {
+	t.Parallel()
 	_, eng := buildK4(t)
 	ctx := context.Background()
 
@@ -90,6 +91,7 @@ func TestExpandK4_FromA(t *testing.T) {
 }
 
 func TestExpandK4_FromB(t *testing.T) {
+	t.Parallel()
 	_, eng := buildK4(t)
 	ctx := context.Background()
 
@@ -114,6 +116,7 @@ func TestExpandK4_FromB(t *testing.T) {
 }
 
 func TestExpandK4_AllEdges(t *testing.T) {
+	t.Parallel()
 	_, eng := buildK4(t)
 	ctx := context.Background()
 

@@ -20,12 +20,12 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestReadPhasePrefixMatchesRunRead(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	ctx := context.Background()
 	for i := 0; i < 8; i++ {
@@ -67,7 +67,7 @@ func TestReadPhasePrefixMatchesRunRead(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.hoists {
-				if _, auto, err := eng.parseAndAnalyse(tc.query); err != nil || len(auto) == 0 {
+				if _, auto, err := eng.parseAndAnalyse(tc.query); err != nil || len(auto.params) == 0 {
 					t.Fatalf("parseAndAnalyse hoisted %v (err %v); the case needs at least one "+
 						"auto-parameter to guard the merge", auto, err)
 				}
@@ -132,7 +132,7 @@ func collectPrefixRows(t *testing.T, eng *Engine, query string, params map[strin
 		t.Fatalf("buildReadPhysical: %v", err)
 	}
 	rs := exec.Run(ctx, op, cols)
-	r := newResultWithLimit(rs, cols, nil, nil, nil, eng.maxResultRows, eng.maxResultBytes)
+	r := newResultWithLimit(rs, cols, eng.maxResultRows, eng.maxResultBytes)
 	r.globalMem = eng.globalMem
 	r.notifications = entry.notifications
 	r.materialize()

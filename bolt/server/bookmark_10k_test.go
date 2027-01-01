@@ -6,18 +6,19 @@ import (
 	"testing"
 )
 
-// TestNextBookmark_10000StrictlyMonotone verifies AC1 of T741: 1e4 consecutive
-// calls to NextBookmark produce strictly monotonically increasing bookmark
+// TestBookmarkSeq_10000StrictlyMonotone verifies AC1 of T741: 1e4 consecutive
+// calls to bookmarkSeq.next produce strictly monotonically increasing bookmark
 // values. "Strictly increasing" is checked both on the string representation
 // (lexicographic order holds because the counter is zero-padded hex) and on the
 // embedded counter value decoded from the bookmark suffix.
-func TestNextBookmark_10000StrictlyMonotone(t *testing.T) {
+func TestBookmarkSeq_10000StrictlyMonotone(t *testing.T) {
 	t.Parallel()
 
+	var seq bookmarkSeq
 	const n = 10_000
 	bookmarks := make([]string, n)
 	for i := range n {
-		bookmarks[i] = NextBookmark()
+		bookmarks[i] = seq.next()
 	}
 
 	const prefix = "FB:k"

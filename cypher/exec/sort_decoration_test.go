@@ -217,7 +217,11 @@ func TestSortComparatorIsAllocationFree(t *testing.T) {
 	// Decorated comparator: two precomputed values from the flat key buffer.
 	kv := make([]expr.Value, len(rows))
 	for i, r := range rows {
-		kv[i] = sortKeyValue(key, r)
+		v, err := sortKeyValue(key, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kv[i] = v
 	}
 	var sink bool
 	got := testing.AllocsPerRun(2000, func() {
@@ -339,13 +343,9 @@ func TestTopDecorationMatchesLegacy(t *testing.T) {
 				}
 				assertSameSequence(t, "decorated Top", decOut, legacyOut)
 
-				if limit == 0 {
-					// n == 0 admits nothing, so neither arm may evaluate a key.
-					if *legacyEvals != 0 || *decEvals != 0 {
-						t.Errorf("limit=0 evaluated keys: legacy=%d decorated=%d, want 0 each",
-							*legacyEvals, *decEvals)
-					}
-					return
+				if limit == 0 && *legacyEvals != n {
+					// Nothing is compared, but a key may fail (rmp #3916).
+					t.Errorf("limit=0: the legacy arm evaluated the key %d times, want %d", *legacyEvals, n)
 				}
 				if *decEvals != n {
 					t.Errorf("decorated Top evaluated the key %d times, want exactly %d "+

@@ -6,6 +6,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -15,10 +16,11 @@ import (
 // marked CSR equals PageRank over an unmarked copy of the same arrays.
 func TestPageRankReverseStructure_SymmetricAliases(t *testing.T) {
 	g, err := shapegen.BarabasiAlbert(3000, 4, 5).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("BarabasiAlbert.Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(t, g).BuildSymmetric()
 	verts, edges := c.VerticesSlice(), c.EdgesSlice()
 	n := len(verts) - 1
 	rv, re := pageRankReverseStructure(c, verts, edges, n)

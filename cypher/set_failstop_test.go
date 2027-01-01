@@ -37,8 +37,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestSet_EvalErrorRHS_FailStop asserts that a runtime evaluation error on a SET
@@ -47,7 +46,7 @@ import (
 // partially applied.
 func TestSet_EvalErrorRHS_FailStop(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithRegistry(g, funcs.DefaultRegistry)
 	ctx := context.Background()
 

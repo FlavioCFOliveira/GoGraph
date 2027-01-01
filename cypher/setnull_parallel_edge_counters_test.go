@@ -18,8 +18,8 @@ package cypher_test
 //     never on the targeted instance's own bag) on both write paths;
 //   - SET r = $map teardown reported -properties 3 (want 2) likewise.
 //
-// Both write paths are covered: the store-less lpgMutatorAdapter and the
-// WAL-backed walMutatorAdapter, which carried the same defect.
+// Both write paths are covered: an engine without a store and an
+// engine on a store, which carried the same defect.
 //
 // Layer: short. goleak-clean (engines/graphs are local; the WAL writer is
 // closed via t.Cleanup).
@@ -91,14 +91,14 @@ func setNullPerInstanceCounters(t *testing.T, eng *cypher.Engine) {
 }
 
 // TestSetNullParallelEdge_InMemory_CountersPerInstance is the #2501 regression
-// gate for `SET r.x = null` on the store-less write path (lpgMutatorAdapter).
+// gate for `SET r.x = null` on the store-less write path.
 func TestSetNullParallelEdge_InMemory_CountersPerInstance(t *testing.T) {
 	t.Parallel()
 	setNullPerInstanceCounters(t, counterEngine(t))
 }
 
 // TestSetNullParallelEdge_WalStore_CountersPerInstance is the #2501 regression
-// gate for `SET r.x = null` on the durable write path (walMutatorAdapter).
+// gate for `SET r.x = null` on the durable write path.
 func TestSetNullParallelEdge_WalStore_CountersPerInstance(t *testing.T) {
 	t.Parallel()
 	setNullPerInstanceCounters(t, walParallelEdgeEngine(t))

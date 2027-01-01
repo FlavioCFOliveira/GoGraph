@@ -1,7 +1,9 @@
 package cypher
 
 import (
+	"cmp"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -104,7 +106,7 @@ import (
 // fell THROUGH from an entity kind whose reconstruction failed to the scalar
 // kinds below it. Collapsing the ladder to a single "kind" would silently drop
 // that fall-through.
-type bindKind uint8
+type bindKind uint16
 
 const (
 	// bindPathChain — bopts.pathVarChain holds the name.
@@ -124,6 +126,12 @@ const (
 	// per-row path never asks the question, so recording an answer would be a
 	// fact nothing reads.
 	bindScalarUsed
+	// bindNodeOfDelete — the statement deletes, and the name holds a node by its
+	// id in this scope ([buildOpts.bindsNodeOfDelete]).
+	bindNodeOfDelete
+	// bindScannedNode — an integer in the column is known to name a node of the
+	// snapshot ([buildOpts.scannedNodes]), so no row asks the store.
+	bindScannedNode
 )
 
 // bindEntityKinds is the subset whose reconstruction can FAIL and fall through to
@@ -132,9 +140,8 @@ const (
 const bindEntityKinds = bindPathChain | bindPathVLE | bindVLERel | bindEdge
 
 // bindScalarPassThrough is the subset whose row cell is forwarded unchanged. The
-// two are distinct sets at BUILD time — the colliding-alias guard in
-// buildIRProjection reads scalarCols and not projAliasScalarCols — but the per-row
-// action they select is the same one, so the row path tests them together.
+// two are distinct sets at BUILD time, by the operator that made the column, but the
+// per-row action they select is the same one, so the row path tests them together.
 const bindScalarPassThrough = bindScalarCol | bindProjAliasScalarCol
 
 // bindMeta carries the metadata a resolved entity binding needs, taken by VALUE
@@ -158,7 +165,7 @@ type bindMeta struct {
 // those maps carried, and its entry in the closure's scalar-use analysis.
 //
 // The variable's position in the walk is also its slot in the [expr.RowContext]
-// the plan builds: [rowBindPlan.layout] names slot i after vars[i].name, so the
+// the plan builds: the plan's row schema names slot i after vars[i].name, so the
 // per-row path stores by index and never by name (rmp #2876).
 type boundVar struct {
 	name string
@@ -212,7 +219,44 @@ type bindProgram struct {
 	// scans once per evaluation site, on its first row, never per row (rmp
 	// #3352).
 	boundScans atomic.Int64
-	gated      bool
+	// use is the analysis the program was resolved with, and sheet the layout it shares
+	// with the programs resolved beside it; nil for a program resolved by a row. See
+	// [bindSheet].
+	use   map[string]*nodeScalarUse
+	sheet *bindSheet
+	gated bool
+}
+
+// bindSheet stands for one resolution of every variable of a layout: the programs that
+// one flush resolved over the same walk have the same sheet, and so the same column,
+// kind and entity metadata for each variable (rmp #3381). They differ in the analysis of
+// their expression alone.
+//
+// A projection has one plan for each item, and another for the items together. Each
+// used to compare every variable of the row with the maps of the build, at every
+// execution: 15 % of a lookup with two hops and five items. Nothing changes the maps
+// during a flush, so when one program of a sheet has been compared in full, the others
+// are what the maps would give, too ([rowBindPlan.stored]).
+//
+// Immutable once a program that holds it is published.
+type bindSheet struct{ walk schemaWalk }
+
+// sameWalk reports whether a and b are the same walk, not merely equal ones. The memo
+// hands every execution the walk that it stored.
+func sameWalk(a, b schemaWalk) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
+// sheetOf returns the sheet of a program that is resolved now over walk, or nil outside a
+// flush, where nothing ties it to other programs.
+func (b *buildOpts) sheetOf(walk schemaWalk) *bindSheet {
+	if !b.flushing {
+		return nil
+	}
+	if b.bindSheet == nil || !sameWalk(b.bindSheet.walk, walk) {
+		b.bindSheet = &bindSheet{walk: walk}
+	}
+	return b.bindSheet
 }
 
 // boundExprCap bounds how many expressions one program binds. A build site
@@ -292,21 +336,18 @@ func (m *bindMeta) equal(o *bindMeta) bool {
 		m.vleRel.equal(&o.vleRel) && m.edge.equal(&o.edge)
 }
 
-// owned returns a copy of m whose slices share no backing array with the build
-// maps it was read from (rmp #3338). A program is published to the plan-cache
+// owned returns a copy of m whose steps and segments share no backing array with the
+// build maps it was read from (rmp #3338). A program is published to the plan-cache
 // entry's memo and read by later executions, while the build that resolved it
 // goes on rewriting its maps — the Apply-arm rebase shifts pathVarChain steps in
-// place (hash_join_plan.go) — so the program must own what it reads.
+// place (hash_join_plan.go) — so the program must own what it reads. The lists of
+// relationship types are shared: they are those of the plan, which nothing changes, and a
+// copy for every item of a projection grows with the items times the types (rmp #4048).
 func (m *bindMeta) owned() bindMeta {
 	c := *m
 	c.chain.steps = slices.Clone(c.chain.steps)
 	c.path.segments = slices.Clone(c.path.segments)
-	for i := range c.path.segments {
-		c.path.segments[i].acceptedTypes = slices.Clone(c.path.segments[i].acceptedTypes)
-	}
 	c.path.leadingSteps = slices.Clone(c.path.leadingSteps)
-	c.vleRel.acceptedTypes = slices.Clone(c.vleRel.acceptedTypes)
-	c.edge.acceptedTypes = slices.Clone(c.edge.acceptedTypes)
 	return c
 }
 
@@ -347,7 +388,7 @@ func (prog *bindProgram) rowLayout() *expr.RowLayout {
 	if l := prog.layout.Load(); l != nil {
 		return l
 	}
-	l := newWalkLayout(prog.rs.walk)
+	l := newProgramLayout(prog)
 	if !prog.layout.CompareAndSwap(nil, l) {
 		return prog.layout.Load()
 	}
@@ -424,6 +465,13 @@ func newRowBindPlan(rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, floa
 // by [bindProgram.reusableFor], never by the key alone.
 func newKeyedRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, float64], scalarUse map[string]*nodeScalarUse) *rowBindPlan {
 	p := bopts.allocBindPlan()
+	if scalarUse != nil && len(rs.walk) > pruneColumnsMin && len(scalarUse) < len(rs.walk) {
+		if stored := bopts.storedLayout(key, rs, scalarUse); stored != nil {
+			rs = *stored
+		} else {
+			rs = rs.only(scalarUse)
+		}
+	}
 	p.rs, p.bopts, p.g, p.scalarUse, p.gated = rs, bopts, g, scalarUse, scalarUse != nil
 	if bopts != nil {
 		if bopts.layoutMemo != nil {
@@ -433,6 +481,37 @@ func newKeyedRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadVie
 		bopts.pendingBindPlans = p
 	}
 	return p
+}
+
+// only returns the part of rs with the names of use. A gated plan reads no other, and each
+// item of a projection has a plan: a layout of the whole row for every one of them grows
+// with the items times the columns (rmp #4048).
+func (rs rowSchema) only(use map[string]*nodeScalarUse) rowSchema {
+	walk := make(schemaWalk, 0, len(use))
+	for name := range use {
+		if col, ok := rs.cols[name]; ok {
+			walk = append(walk, schemaBinding{name: name, col: col})
+		}
+	}
+	slices.SortFunc(walk, func(a, b schemaBinding) int {
+		return cmp.Or(a.col-b.col, strings.Compare(a.name, b.name))
+	})
+	return rowSchema{cols: rs.cols, walk: walk, width: len(walk)}
+}
+
+// storedLayout returns the layout [rowSchema.only] would make of rs for use, from the
+// program stored for key when that one was narrowed from the same snapshot for the same
+// analysis, or nil. Without it each execution made and sorted the layout of each item
+// again (rmp #3381).
+func (b *buildOpts) storedLayout(key any, rs rowSchema, use map[string]*nodeScalarUse) *rowSchema {
+	if b == nil || b.layoutMemo == nil || key == nil {
+		return nil
+	}
+	prog := b.layoutMemo.program(key)
+	if prog == nil || !sameMap(prog.rs.cols, rs.cols) || !sameMap(prog.use, use) {
+		return nil
+	}
+	return &prog.rs
 }
 
 // allocBindPlan returns a zero [rowBindPlan] for this build (rmp #3345).
@@ -486,7 +565,7 @@ func (b *buildOpts) allocBindPlan() *rowBindPlan {
 // it does not spell — yields the ungated plan, exactly as before.
 //
 // A named variable is loaded exactly as the ungated plan loads it, because
-// [populateRowCtx], [relLazyRoute] and [buildEdgeProps] treat a needsWholeNode use
+// [populateRowCtx] treats a needsWholeNode use
 // as no use at all; the plan differs only by the variables it omits, which the
 // expression cannot read. Its contexts are always built on fresh slots (see
 // [rowBindPlan.fresh]).
@@ -507,6 +586,21 @@ func newWalkLayout(walk schemaWalk) *expr.RowLayout {
 	return expr.NewRowLayout(names)
 }
 
+// newProgramLayout is [newWalkLayout] for a bind program: it also marks the
+// slots of the scalar columns [populateRowCtx] passes through unchanged, so a
+// subquery correlated on such a variable keeps it a scalar inside its body
+// ([outerScalars]). vars[i] is the variable of walk[i].
+func newProgramLayout(prog *bindProgram) *expr.RowLayout {
+	walk := prog.rs.walk
+	names := make([]string, len(walk))
+	scalar := make([]bool, len(walk))
+	for i, w := range walk {
+		names[i] = w.name
+		scalar[i] = i < len(prog.vars) && prog.vars[i].kind&bindScalarPassThrough != 0
+	}
+	return expr.NewScalarRowLayout(names, scalar)
+}
+
 // flushBindPlans resolves every [rowBindPlan] made since the last flush and
 // empties the log. It is called at every scope boundary of the build — see the
 // file comment for the list and for why each one must resolve BEFORE it rewrites
@@ -515,6 +609,7 @@ func (b *buildOpts) flushBindPlans() {
 	if b == nil {
 		return
 	}
+	b.flushing = true
 	for p := b.pendingBindPlans; p != nil; {
 		next := p.nextPending
 		p.nextPending = nil
@@ -522,6 +617,7 @@ func (b *buildOpts) flushBindPlans() {
 		p = next
 	}
 	b.pendingBindPlans = nil
+	b.flushing, b.bindSheet = false, nil
 }
 
 // scopeFacts is the name-keyed per-variable state of one scope: the three
@@ -673,6 +769,22 @@ func (b *buildOpts) endScope(keep func(string) bool, scalarOut []string) {
 	}
 }
 
+// dropVariable resolves the plans made so far, which read the variable name, then drops
+// its facts: the name binds another variable from here on. A nil receiver is a no-op.
+func (b *buildOpts) dropVariable(name string) {
+	if b == nil {
+		return
+	}
+	b.flushBindPlans()
+	delete(b.scalarCols, name)
+	delete(b.projAliasScalarCols, name)
+	delete(b.aggKeyScalarCols, name)
+	delete(b.edgeVarMeta, name)
+	delete(b.pathVarMeta, name)
+	delete(b.pathVarChain, name)
+	delete(b.vleRelMeta, name)
+}
+
 // dropFacts deletes from m every name keep does not report.
 func dropFacts[V any](m map[string]V, keep func(string) bool) {
 	for name := range m {
@@ -755,7 +867,7 @@ func (p *rowBindPlan) resolveSlow() *bindProgram {
 		memo = p.bopts.layoutMemo
 	}
 	if memo != nil {
-		if prog := memo.program(p.key); prog != nil && prog.reusableFor(p) {
+		if prog := p.stored(memo); prog != nil {
 			if memo.counting {
 				memo.progHits.Add(1)
 			}
@@ -768,9 +880,35 @@ func (p *rowBindPlan) resolveSlow() *bindProgram {
 	}
 	prog := p.resolve()
 	if memo != nil {
+		prog.use, prog.sheet = p.scalarUse, p.bopts.sheetOf(p.rs.walk)
 		memo.storeProgram(p.key, prog)
 	}
 	p.prog.Store(prog)
+	return prog
+}
+
+// stored returns the program of memo that p would resolve to now, or nil. The proof is
+// [bindProgram.reusableFor], which looks at every variable of the row; it is taken once
+// for each [bindSheet] of a flush.
+func (p *rowBindPlan) stored(memo *layoutMemo) *bindProgram {
+	prog := memo.program(p.key)
+	if prog == nil {
+		return nil
+	}
+	b := p.bopts
+	if b.flushing && prog.sheet != nil && prog.sheet == b.bindSheet && prog.gated == p.gated &&
+		prog.rs.width == p.rs.width && sameWalk(prog.sheet.walk, p.rs.walk) && sameMap(prog.use, p.scalarUse) {
+		return prog
+	}
+	if memo.counting {
+		memo.progProofs.Add(1)
+	}
+	if !prog.reusableFor(p) {
+		return nil
+	}
+	if b.flushing && prog.sheet != nil && sameWalk(prog.sheet.walk, p.rs.walk) {
+		b.bindSheet = prog.sheet
+	}
 	return prog
 }
 
@@ -817,6 +955,12 @@ func resolveBoundVar(w schemaBinding, b *buildOpts, scalarUse map[string]*nodeSc
 			if _, ok := b.projAliasScalarCols[w.name]; ok {
 				v.kind |= bindProjAliasScalarCol
 			}
+		}
+		if b.bindsNodeOfDelete(w.name) {
+			v.kind |= bindNodeOfDelete
+		}
+		if _, ok := b.scannedNodes()[w.name]; ok {
+			v.kind |= bindScannedNode
 		}
 	}
 	if scalarUse != nil {

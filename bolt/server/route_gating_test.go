@@ -85,7 +85,7 @@ func TestServe_RouteAfterHello_ReturnsTable(t *testing.T) {
 // TestServe_DecodeError_Sanitised verifies that an undecodable request (a
 // well-framed PackStream struct carrying an unknown Bolt message tag) yields a
 // sanitised FAILURE: a generic message under Neo.ClientError.Request.Invalid,
-// NOT the raw internal "proto: unknown request tag 0x.." string. The connection
+// NOT the raw internal "proto: unknown request tag 0x.." string. After the login the connection
 // is not torn down by the decode-error path, so a follow-up GOODBYE still
 // completes cleanly.
 func TestServe_DecodeError_Sanitised(t *testing.T) {

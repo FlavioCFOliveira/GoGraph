@@ -59,11 +59,16 @@ type RollUpApply struct {
 	maxItems int
 
 	// mem is the operator's statement memory account (rmp #3378): each collected
-	// element grows it by memRollUpItem while the list is built, and listBytes is
+	// element grows it by its size while the list is built, and listBytes is
 	// returned when the next outer row starts, because the finished list belongs
 	// to the consumer from then on.
 	mem       memtrack.Local
 	listBytes int64
+
+	// appends reports that outer is a RollUpApply too, and chain is the number of them
+	// over the lowest one, which they share.
+	appends bool
+	chain   *int
 
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
@@ -89,7 +94,15 @@ func NewRollUpApply(outer, inner Operator, arg *Argument, listEval func(Row) (ex
 // and a positive value is used verbatim. The encoding is resolved once here so
 // the drain loop compares against a single non-negative ceiling.
 func NewRollUpApplyN(outer, inner Operator, arg *Argument, listEval func(Row) (expr.Value, error), maxItems int) *RollUpApply {
+	lower, appends := outer.(*RollUpApply)
+	chain := new(int)
+	if appends {
+		chain = lower.chain
+		*chain++
+	}
 	return &RollUpApply{
+		appends:  appends,
+		chain:    chain,
 		outer:    outer,
 		inner:    inner,
 		arg:      arg,
@@ -144,12 +157,22 @@ func (op *RollUpApply) Next(out *Row) (bool, error) {
 		return false, nil
 	}
 
-	// Stable snapshot of the outer row.
-	cp := make(Row, len(outerRow))
-	copy(cp, outerRow)
+	// The output row, outerRow... || list, is also the stable snapshot the inner plan
+	// reads: a statement can hold as many of these operators as it has columns.
+	// The operators of a chain append to one row, in which the lowest left room.
+	n := len(outerRow)
+	if op.appends && cap(outerRow) > n {
+		op.outBuf = outerRow[:n+1]
+	} else {
+		if cap(op.outBuf) < n+1+*op.chain {
+			op.outBuf = make([]expr.Value, n+1, n+1+*op.chain)
+		}
+		op.outBuf = op.outBuf[:n+1]
+		copy(op.outBuf, outerRow)
+	}
 
 	// Seed and re-init the inner plan.
-	op.arg.SetOuterRow(cp)
+	op.arg.SetOuterRow(op.outBuf[:n:n])
 	if err := op.inner.Init(op.ctx); err != nil {
 		return false, err
 	}
@@ -160,14 +183,7 @@ func (op *RollUpApply) Next(out *Row) (bool, error) {
 		return false, err
 	}
 
-	// Build output: outerRow... || list.
-	need := len(cp) + 1
-	if cap(op.outBuf) < need {
-		op.outBuf = make([]expr.Value, need)
-	}
-	op.outBuf = op.outBuf[:need]
-	copy(op.outBuf, cp)
-	op.outBuf[len(cp)] = list
+	op.outBuf[n] = list
 	*out = op.outBuf
 	return true, nil
 }
@@ -178,11 +194,12 @@ func (op *RollUpApply) Next(out *Row) (bool, error) {
 // The list is bounded by op.maxItems (the shared collect() budget): once the
 // next append would push the list past the ceiling, the drain aborts with
 // [funcs.ErrCollectItemsExceeded] so a supernode anchor cannot build an
-// unbounded list while the engine holds the visibility barrier. A zero ceiling
+// unbounded list. A zero ceiling
 // is the explicit opt-out (no cap). Cancellation is honoured per inner row and,
 // for very large lists, every 4096 collected items.
 func (op *RollUpApply) drainInner() (expr.ListValue, error) {
 	var list expr.ListValue
+	var nested expr.NestedElements
 	for {
 		if err := op.ctx.Err(); err != nil {
 			return nil, err
@@ -211,14 +228,15 @@ func (op *RollUpApply) drainInner() (expr.ListValue, error) {
 		// Bound the list with the shared buffering-aggregator budget before the
 		// append (#1298). len(list) is the count already collected, so the check
 		// fires when adding this element would exceed the ceiling.
-		if op.maxItems > 0 && len(list) >= op.maxItems {
+		if op.maxItems > 0 && len(list) >= op.maxItems || nested.Exceed(v, op.maxItems) {
 			return nil, funcs.ErrCollectItemsExceeded
 		}
 		if op.mem.Active() {
-			if err := op.mem.Grow(memRollUpItem); err != nil {
+			size := expr.HeapSize(v) + memRollUpItem
+			if err := op.mem.Grow(size); err != nil {
 				return nil, err
 			}
-			op.listBytes += memRollUpItem
+			op.listBytes += size
 		}
 		list = append(list, v)
 		// Per-collected-item cancellation: the outer per-inner-row ctx.Err()

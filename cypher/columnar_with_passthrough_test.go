@@ -32,14 +32,15 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestColumnarScalarPassthrough_ByteIdentity_Scalars drives every scalar kind
 // through a WITH-projection scalar-column passthrough and checks the columnar and
 // row paths agree at the sink.
 func TestColumnarScalarPassthrough_ByteIdentity_Scalars(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		set      bool
@@ -102,10 +103,14 @@ func TestColumnarScalarPassthrough_ByteIdentity_Scalars(t *testing.T) {
 // scan → ColumnarFilter → ColumnarProject → scalar-passthrough ColumnarProject
 // chain — across every kind in the mixed graph.
 func TestColumnarScalarPassthrough_ByteIdentity_Filtered(t *testing.T) {
-	colRes, colVals := drainFilteredValues(t, mixedFilterGraph(t),
+	t.Parallel()
+	// One graph for both arms: the paged engine assigns ids in no fixed
+	// order (FINDING 5763), so twin graphs scan in different orders.
+	shared := mixedFilterGraph(t)
+	colRes, colVals := drainFilteredValues(t, shared,
 		"MATCH (n) WHERE n.v >= 0 WITH n.v AS v RETURN v")
 	defer func() { _ = colRes.Close() }()
-	rowRes, rowVals := drainFilteredValues(t, mixedFilterGraph(t),
+	rowRes, rowVals := drainFilteredValues(t, shared,
 		"MATCH (n) WHERE coalesce(n.v) >= 0 WITH coalesce(n.v) AS v RETURN v")
 	defer func() { _ = rowRes.Close() }()
 
@@ -142,7 +147,7 @@ func heteroTwoPropGraph(t *testing.T) *lpg.Graph[string, float64] {
 		{false, true, lpg.PropertyValue{}, lpg.Float64Value(math.NaN())},
 		{true, true, lpg.DateValue(time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)), lpg.Int64Value(-7)},
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i, r := range rows {
 		key := padKey(i)
 		if err := g.AddNode(key); err != nil {
@@ -192,15 +197,19 @@ func drainTwoCols(t *testing.T, g *lpg.Graph[string, float64], query, c0, c1 str
 // TestColumnarScalarPassthrough_ReorderRename proves a passthrough that reorders
 // and renames two materialised scalar columns stays byte-identical to the row path.
 func TestColumnarScalarPassthrough_ReorderRename(t *testing.T) {
+	t.Parallel()
 	// Columnar: inner WITH materialises v and w; outer RETURN reorders to (w, v)
 	// and renames them (b, a). Both items are bare scalar variables → passthrough.
 	const colQ = "MATCH (n) WITH n.v AS v, n.w AS w RETURN w AS b, v AS a"
 	// Row reference: coalesce disqualifies the inner columnar projection.
 	const rowQ = "MATCH (n) WITH coalesce(n.v) AS v, coalesce(n.w) AS w RETURN w AS b, v AS a"
 
-	colRes, colPairs := drainTwoCols(t, heteroTwoPropGraph(t), colQ, "b", "a")
+	// One graph for both arms: the paged engine assigns ids in no fixed
+	// order (FINDING 5763), so twin graphs scan in different orders.
+	shared := heteroTwoPropGraph(t)
+	colRes, colPairs := drainTwoCols(t, shared, colQ, "b", "a")
 	defer func() { _ = colRes.Close() }()
-	rowRes, rowPairs := drainTwoCols(t, heteroTwoPropGraph(t), rowQ, "b", "a")
+	rowRes, rowPairs := drainTwoCols(t, shared, rowQ, "b", "a")
 	defer func() { _ = rowRes.Close() }()
 
 	if colRes.matChunk == nil {
@@ -222,10 +231,14 @@ func TestColumnarScalarPassthrough_ReorderRename(t *testing.T) {
 // TestColumnarScalarPassthrough_SelectSubset proves selecting a subset of the
 // materialised scalar columns is byte-identical to the row path.
 func TestColumnarScalarPassthrough_SelectSubset(t *testing.T) {
-	colRes, colVals := drainScalarProjection(t, heteroTwoPropGraph(t),
+	t.Parallel()
+	// One graph for both arms: the paged engine assigns ids in no fixed
+	// order (FINDING 5763), so twin graphs scan in different orders.
+	shared := heteroTwoPropGraph(t)
+	colRes, colVals := drainScalarProjection(t, shared,
 		"MATCH (n) WITH n.v AS v, n.w AS w RETURN v")
 	defer func() { _ = colRes.Close() }()
-	rowRes, rowVals := drainScalarProjection(t, heteroTwoPropGraph(t),
+	rowRes, rowVals := drainScalarProjection(t, shared,
 		"MATCH (n) WITH coalesce(n.v) AS v, coalesce(n.w) AS w RETURN v")
 	defer func() { _ = rowRes.Close() }()
 

@@ -6,8 +6,6 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/search/centrality"
 )
 
@@ -28,14 +26,12 @@ import (
 func TestRecommendation_PersonalisedPageRank(t *testing.T) {
 	t.Parallel()
 
-	a := adjlist.New[int, struct{}](adjlist.Config{})
+	var a arcs
 
 	addClique := func(start, end int) {
 		for i := start; i <= end; i++ {
 			for j := i + 1; j <= end; j++ {
-				if err := a.AddEdge(i, j, struct{}{}); err != nil {
-					t.Fatalf("AddEdge(%d–%d): %v", i, j, err)
-				}
+				a.add(i, j)
 			}
 		}
 	}
@@ -44,16 +40,11 @@ func TestRecommendation_PersonalisedPageRank(t *testing.T) {
 	addClique(5, 9) // clique B
 
 	// Single bridge between the two cliques.
-	if err := a.AddEdge(4, 5, struct{}{}); err != nil {
-		t.Fatalf("AddEdge bridge (4–5): %v", err)
-	}
+	a.add(4, 5)
 
-	c := csr.BuildFromAdjList(a).BuildSymmetric() // the clusters are undirected
+	c := a.csr().BuildSymmetric() // the clusters are undirected
 
-	srcID, ok := a.Mapper().Lookup(0)
-	if !ok {
-		t.Fatal("node 0 not interned")
-	}
+	srcID := graph.NodeID(0) // denseCSR: a node's id is its key
 
 	scores, err := centrality.PersonalisedPushPageRankCtx(context.Background(), c, srcID, centrality.DefaultPPRPushOptions())
 	if err != nil {
@@ -88,8 +79,7 @@ func TestRecommendation_PersonalisedPageRank(t *testing.T) {
 
 	// --- Cluster A > Cluster B (all pairs) ---
 	nodeID := func(key int) graph.NodeID {
-		id, _ := a.Mapper().Lookup(key)
-		return id
+		return graph.NodeID(key)
 	}
 
 	minA := math.Inf(1)

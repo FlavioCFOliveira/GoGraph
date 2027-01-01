@@ -21,8 +21,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestDetachDelete_Hub1000Leaves(t *testing.T) {
@@ -30,7 +29,7 @@ func TestDetachDelete_Hub1000Leaves(t *testing.T) {
 
 	const leaves = 1_000
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Create hub via Cypher so the label index knows about it.
@@ -53,11 +52,8 @@ func TestDetachDelete_Hub1000Leaves(t *testing.T) {
 	drainRunInTx(t, eng, `MATCH (n:Hub {name:"hub"}) DETACH DELETE n`)
 
 	// Hub must be gone from the label index.
-	lid, ok := g.Registry().Lookup("Hub")
-	if ok {
-		if len(labelIndexMembers(g, lid)) != 0 {
-			t.Fatal("hub node still in Hub label index after DETACH DELETE")
-		}
+	if len(portILabelled(t, g, "Hub")) != 0 {
+		t.Fatal("hub node still carries the Hub label after DETACH DELETE")
 	}
 
 	// Leaves must all survive (they have no labels but they are in the mapper).
@@ -65,7 +61,7 @@ func TestDetachDelete_Hub1000Leaves(t *testing.T) {
 	// using the LPG API. We iterate the mapper directly for speed.
 	// Expected: 1_000 leaf keys still present.
 	leafCount := 0
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 		if len(key) >= 4 && key[:4] == "leaf" {
 			leafCount++
 		}
@@ -76,7 +72,7 @@ func TestDetachDelete_Hub1000Leaves(t *testing.T) {
 	}
 
 	// Hub edges must be gone: no node should have edges to/from hubKey.
-	if g.AdjList().HasEdge(hubKey, "leaf0") {
+	if lpgtest.HasEdge(t, g, hubKey, "leaf0") {
 		t.Error("edge hub->leaf0 still present after DETACH DELETE")
 	}
 }
@@ -88,7 +84,7 @@ func TestDetachDelete_HubCount(t *testing.T) {
 
 	const leaves = 10
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

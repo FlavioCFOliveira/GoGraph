@@ -19,8 +19,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // memoPinnedView returns a view of g at a snapshot pinned for the test's lifetime.
@@ -59,7 +59,7 @@ func evalOn(t *testing.T, pe *patternEvaluator, pp *ast.PathPattern, id graph.No
 // AWARDED_TO it, and every even entity one more :Contract source AWARDED_BY it.
 func q077Graph(t *testing.T, n, per int) (*lpg.Graph[string, float64], []graph.NodeID) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	edge := func(src, dst, typ string) {
 		if err := g.AddEdgeLabeled(src, dst, 1, typ); err != nil {
 			t.Fatalf("AddEdgeLabeled: %v", err)
@@ -77,7 +77,7 @@ func q077Graph(t *testing.T, n, per int) (*lpg.Graph[string, float64], []graph.N
 		if i%2 == 0 {
 			edge(fmt.Sprintf("b%d", i), e, "AWARDED_BY")
 		}
-		id, _ := g.AdjList().Mapper().Lookup(e)
+		id := lpgtest.NodeID(t, g, e)
 		ids[i] = id
 	}
 	return g, ids
@@ -258,14 +258,9 @@ func TestPatternVerdictMemo_MatchesUnmemoised(t *testing.T) {
 	t.Parallel()
 	g := incomingDiffFixture(t)
 	view := memoPinnedView(t, g)
-	mapper := g.AdjList().Mapper()
 	ids := make([]graph.NodeID, 0, 40)
 	for i := range 40 {
-		id, ok := mapper.Lookup(fmt.Sprintf("n%02d", i))
-		if !ok {
-			t.Fatalf("n%02d not interned", i)
-		}
-		ids = append(ids, id)
+		ids = append(ids, lpgtest.NodeID(t, g, fmt.Sprintf("n%02d", i)))
 	}
 	for name, pp := range memoDiffPatterns() {
 		on, off := memoEvaluator(view, true), memoEvaluator(view, false)
@@ -365,38 +360,32 @@ func TestPatternVerdictMemo_SeesOwnWrites(t *testing.T) {
 	}
 }
 
-// TestIncomingWalk_ResolvesTypesOnce is the gate of the type-id half of
-// rmp #3344: the existence walk looks each requested type up by name once per
-// evaluation, whatever the in-degree — the baseline looked it up per slot, so
-// at least once per source.
-func TestIncomingWalk_ResolvesTypesOnce(t *testing.T) {
+// TestIncomingWalk_TypedVerdicts pins the verdicts of the typed incoming
+// existence walk of rmp #3344 over a high in-degree target: a hit on the last
+// slot's type, a miss on the far label, a miss on the type, a two-type union
+// and an unknown type. (The per-evaluation type-lookup counter the walk was
+// also gated on belonged to the deleted in-memory engine's evaluator.)
+func TestIncomingWalk_TypedVerdicts(t *testing.T) {
 	t.Parallel()
 	const n = 256
 	g := inDegreeGraph(t, n)
 	view := memoPinnedView(t, g)
 	for _, tc := range []struct {
-		name    string
-		pp      *ast.PathPattern
-		key     string
-		want    bool
-		lookups uint64
+		name string
+		pp   *ast.PathPattern
+		key  string
+		want bool
 	}{
-		{"hit, last slot type", incomingHopTypes([]string{"B"}, "Src"), "u", true, 1},
-		{"miss on label", incomingHopTypes([]string{"B"}, "Nope"), "u", false, 1},
-		{"miss on type", incomingHopTypes([]string{"R"}, ""), "u", false, 1},
-		{"two types", incomingHopTypes([]string{"Z", "R"}, ""), "t", true, 2},
-		{"unknown type", incomingHopTypes([]string{"Z"}, ""), "u", false, 1},
+		{"hit, last slot type", incomingHopTypes([]string{"B"}, "Src"), "u", true},
+		{"miss on label", incomingHopTypes([]string{"B"}, "Nope"), "u", false},
+		{"miss on type", incomingHopTypes([]string{"R"}, ""), "u", false},
+		{"two types", incomingHopTypes([]string{"Z", "R"}, ""), "t", true},
+		{"unknown type", incomingHopTypes([]string{"Z"}, ""), "u", false},
 	} {
 		pe := memoEvaluator(view, false)
-		id, _ := g.AdjList().Mapper().Lookup(tc.key)
+		id := lpgtest.NodeID(t, g, tc.key)
 		if got := evalOn(t, pe, tc.pp, id); got != tc.want {
 			t.Fatalf("%s: verdict %v, want %v", tc.name, got, tc.want)
-		}
-		if pe.relTypeLookups != tc.lookups {
-			t.Errorf("%s: %d type-name lookups over in-degree %d, want %d", tc.name, pe.relTypeLookups, n, tc.lookups)
-		}
-		if pe.incomingEntryReads == 0 {
-			t.Errorf("%s: no source visited: the counter did not observe the walk", tc.name)
 		}
 	}
 }

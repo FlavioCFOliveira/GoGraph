@@ -56,8 +56,9 @@ s
 ---
 "y"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1c: COMMIT
+step s2ix: <... completed>
 step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -95,33 +96,8 @@ s
 ---
 "y"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s1c: COMMIT
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s1w s1cr s2ix s2x s2v7 s1c
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
@@ -134,33 +110,8 @@ s
 ---
 "y"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-step s1c: COMMIT
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s1w s2ix s1cr s1c s2x s2v7
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
@@ -168,13 +119,14 @@ s
 ---
 "x"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
 s  
 ---
 "y"
 (1 row)
 step s1c: COMMIT
+step s2ix: <... completed>
 step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -207,38 +159,13 @@ s
 ---
 "x"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
 s  
 ---
 "y"
 (1 row)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s1c: COMMIT
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s1w s2ix s1cr s2x s2v7 s1c
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
@@ -246,38 +173,13 @@ s
 ---
 "x"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
 s  
 ---
 "y"
 (1 row)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-step s1c: COMMIT
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s1w s2ix s2x s1cr s1c s2v7
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
@@ -285,38 +187,8 @@ s
 ---
 "x"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
-s  
----
-"y"
-(1 row)
-step s1c: COMMIT
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s1w s2ix s2x s1cr s2v7 s1c
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
@@ -324,38 +196,8 @@ s
 ---
 "x"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
-s  
----
-"y"
-(1 row)
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-step s1c: COMMIT
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s1w s2ix s2x s2v7 s1cr s1c
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
@@ -363,41 +205,11 @@ s
 ---
 "x"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
-s  
----
-"y"
-(1 row)
-step s1c: COMMIT
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s2ix s1w s1cr s1c s2x s2v7
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
 s  
 ---
@@ -409,6 +221,7 @@ s
 "y"
 (1 row)
 step s1c: COMMIT
+step s2ix: <... completed>
 step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -436,7 +249,7 @@ seek|scan
 (1 row)
 
 starting permutation: s2ix s1w s1cr s2x s1c s2v7
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
 s  
 ---
@@ -447,35 +260,10 @@ s
 ---
 "y"
 (1 row)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s1c: COMMIT
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s2ix s1w s1cr s2x s2v7 s1c
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
 s  
 ---
@@ -486,302 +274,47 @@ s
 ---
 "y"
 (1 row)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-step s1c: COMMIT
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s2ix s1w s2x s1cr s1c s2v7
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
 s  
 ---
 "x"
 (1 row)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
-s  
----
-"y"
-(1 row)
-step s1c: COMMIT
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s2ix s1w s2x s1cr s2v7 s1c
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
 s  
 ---
 "x"
 (1 row)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
-s  
----
-"y"
-(1 row)
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-step s1c: COMMIT
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s2ix s1w s2x s2v7 s1cr s1c
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
 s  
 ---
 "x"
 (1 row)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
-s  
----
-"y"
-(1 row)
-step s1c: COMMIT
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s2ix s2x s1w s1cr s1c s2v7
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
-s  
----
-"x"
-(1 row)
-step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
-s  
----
-"y"
-(1 row)
-step s1c: COMMIT
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s2ix s2x s1w s1cr s2v7 s1c
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
-s  
----
-"x"
-(1 row)
-step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
-s  
----
-"y"
-(1 row)
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-step s1c: COMMIT
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s2ix s2x s1w s2v7 s1cr s1c
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
-s  
----
-"x"
-(1 row)
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
-s  
----
-"y"
-(1 row)
-step s1c: COMMIT
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix
 
 starting permutation: s2ix s2x s2v7 s1w s1cr s1c
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
-step s2x: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
-step s2v7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-step s1w: MATCH (n:L {name:'n7'}) SET n.s = 'x' RETURN n.s AS s
-s  
----
-"x"
-(1 row)
-step s1cr: CREATE (n:L {name:'c1', s:'y'}) RETURN n.s AS s
-s  
----
-"y"
-(1 row)
-step s1c: COMMIT
-final fx: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fy: MATCH (n:L {s:'y'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'y' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-1   |1   
-(1 row)
-final fv7: MATCH (n:L {s:'v7'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'v7' RETURN seek, count(m) AS scan
-seek|scan
-----+----
-0   |0   
-(1 row)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
+step s2x: INVALID PERMUTATION — session s2 is still blocked on s2ix

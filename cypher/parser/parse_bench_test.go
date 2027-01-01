@@ -1,6 +1,6 @@
 package parser
 
-// parse_bench_test.go — cost of the parse front end (normalize → lex → parse →
+// parse_bench_test.go — cost of the parse front end (lex → parse →
 // AST walk) on representative queries.
 //
 // Added with rmp #2167, which fills the token stream before parsing so the

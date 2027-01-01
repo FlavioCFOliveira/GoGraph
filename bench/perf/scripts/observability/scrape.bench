@@ -13,7 +13,7 @@ workers = sweep(w: 1, 8, 64, 256, 1024)
 ---
 ResetSystem(erase: true)
 MetricsBackend
-CypherEngine(plancache: "warm", csrpaircache: "on")
+CypherEngine(plancache: "warm")
 MetricsEmitFixture
 { "Populate"
   CypherQueries(width: 1)

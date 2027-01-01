@@ -14,7 +14,7 @@ k
 (1 row)
 step s1c: COMMIT
 step s2ddl: CREATE CONSTRAINT k_unique FOR (n:K) REQUIRE n.k IS UNIQUE
-ERROR: cypher: cannot create UNIQUE constraint on (:K).k: exec: constraint violation: UNIQUE constraint on (K).k: pre-existing data contains duplicate value "a"
+ERROR: cypher: cannot create UNIQUE constraint on (:K).k: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
 final fa: MATCH (n:K {k:'a'}) RETURN n.v AS v ORDER BY v
 v     
 ------
@@ -38,45 +38,50 @@ k
 ---
 "a"
 (1 row)
-step s2ddl: CREATE CONSTRAINT k_unique FOR (n:K) REQUIRE n.k IS UNIQUE
+step s2ddl: CREATE CONSTRAINT k_unique FOR (n:K) REQUIRE n.k IS UNIQUE <waiting ...>
 step s1c: COMMIT
-ERROR: constraint "k_unique": exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
+step s2ddl: <... completed>
+ERROR: cypher: cannot create UNIQUE constraint on (:K).k: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
 final fa: MATCH (n:K {k:'a'}) RETURN n.v AS v ORDER BY v
 v     
 ------
+"dup" 
 "orig"
-(1 row)
+(2 rows)
 final fseek: MATCH (n:K {k:'a'}) WITH count(n) AS seek OPTIONAL MATCH (m:K) WHERE m.k + '' = 'a' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
-1   |1   
+2   |2   
 (1 row)
 final fschema: <schema>
-kind      |name       |definition   
-----------+-----------+-------------
-index     |__uniq__K.k|             
-constraint|k_unique   |UNIQUE (:K).k
-(2 rows)
+kind|name|definition
+----+----+----------
+none|    |          
+(1 row)
 
 starting permutation: s2ddl s1w s1c
-step s2ddl: CREATE CONSTRAINT k_unique FOR (n:K) REQUIRE n.k IS UNIQUE
+step s2ddl: CREATE CONSTRAINT k_unique FOR (n:K) REQUIRE n.k IS UNIQUE <waiting ...>
 step s1w: CREATE (n:K {k:'a', v:'dup'}) RETURN n.k AS k
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
+k  
+---
+"a"
+(1 row)
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+step s2ddl: <... completed>
+ERROR: cypher: cannot create UNIQUE constraint on (:K).k: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
 final fa: MATCH (n:K {k:'a'}) RETURN n.v AS v ORDER BY v
 v     
 ------
+"dup" 
 "orig"
-(1 row)
+(2 rows)
 final fseek: MATCH (n:K {k:'a'}) WITH count(n) AS seek OPTIONAL MATCH (m:K) WHERE m.k + '' = 'a' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
-1   |1   
+2   |2   
 (1 row)
 final fschema: <schema>
-kind      |name       |definition   
-----------+-----------+-------------
-index     |__uniq__K.k|             
-constraint|k_unique   |UNIQUE (:K).k
-(2 rows)
+kind|name|definition
+----+----+----------
+none|    |          
+(1 row)

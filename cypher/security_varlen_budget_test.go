@@ -34,8 +34,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // secCypherBuildChain creates a directed chain Hub{id:0}-[:R]->Hub{id:1}-> … ->Hub{id:K}
@@ -87,7 +86,7 @@ func secCypherCountRows(t *testing.T, eng *cypher.Engine, q string) int {
 // new cap bounds only pathological aggregate work, never legitimate fan-out.
 func TestSec_Cypher_VarLen_BoundedMultiRowStillSucceeds(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	const k = 8 // chain length; VLE [:R*1..8] from the head reaches 8 nodes.
@@ -121,7 +120,7 @@ func TestSec_Cypher_VarLen_BoundedMultiRowStillSucceeds(t *testing.T) {
 // invisible on any tiny graph (which is all openCypher TCK graphs are).
 func TestSec_Cypher_VarLen_UnboundedStarTerminates(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	const k = 8

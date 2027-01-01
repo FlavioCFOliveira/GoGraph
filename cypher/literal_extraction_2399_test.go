@@ -11,8 +11,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // These tests pin plan-cache literal extraction (rmp #2399,
@@ -84,7 +83,7 @@ func litCanon(v any) string {
 // 'a0'..'a7', with an outgoing :T chain 0->1->...->7.
 func litEngine(t testing.TB, extraction bool) *Engine {
 	t.Helper()
-	e := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	e := NewEngine(lpgtest.StringFloat64(t))
 	e.literalExtractionOff = !extraction
 	var b strings.Builder
 	b.WriteString("CREATE ")
@@ -108,6 +107,7 @@ func litEngine(t testing.TB, extraction bool) *Engine {
 // differ only in a hoistable literal share ONE plan-cache entry, and each still
 // returns its own rows.
 func TestLiteralExtraction_SharesOneEntry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := litEngine(t, true)
 	for id := range 8 {
@@ -134,6 +134,7 @@ func TestLiteralExtraction_SharesOneEntry(t *testing.T) {
 // a statement that differs in kind, property, structure, or a position the gate
 // refuses never shares an entry with the first one.
 func TestLiteralExtraction_SemanticDifferenceGetsItsOwnEntry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := litEngine(t, true)
 	steps := []struct {
@@ -172,6 +173,7 @@ func TestLiteralExtraction_SemanticDifferenceGetsItsOwnEntry(t *testing.T) {
 // entry compiled for some OTHER literal, and checks every answer against an
 // engine that keys on raw text.
 func TestLiteralExtraction_KeyNeverServesAnotherQuery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	on, off := litEngine(t, true), litEngine(t, false)
 	shapes := []func(r *rand.Rand) string{
@@ -207,6 +209,7 @@ func TestLiteralExtraction_KeyNeverServesAnotherQuery(t *testing.T) {
 // On base 77051b9e every one of these returned no error on this graph. Each must
 // now fail exactly as the raw text does.
 func TestLiteralExtraction_Defect1_CompileErrorsKept(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	on, off := litEngine(t, true), litEngine(t, false)
 	for _, q := range []string{
@@ -235,6 +238,7 @@ func TestLiteralExtraction_Defect1_CompileErrorsKept(t *testing.T) {
 // different columns never share an entry. On base 77051b9e the column read
 // "any(x IN ['a', 'b'] WHERE x = $`  auto_0`)" for both.
 func TestLiteralExtraction_Defect2_ColumnNamedByItsOwnText(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := litEngine(t, true)
 	for _, q := range []string{
@@ -256,6 +260,7 @@ func TestLiteralExtraction_Defect2_ColumnNamedByItsOwnText(t *testing.T) {
 // identifier>). On base 77051b9e the hoisted 'zz' literal was ALSO named
 // `  auto_0` and overwrote the caller's value, so this returned no row.
 func TestLiteralExtraction_Defect3_UserParameterWithReservedName(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := litEngine(t, true)
 	q := "MATCH (n:Account) WHERE n.name = $`" + parser.AutoParamPrefix + "0` AND n.tag <> 'zz' RETURN n.id AS id"
@@ -269,6 +274,7 @@ func TestLiteralExtraction_Defect3_UserParameterWithReservedName(t *testing.T) {
 // marker: a shape the gate refuses stores one marker under its rewritten text,
 // and every statement of that shape is then keyed on its raw text.
 func TestLiteralExtraction_RefusedShapeIsDecidedOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := litEngine(t, true)
 	// `n.l[1]` is a subscript (S13): refused by the gate.
@@ -295,6 +301,7 @@ func TestLiteralExtraction_RefusedShapeIsDecidedOnce(t *testing.T) {
 // rewrite does not compile: the statement still runs on its raw text, and a
 // caller whose query IS the marker's text gets the compile error back.
 func TestLiteralExtraction_CompileErrorMarker(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := litEngine(t, true)
 	q := "MATCH (n:Account {id: 5}) RETURN n.id AS id"
@@ -315,12 +322,13 @@ func TestLiteralExtraction_CompileErrorMarker(t *testing.T) {
 // TestLiteralExtraction_MergeBindsTypedValues pins mergeAutoParams: integers bind
 // as IntegerValue and strings as StringValue, and the caller's map is untouched.
 func TestLiteralExtraction_MergeBindsTypedValues(t *testing.T) {
+	t.Parallel()
 	user := map[string]expr.Value{"u": expr.IntegerValue(1)}
 	_, auto, ok := parser.StripLiterals("MATCH (n {a: 'x', b: 42}) RETURN n")
 	if !ok {
 		t.Fatal("not rewritten")
 	}
-	got := mergeAutoParams(user, auto)
+	got := mergeAutoParams(user, hoistedLiterals{params: auto})
 	if len(user) != 1 || len(got) != 3 {
 		t.Fatalf("user %v, merged %v", user, got)
 	}
@@ -338,6 +346,7 @@ func TestLiteralExtraction_MergeBindsTypedValues(t *testing.T) {
 // texts of BenchmarkPlanCacheMiss_InlinedLiteral share ONE entry with extraction
 // on, and are separate keys without it.
 func TestPlanCacheLiteralMissArmSharesOneEntry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, extraction := range []bool{true, false} {
 		e := litEngine(t, extraction)

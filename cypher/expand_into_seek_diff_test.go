@@ -36,8 +36,8 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // seekArc is one directed edge the fixture writes. Several arcs may share (from,to):
@@ -46,9 +46,9 @@ type seekArc struct{ from, to int }
 
 // seekFixture builds a labelled multigraph over nodes 0..n-1 (all :P, key "n<i>",
 // property i) with exactly the given arcs, all of type K.
-func seekFixture(t *testing.T, n int, arcs []seekArc) *lpg.Graph[string, float64] {
+func seekFixture(t testing.TB, n int, arcs []seekArc) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -63,11 +63,8 @@ func seekFixture(t *testing.T, n int, arcs []seekArc) *lpg.Graph[string, float64
 	}
 	for _, a := range arcs {
 		from, to := fmt.Sprintf("n%d", a.from), fmt.Sprintf("n%d", a.to)
-		if err := g.AddEdge(from, to, 1.0); err != nil {
+		if err := g.AddEdgeLabeled(from, to, 1.0, "K"); err != nil {
 			t.Fatalf("AddEdge(%s->%s): %v", from, to, err)
-		}
-		if err := g.SetEdgeLabel(from, to, "K"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g
@@ -385,6 +382,7 @@ func TestExpandIntoSeek_ExcludedShapesFallBack(t *testing.T) {
 // bind. A planner-side veto could not make that distinction — it is a property of the
 // row, not of the shape.
 func TestExpandIntoSeek_OptionalMatchNullPaddedRowFallsBack(t *testing.T) {
+	t.Parallel()
 	// Nodes 0..2 form a mutual chain; nodes 3 and 4 are isolated, so the OPTIONAL
 	// MATCH yields NULL-padded rows for them.
 	g := seekFixture(t, 5, []seekArc{{0, 1}, {1, 0}, {1, 2}, {2, 1}})
@@ -414,6 +412,7 @@ func TestExpandIntoSeek_OptionalMatchNullPaddedRowFallsBack(t *testing.T) {
 // the first would still pass if the operator silently stopped seeking, the second
 // would still pass if the plan became unreadable.
 func TestExpandIntoSeek_ExplainRendersDistinctly(t *testing.T) {
+	t.Parallel()
 	g := seekFixture(t, 5, []seekArc{{0, 1}, {1, 0}, {1, 2}, {2, 1}})
 	on, off := seekEngines(g)
 
@@ -463,7 +462,9 @@ func TestExpandIntoSeek_Rapid_AllFlagCombinations(t *testing.T) {
 				to:   rapid.IntRange(0, n-1).Draw(rt, fmt.Sprintf("to%d", i)),
 			})
 		}
-		g := seekFixture(unwrapT(rt, t), n, arcs)
+		part := NewScope(t)
+		defer part.End()
+		g := seekFixture(part, n, arcs)
 
 		type arm struct {
 			name string
@@ -540,8 +541,3 @@ func seekRowsRapid(rt *rapid.T, eng *Engine, query string) []string {
 	}
 	return out
 }
-
-// unwrapT lets the fixture builder, which takes *testing.T, be used from inside a
-// rapid property. A fixture failure is a defect in the TEST, not a shrinkable
-// counterexample, so failing the outer T is the correct behaviour.
-func unwrapT(_ *rapid.T, t *testing.T) *testing.T { return t }

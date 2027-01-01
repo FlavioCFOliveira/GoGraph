@@ -6,6 +6,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -40,10 +41,11 @@ func TestGraphMLRoundtrip_DegenerateGraphs(t *testing.T) {
 		t.Parallel()
 
 		g, err := shapegen.IsolatedOnly(5).Build(adjlist.Config{})
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		sa := toStringAdj(g.AdjList())
+		sa := toStringAdj(lpgtest.ToAdjList(t, g))
 
 		var buf bytes.Buffer
 		if err := graphml.Write(&buf, sa); err != nil {

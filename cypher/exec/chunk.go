@@ -86,7 +86,37 @@ import (
 // reused across batches via [Chunk.Reset].
 type Chunk struct {
 	cols     []column
+	kept     *keptProps // properties of the nodes of column 0 (kept_props.go), or nil
 	capacity int
+	partial  bool // see TakePartial
+}
+
+// fillPayload is the bytes of strings and boxed values from which a fill ends before it has
+// the rows it was asked for: a batch of [DefaultChunkCapacity] rows with a large string each
+// took hundreds of megabytes before the consumer could count the first (rmp #4123).
+const fillPayload = 1 << 20
+
+// TakePartial reports whether the last [ChunkProducer.FillChunk] into c ended short of the
+// rows it was asked for because of their size and not at the end of the rows, and clears the
+// mark. A consumer that takes a short fill for the end asks after each fill.
+func (c *Chunk) TakePartial() bool {
+	p := c.partial
+	c.partial = false
+	return p
+}
+
+// payload returns the bytes behind the strings and the boxed values of row.
+func (c *Chunk) payload(row int) int64 {
+	var n int64
+	for j := range c.cols {
+		switch col := &c.cols[j]; col.store {
+		case stStr:
+			n += int64(len(col.str[row]))
+		case stBoxed:
+			n += expr.HeapSize(col.boxed[row])
+		}
+	}
+	return n
 }
 
 // storageTag selects which typed backing of a [column] is live.
@@ -228,6 +258,7 @@ func releaseChunk(c *Chunk) {
 		return
 	}
 	c.Reset()
+	c.dropKept()
 	metrics.IncCounter("cypher.pool.node_id_chunk.put", 1)
 	nodeIDChunkPool.Put(c)
 }
@@ -440,6 +471,9 @@ func (c *Chunk) AppendRowFrom(src *Chunk, srcRow int) {
 	if len(c.cols) != len(src.cols) {
 		panic(fmt.Sprintf("exec: Chunk.AppendRowFrom: column count mismatch: dst %d, src %d",
 			len(c.cols), len(src.cols)))
+	}
+	if c.kept != nil && src.kept != nil {
+		c.kept.addRow(c.Len(), src.kept, srcRow)
 	}
 	for j := range src.cols {
 		sc := &src.cols[j]
@@ -969,6 +1003,14 @@ func (c *Chunk) BoxCell(j, row int) expr.Value {
 	return expr.Null
 }
 
+// boxCell is [Chunk.BoxCell] that takes the memory of an integer from boxes.
+func (c *Chunk) boxCell(j, row int, boxes *idBoxer) expr.Value {
+	if col := &c.cols[j]; col.store == stI64 && row < len(col.i64) && isValid(col, row) {
+		return boxes.box(col.i64[row])
+	}
+	return c.BoxCell(j, row)
+}
+
 // BoxRow boxes the whole logical row at index row into dst, one [expr.Value] per
 // column, and returns dst (reused when it has capacity, else freshly allocated).
 // It is the row-materialization primitive later phases use to emit a [Row] at the
@@ -992,11 +1034,10 @@ func (c *Chunk) BoxRow(row int, dst Row) Row {
 
 // RowByteEstimate returns a coarse, allocation-free byte estimate for the whole
 // logical row at index row, for a columnar sink's byte-budget accounting: per
-// column it charges overhead for a NULL cell or a fixed-width scalar
-// (int64/float64/bool), overhead plus the byte length for a string cell, and
-// estimateBoxed applied to the stored [expr.Value] for a boxed cell. It boxes
-// nothing. Summed this way it equals what a per-value estimator (overhead-based,
-// string-length-aware) summed over the row's boxed values would yield, so a
+// column it charges overhead for a NULL cell or a Boolean, [expr.HeapSize] of the
+// value of any other typed cell, and estimateBoxed applied to the stored
+// [expr.Value] for a boxed cell. It boxes nothing. Summed this way it equals what
+// [expr.HeapSize] summed over the row's boxed values yields, so a
 // columnar drain's byte budget trips at the same point the row-oriented drain
 // does. It panics on an out-of-range row.
 func (c *Chunk) RowByteEstimate(row int, overhead int64, estimateBoxed func(expr.Value) int64) int64 {
@@ -1010,14 +1051,30 @@ func (c *Chunk) RowByteEstimate(row int, overhead int64, estimateBoxed func(expr
 		}
 		switch col.store {
 		case stStr:
-			total += overhead + int64(len(col.str[row]))
+			total += expr.HeapSize(expr.StringValue(col.str[row]))
 		case stBoxed:
 			total += estimateBoxed(col.boxed[row])
-		default: // stI64 / stF64 / stBool
+		case stI64:
+			total += expr.HeapSize(expr.IntegerValue(col.i64[row]))
+		case stF64:
+			total += expr.HeapSize(expr.FloatValue(0))
+		default: // stBool
 			total += overhead
 		}
 	}
 	return total
+}
+
+// UnboxedColumns returns the number of columns whose cells are not stored as
+// [expr.Value]: such a cell takes less memory than [Chunk.RowByteEstimate] says.
+func (c *Chunk) UnboxedColumns() int {
+	n := 0
+	for j := range c.cols {
+		if c.cols[j].store != stBoxed {
+			n++
+		}
+	}
+	return n
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1032,6 +1089,10 @@ func (c *Chunk) RowByteEstimate(row int, overhead int64, estimateBoxed func(expr
 // memory); zeroes the validity bitmap words while keeping the bitmap backing; and
 // restores the allValid fast path.
 func (c *Chunk) Reset() {
+	c.partial = false
+	if c.kept != nil {
+		c.kept.reset()
+	}
 	for j := range c.cols {
 		col := &c.cols[j]
 		// Reset every backing's length, retaining its array for pool reuse. A
@@ -1066,6 +1127,32 @@ func (c *Chunk) Reset() {
 		}
 		col.allValid = true
 		col.n = 0
+	}
+}
+
+// truncate drops the rows from n on, the last of which a failed fill may have left in a part
+// of the columns only. Nothing may be appended before the next Reset.
+func (c *Chunk) truncate(n int) {
+	for j := range c.cols {
+		col := &c.cols[j]
+		if col.n <= n {
+			continue
+		}
+		col.n = n
+		switch col.store {
+		case stI64:
+			col.i64 = col.i64[:n]
+		case stF64:
+			col.f64 = col.f64[:n]
+		case stStr:
+			clear(col.str[n:])
+			col.str = col.str[:n]
+		case stBool:
+			col.b = col.b[:n]
+		case stBoxed:
+			clear(col.boxed[n:])
+			col.boxed = col.boxed[:n]
+		}
 	}
 }
 

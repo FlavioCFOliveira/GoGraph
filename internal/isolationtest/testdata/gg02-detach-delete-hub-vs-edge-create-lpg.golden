@@ -12,7 +12,6 @@ step s1c: lpg: Session.EndVersionedTx
 step s2e: lpg: AddEdge(x, hub)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final rels: MATCH ()-[r:R]->() RETURN count(r) AS rels
 rels
 ----
@@ -42,7 +41,6 @@ step s2e: lpg: AddEdge(x, hub)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final rels: MATCH ()-[r:R]->() RETURN count(r) AS rels
 rels
 ----
@@ -71,7 +69,6 @@ step s1d: lpg: detach-delete hub (RemoveEdge of each in-arc, RemoveAllEdgesFrom,
 step s2e: lpg: AddEdge(x, hub)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 final rels: MATCH ()-[r:R]->() RETURN count(r) AS rels
 rels

@@ -29,15 +29,11 @@ package mvcc
 //
 // # Choosing a slot
 //
-// The design note in docs/design-reader-indicator.md settled this question for
-// the reader-indicator work and the same conclusion applies: Go has no stable
-// per-CPU identity, and the alternatives it considered — a hashed goroutine id,
-// linkname'd procPin, a pool lease — were rejected as needing either a
-// runtime.Stack parse or unsafe linkage. What is left is a rotating counter,
-// which is what [Horizon.Enter] uses as a STARTING POINT for a linear probe. It
-// gives no locality guarantee, only spreading, and that is enough: correctness
-// does not depend on which slot a reader takes, only on it taking one
-// exclusively and clearing it.
+// Go has no stable per-CPU identity (docs/design-reader-indicator.md). The address of its stack
+// leads a goroutine back to the slot that it left last, as a hint ([Horizon.take], horizon_idle.go):
+// then a reader writes no word that another reader writes. A reader that finds none there looks for one
+// from a place that a rotating counter chooses. Correctness does not depend on which slot a reader
+// takes, only on it taking one exclusively and giving it back.
 //
 // # What it deliberately does not do
 //
@@ -51,13 +47,14 @@ package mvcc
 
 import (
 	"math/bits"
+	"sync"
 	"sync/atomic"
 )
 
 // horizonSlots is the number of striped slots. A power of two so the rotating
 // counter can mask rather than divide. Slots are EXCLUSIVE, so this is also the
-// number of readers that can be registered at once; beyond it reclamation
-// suspends rather than becoming unsound. See [Horizon.Enter].
+// number of readers registered without an overflow word (horizon_overflow.go). See
+// [Horizon.Enter].
 //
 // # Why 1024, from measurement (rmp #2315)
 //
@@ -65,8 +62,9 @@ import (
 // STATEMENT. rmp #2307 gave an explicit read transaction a snapshot pinned for its
 // whole lifetime, so a slot is now held for a whole transaction INCLUDING WHILE IT
 // SITS IDLE. The exhaustion cliff was measured at exactly 65 concurrent read
-// transactions, and past it reclamation does not slow down — it SUSPENDS, which by
+// transactions, and past it reclamation did not slow down — it SUSPENDED, which by
 // this file's own account is the one state in which version memory has no bound.
+// Since rmp #3959 a reader past the capacity gets a slot in an overflow word.
 //
 // The number comes from docs/benchmarks/mvcc-horizon-sizing-2026-08-05.md, which
 // measures 64/256/1024/4096 in both the near-empty and near-full regimes. Three
@@ -94,17 +92,18 @@ import (
 // The cost is up to 128 KiB per [Horizon], allocated lazily in 8 KiB pages of 64
 // slots as concurrency demands them (rmp #3168; see horizon_pages.go): a graph
 // read by one goroutine at a time holds one page.
-// TestHorizon_ExhaustionCliffAtCapacity pins the capacity so it cannot regress
+// TestHorizon_CapacityIsPinned pins the capacity so it cannot regress
 // silently.
 const horizonSlots = 1024
 
 // horizonWords is the number of 64-bit occupancy words that summarise the slots.
 const horizonWords = horizonSlots / 64
 
-// HorizonCapacity is the number of readers that can be registered at once, exported
-// so an operator can compare it against a live reader count without reading the
-// source. Past it, reclamation SUSPENDS: see [Horizon.Enter] and the rationale on
-// horizonSlots.
+// HorizonCapacity is the number of readers that can be registered at once in the
+// fixed slots, exported so an operator can compare it against a live reader count
+// without reading the source. Readers past it are registered too, in overflow slots
+// that are allocated when they are needed (rmp #3959): see [Horizon.Enter] and the
+// rationale on horizonSlots.
 const HorizonCapacity = horizonSlots
 
 // cacheLine is the padding unit. 128 rather than 64 because Apple silicon
@@ -115,11 +114,12 @@ const cacheLine = 128
 // horizonSlot is one reader's announced start timestamp, alone on its cache
 // line.
 //
-// A zero value means the slot is free. A start timestamp of zero would be
-// indistinguishable from free, so [Horizon.Enter] stores startTS+1 and
-// [Horizon.Oldest] subtracts it back; the clock starts at 1 for its first
-// commit, but a reader may legitimately start at 0 before anything has been
-// committed at all.
+// A zero value means the slot is free, or claimed by a reader whose timestamp is not
+// known yet. A start timestamp of zero would be indistinguishable from that, so
+// [Horizon.Enter] stores startTS+1 and [Horizon.Oldest] subtracts it back; the clock
+// starts at 1 for its first commit, but a reader may legitimately start at 0 before
+// anything has been committed at all. [slotIdle] is a slot that waits for the next
+// reader.
 type horizonSlot struct {
 	ts atomic.Uint64
 	_  [cacheLine - 8]byte
@@ -174,23 +174,23 @@ type Horizon struct {
 	_    [cacheLine - 4]byte
 	// occ marks which slots are occupied, so [Horizon.Oldest] visits only those.
 	//
-	// THE BIT IS THE OCCUPANCY, NOT THE TIMESTAMP. A slot's ts is meaningful only
-	// while its bit is set, which is what lets [Horizon.Leave] be a single bit clear
-	// and lets the scan skip a free slot without touching its cache line at all.
+	// THE BIT SAYS WHERE TO LOOK. A slot's ts is meaningful only while its bit is
+	// set, which lets the scan skip a free slot without touching its cache line at
+	// all. A reader may have the slot of a set bit, or the slot is idle (horizon_idle.go).
 	occ  [horizonWords]horizonOcc
 	next atomic.Uint64
 	_    [cacheLine - 8]byte
-	// unreg counts active readers that found no free slot. While it is
-	// non-zero the watermark is zero and nothing is reclaimed.
-	unreg atomic.Int64
-	_     [cacheLine - 8]byte
-	// staleLeave counts releases of a slot whose occupancy bit was ALREADY CLEAR.
+	// ext is the list of overflow words, for the readers past the fixed slots
+	// (horizon_overflow.go); extMu serialises its growth.
+	ext   atomic.Pointer[[]*horizonExt]
+	extMu sync.Mutex
+	_     [cacheLine - 16]byte
+	// staleLeave counts releases of a slot that NO READER HAD.
 	//
-	// It is the detector for the one corruption this structure cannot survive, and
-	// it costs a branch on a value [Horizon.Leave] already has in hand. A release
-	// that clears a bit nobody held means either a slot was returned twice or a
+	// It is the detector for the one corruption this structure cannot survive. A
+	// release of a slot nobody held means either a slot was returned twice or a
 	// slot number was invented — and the damage is not to the counter, it is that
-	// SOME OTHER READER'S bit is the one that gets cleared next time round: that
+	// SOME OTHER READER'S slot is the one that gets released next time round: that
 	// reader becomes invisible to [Horizon.Oldest], the watermark advances past its
 	// start instant, and versions it can still reach are freed underneath it. The
 	// symptom is a snapshot silently reading a value from after its own instant,
@@ -201,40 +201,43 @@ type Horizon struct {
 	_          [cacheLine - 8]byte
 }
 
-// register claims a slot for [Horizon.Enter] and [Horizon.EnterHolding].
+// register claims a slot for a reader that has none to take again ([Horizon.take]).
 //
-// Its body is the common case: while the span is still the two inline words —
-// zero reads as that — it alternates between them and claims with one load
-// and one CAS, so a graph whose readers do not contend never allocates a page
-// (rmp #3168). The bit-before-timestamp order of [Horizon.claim] holds
-// unchanged. A lost CAS widens the span, as it does in [Horizon.claim]. A
-// wider span, a full word or a lost CAS falls back to claim, passing the span
-// read here; claim widens the span on the fullness it observes itself.
+// It looks for a free slot in the two inline words first: those slots stay with the
+// workers when they are left, and a graph whose readers find room there never allocates a
+// page (rmp #3168). The bit-before-timestamp order of [Horizon.claim] holds unchanged.
+// Then it looks at a few of the inline slots for an idle one that no worker has come
+// back to, and last at the words of the span ([Horizon.claim]).
 func (h *Horizon) register() (int, *horizonSlot) {
-	span := h.span.Load()
-	if span <= inlinePages {
-		w := int(h.next.Add(1) & (inlinePages - 1))
+	start := int(h.next.Add(1) & (idleSlots - 1))
+	for i := range inlinePages {
+		w := (start + i) & (inlinePages - 1)
 		// The page BEFORE the bit, as in [Horizon.claim]: published once per
 		// inline word, then one load of a line nothing writes.
 		if h.pages[w].Load() == nil {
 			h.pages[w].CompareAndSwap(nil, &h.inline[w])
 		}
 		occ := &h.occ[w].bits
-		if cur := occ.Load(); cur != ^uint64(0) {
+		for cur := occ.Load(); cur != ^uint64(0); cur = occ.Load() {
 			b := bits.TrailingZeros64(^cur)
 			if occ.CompareAndSwap(cur, cur|1<<uint(b)) {
 				return w<<6 + b, &h.inline[w][b]
 			}
-			// Contention, observed exactly as [Horizon.claim] observes it:
-			// widen, so concurrent readers spread as they did before.
-			h.widen(spanOf(span))
 		}
 	}
-	return h.claim(span)
+	if no, sl, ok := h.adopt(start, adoptTries); ok {
+		return no, sl
+	}
+	return h.claim(h.span.Load())
 }
 
-// claim reserves a slot exclusively and returns it, or [unregistered] when every
-// slot is taken.
+// adoptTries is the number of slots that [Horizon.register] looks at for an idle one. With more
+// readers open than inline slots nearly all of them are taken, and a look at each would cost every
+// such reader 128 loads of lines that others write.
+const adoptTries = 8
+
+// claim reserves a slot exclusively and returns it, in an overflow word when every
+// fixed slot is taken.
 //
 // THE BIT IS CLAIMED BEFORE THE TIMESTAMP IS STORED, and that order is load-bearing
 // in the only direction that matters. The reverse — stamp the slot, then advertise it
@@ -244,9 +247,8 @@ func (h *Horizon) register() (int, *horizonSlot) {
 // reads as zero — [Horizon.Leave] invalidated it — and [Horizon.Oldest] answers zero
 // by holding everything back.
 //
-// It is the general path, over a span of any width; the registration methods
-// go through [Horizon.register], which tries the inline words first and
-// passes the raw span it read as seen.
+// It is the general path, over a span of any width. [Horizon.register] tries the
+// inline words first and passes the raw span it read as seen.
 func (h *Horizon) claim(seen uint32) (int, *horizonSlot) {
 	for {
 		span := spanOf(seen)
@@ -289,14 +291,13 @@ func (h *Horizon) claim(seen uint32) (int, *horizonSlot) {
 		h.widen(span)
 		seen = h.span.Load()
 	}
-	h.unreg.Add(1)
-	return unregistered, nil
+	if no, sl, ok := h.adopt(0, idleSlots); ok { // before memory is taken for more slots
+		return no, sl
+	}
+	return h.claimOverflow()
 }
 
-// unregistered is the slot value returned when no free slot was available. A
-// reader holding it is invisible to the slot scan, so [Horizon.Oldest] reports
-// a watermark of zero — reclaim NOTHING — for as long as any such reader is
-// active.
+// unregistered is the slot value of a reader that is not registered.
 const unregistered = -1
 
 // Enter announces that a reader with the given start timestamp is active and
@@ -314,10 +315,9 @@ const unregistered = -1
 // precisely so that "occupied" and "some specific reader is still here" are the
 // same statement.
 //
-// When every slot is taken — more concurrent readers than [horizonSlots] — the
-// reader is UNREGISTERED, and the watermark collapses to zero until it leaves,
-// so nothing is reclaimed. That is the sound direction: reclamation stops, and
-// correctness does not. It is also observable, via [Horizon.Unregistered].
+// When every fixed slot is taken — more concurrent readers than [HorizonCapacity] —
+// the reader takes a slot in an overflow word (horizon_overflow.go), so no reader is
+// ever left untracked.
 //
 // # A slot between its claim and its stamp carries NO timestamp
 //
@@ -332,12 +332,7 @@ const unregistered = -1
 // cannot be told apart from one that has passed a live reader. See [Horizon.Leave] for
 // the measurement that decided it and for what the invariant buys.
 func (h *Horizon) Enter(startTS uint64) int {
-	slot, sl := h.register()
-	if slot == unregistered {
-		return unregistered
-	}
-	sl.ts.Store(startTS + 1)
-	return slot
+	return h.take(startTS + 1)
 }
 
 // holdEverything is the slot value a reader takes BEFORE it knows its own start
@@ -365,17 +360,11 @@ const holdEverything = 1
 // excluded every writer, and only writers reclaimed. Once reads stop taking the
 // barrier, neither half of that is true.
 func (h *Horizon) EnterHolding() int {
-	slot, sl := h.register()
-	if slot == unregistered {
-		return unregistered
-	}
-	sl.ts.Store(holdEverything)
-	return slot
+	return h.take(holdEverything)
 }
 
 // Publish announces the start timestamp of a reader that claimed its slot with
-// [Horizon.EnterHolding]. It is a no-op for a reader that got no slot, which is
-// already holding reclamation back through [Horizon.Unregistered].
+// [Horizon.EnterHolding]. It is a no-op for a negative slot.
 func (h *Horizon) Publish(slot int, startTS uint64) {
 	if slot == unregistered {
 		return
@@ -388,10 +377,12 @@ func (h *Horizon) Publish(slot int, startTS uint64) {
 // Because a slot is exclusive, clearing it cannot release the watermark on
 // another reader's behalf.
 //
-// It INVALIDATES THE TIMESTAMP and then clears the OCCUPANCY BIT, in that order.
+// A slot that may stay with its worker becomes IDLE, with one store (horizon_idle.go).
+// For any other it INVALIDATES THE TIMESTAMP and then clears the OCCUPANCY BIT, in that
+// order.
 //
-// It also DETECTS the release of a slot that was not held: the atomic And returns
-// the word as it stood, so testing the bit costs nothing beyond a branch. See
+// It also DETECTS the release of a slot that was not held: such a slot is idle already,
+// or its bit is clear. See
 // [Horizon.StaleLeaves] for why that particular corruption is the one worth a
 // permanent guard.
 //
@@ -403,7 +394,7 @@ func (h *Horizon) Publish(slot int, startTS uint64) {
 // the watermark UNDER-REPORT for that window, and an under-reporting watermark is
 // indistinguishable from the one corruption that matters. Measured: with the
 // residue in place the watermark was seen to move BACKWARDS 1 734 to 4 165 times
-// per 30-second run of TestIsolation_ApplyAtomically_View_NoPartialReads, all of
+// per 30-second run of a test of concurrent readers and writers, all of
 // it benign, which left no way to assert the invariant that a live reader is never
 // passed (rmp #2420).
 //
@@ -425,8 +416,19 @@ func (h *Horizon) Publish(slot int, startTS uint64) {
 // window reclaims nothing instead of reclaiming conservatively, which is a window
 // one store wide.
 func (h *Horizon) Leave(slot int) {
-	if slot == unregistered {
-		h.unreg.Add(-1)
+	if slot < 0 {
+		h.staleLeave.Add(1) // no reader holds such a slot
+		return
+	}
+	if slot < idleSlots {
+		if !h.leaveIdle(slot) {
+			h.staleLeave.Add(1)
+		}
+		return
+	}
+	occ := h.occupancy(slot)
+	if occ == nil {
+		h.staleLeave.Add(1)
 		return
 	}
 	// A slot nobody claimed may have no page; its release is stale, and the bit
@@ -435,13 +437,13 @@ func (h *Horizon) Leave(slot int) {
 		sl.ts.Store(0)
 	}
 	mask := uint64(1) << uint(slot&63)
-	if old := h.occ[slot>>6].bits.And(^mask); old&mask == 0 {
+	if old := occ.bits.And(^mask); old&mask == 0 {
 		h.staleLeave.Add(1)
 	}
 }
 
-// StaleLeaves reports how many times a slot was released whose occupancy bit was
-// already clear.
+// StaleLeaves reports how many times a slot was released that no reader had: its
+// occupancy bit was clear, or it was idle.
 //
 // It must be ZERO. A non-zero value means a horizon slot was returned twice, or a
 // slot number was released by something that never claimed it, and the consequence
@@ -464,24 +466,32 @@ func (h *Horizon) StaleLeaves() int64 { return h.staleLeave.Load() }
 // slot (see [Horizon.RevokeOldest]) still reports its occupant's instant, although
 // [Horizon.Oldest] no longer counts it; [Horizon.Revoked] tells the two apart. A slot claimed
 // but not yet published reads as (0, true), which is the hold-everything state.
-// An unregistered slot reads as (0, false).
+// A slot that was never handed out, or that its reader has left, reads as (0, false).
 //
-// Two atomic loads, no locks and no writes. It exists because the invariant "my
+// One or two atomic loads, no locks and no writes. It exists because the invariant "my
 // slot still holds MY instant for as long as I am reading" is the one the whole
 // reclamation design rests on, and until this accessor existed it could only be
 // checked from inside this package.
 //
 // Safe for concurrent use.
 func (h *Horizon) SlotState(slot int) (startTS uint64, occupied bool) {
-	if slot == unregistered || slot < 0 || slot >= horizonSlots {
+	if slot < 0 {
 		return 0, false
 	}
-	occupied = h.occ[slot>>6].bits.Load()&(uint64(1)<<uint(slot&63)) != 0
 	sl := h.slotIfPresent(slot)
 	if sl == nil {
-		return 0, occupied
+		return 0, false // never claimed
 	}
 	v := sl.ts.Load()
+	switch {
+	case v == slotIdle:
+		return 0, false
+	case v != 0 && slot < idleSlots:
+		return (v &^ slotFlags) - 1, true // see [Horizon.leaveIdle]
+	}
+	if occ := h.occupancy(slot); occ != nil {
+		occupied = occ.bits.Load()&(uint64(1)<<uint(slot&63)) != 0
+	}
 	if v == 0 {
 		return 0, occupied
 	}
@@ -491,9 +501,8 @@ func (h *Horizon) SlotState(slot int) (startTS uint64, occupied bool) {
 // Oldest returns the reclamation watermark: the oldest start timestamp any
 // active reader announced, or fallback when none is active.
 //
-// It returns ZERO — reclaim nothing — while any reader failed to get a slot,
-// because such a reader's start timestamp is unknown and assuming anything
-// about it would be assuming in the unsafe direction.
+// It returns ZERO — reclaim nothing — while any reader has claimed its slot and not
+// yet published its start timestamp, which is unknown then.
 //
 // The caller supplies fallback, normally the clock's current value, because
 // only the caller knows a timestamp that is newer than every version yet not
@@ -506,7 +515,8 @@ func (h *Horizon) SlotState(slot int) (startTS uint64, occupied bool) {
 // # Cost: O(active readers), not O(capacity)
 //
 // It reads the [horizonWords] occupancy words and then only the slots whose bit is
-// set, so an idle graph costs 16 loads and a graph with k readers costs 16+k. It used
+// set, so a graph with k readers costs 16+k loads, and one more for each slot that is idle: at
+// most as many as readers were open at once, and never more than [idleSlots]. It used
 // to touch all 1024 slot cache lines unconditionally, which cost 448 ns and — because
 // [Graph.EndRead] calls this on every read once versions exist — put 200 ns on every
 // single read under a writer (rmp #2292).
@@ -520,12 +530,9 @@ func (h *Horizon) SlotState(slot int) (startTS uint64, occupied bool) {
 // would be assuming in the unsafe direction. The window is one store wide, and since
 // [Horizon.Leave] invalidates the timestamp it is the ONLY state in which an occupied
 // slot reads zero — so this branch is what makes the returned watermark either exact
-// or "reclaim nothing", never a stale value from a previous occupant. That is the
-// property [MVCCStats.WatermarkRegressions] rests on.
+// or "reclaim nothing", never a stale value from a previous occupant. That is what
+// makes a watermark that moves backwards a defect.
 func (h *Horizon) Oldest(fallback uint64) uint64 {
-	if h.unreg.Load() != 0 {
-		return 0
-	}
 	// THE FALLBACK IS A CEILING, NOT A DEFAULT, and that is a correctness fix
 	// (rmp #2420).
 	//
@@ -562,40 +569,52 @@ func (h *Horizon) Oldest(fallback uint64) uint64 {
 		if m == 0 {
 			continue
 		}
-		p := h.pageIfPresent(w) // non-nil: a bit is set in this word
-		for m != 0 {
-			b := bits.TrailingZeros64(m)
-			m &= m - 1
-			v := p[b].ts.Load()
-			if v == 0 {
-				return 0
-			}
-			if v&slotRevoked != 0 {
-				// A REVOKED reader (rmp #3141) no longer holds anything back: it
-				// fails its next validation with ErrSnapshotTooOld, so the versions
-				// it alone needed are reclaimable. See [Horizon.RevokeOldest].
-				continue
-			}
-			if ts := (v &^ slotFlags) - 1; ts < oldest {
-				oldest = ts
-			}
+		var known bool
+		if oldest, known = h.pageIfPresent(w).oldest(m, oldest); !known { // a page: a bit is set in this word
+			return 0
 		}
 	}
-	if h.unreg.Load() != 0 {
-		// A reader ran out of slots while the scan was in progress; its start
-		// timestamp is not represented above, so the scan's result cannot be
-		// trusted. Re-checked AFTER the scan as well as before it because the
-		// window between the two is exactly where such a reader appears.
-		return 0
+	for _, e := range h.overflow() {
+		if m := e.occ.bits.Load(); m != 0 {
+			var known bool
+			if oldest, known = e.page.oldest(m, oldest); !known {
+				return 0
+			}
+		}
 	}
 	return oldest
 }
 
-// Unregistered reports how many active readers failed to get a slot.
-//
-// Non-zero means reclamation is suspended. It is exported so that state is
-// diagnosable rather than presenting as an unexplained memory growth.
-func (h *Horizon) Unregistered() int64 { return h.unreg.Load() }
+// oldest returns the lowest start timestamp in the slots of p that m marks as
+// occupied, or ceiling when none is below it. known is false when a slot is claimed
+// and its reader's start timestamp not yet published.
+func (p *horizonPage) oldest(m, ceiling uint64) (oldest uint64, known bool) {
+	oldest = ceiling
+	for m != 0 {
+		b := bits.TrailingZeros64(m)
+		m &= m - 1
+		v := p[b].ts.Load()
+		if v == 0 {
+			return 0, false
+		}
+		if v&slotRevoked != 0 {
+			// A REVOKED reader (rmp #3141) no longer holds anything back: it
+			// fails its next validation with ErrSnapshotTooOld, so the versions
+			// it alone needed are reclaimable. See [Horizon.RevokeOldest].
+			// An idle slot has the same mark and no reader (horizon_idle.go).
+			continue
+		}
+		if ts := (v &^ slotFlags) - 1; ts < oldest {
+			oldest = ts
+		}
+	}
+	return oldest, true
+}
+
+// Unregistered reports how many active readers have no slot. It is always 0: since
+// rmp #3959 a reader past [HorizonCapacity] takes an overflow slot, which
+// [Horizon.Active] counts.
+func (h *Horizon) Unregistered() int64 { return 0 }
 
 // Active reports how many slots currently hold a reader.
 //
@@ -603,16 +622,23 @@ func (h *Horizon) Unregistered() int64 { return h.unreg.Load() }
 // suffered: versions accumulate behind the oldest active reader, and a
 // deployment needs to be able to see that happening.
 //
-// Readers that found no slot are NOT counted here; [Horizon.Unregistered]
-// reports those separately, because they have a different consequence — they
-// suspend reclamation altogether rather than merely holding it back.
-// It counts OCCUPANCY BITS, not non-zero timestamps: a released slot keeps its
-// previous occupant's timestamp (see [Horizon.Enter]), so counting timestamps would
-// report every slot the graph has ever used as active.
+// It counts the slots that a reader has: an idle slot keeps its occupancy bit and has none.
 func (h *Horizon) Active() int {
 	n := 0
 	for w := 0; w < horizonWords; w++ {
-		n += bits.OnesCount64(h.occ[w].bits.Load())
+		m := h.occ[w].bits.Load()
+		n += bits.OnesCount64(m)
+		if w >= inlinePages {
+			continue // no slot of this word is ever idle
+		}
+		for ; m != 0; m &= m - 1 {
+			if h.inline[w][bits.TrailingZeros64(m)].ts.Load() == slotIdle {
+				n--
+			}
+		}
+	}
+	for _, e := range h.overflow() {
+		n += bits.OnesCount64(e.occ.bits.Load())
 	}
 	return n
 }

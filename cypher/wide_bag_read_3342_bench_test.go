@@ -16,8 +16,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // wideBagGraph builds buyers :Entity nodes, each the buyer of perBuyer
@@ -25,7 +25,7 @@ import (
 // more properties of strings of varying length and integers.
 func wideBagGraph(tb testing.TB, buyers, perBuyer, fillers int) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	e := NewEngine(g)
 	var props strings.Builder
 	props.WriteString("price: j, signingDate: date('2012-01-01') + duration({days: (b.key * 37 + j * 11) % 900})")

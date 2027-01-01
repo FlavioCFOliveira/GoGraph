@@ -47,6 +47,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
+	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 // ConstraintKind distinguishes UNIQUE from NOT_NULL constraints.
@@ -154,7 +155,7 @@ type ckeyval struct {
 // a statement under a schema with no UNIQUE constraint costs nothing at all.
 //
 // Not safe for concurrent use: it belongs to one transaction, which is driven by
-// one goroutine at a time, exactly like the undo log it travels beside.
+// one goroutine at a time.
 type ConstraintTxn struct {
 	// inline holds the first few releases without allocating, and n is how many of
 	// its slots are in use. spill takes the rest, and is nil for every transaction
@@ -173,15 +174,14 @@ type ConstraintTxn struct {
 	// every statement has. A statement releases one or two constrained values — a SET
 	// replaces one value on one node, and a node carries one or two constrained labels —
 	// so four slots cover it, and a linear scan over four entries beats a map lookup
-	// outright. It is the same trade [undoLog.inline] and NodeByIndexSeek's id buffer
-	// already make.
+	// outright. It is the same trade NodeByIndexSeek's id buffer already makes.
 	inline [4]ckeyval
 	n      int
 	spill  map[ckeyval]struct{}
 	// reserved holds the reservations this transaction has TAKEN, and not
 	// rolled back, under a constraint registered after it began — the only
-	// reservations [ConstraintRegistry.ValidateStraddler] reads, since only
-	// such a constraint is validated at commit (rmp #2936). It stays nil for
+	// reservations a commit-time validation of such a constraint would read
+	// (rmp #2936). It stays nil for
 	// every transaction that straddles no constraint, and tracking is off
 	// altogether unless [ConstraintTxn.TrackReservationsSince] enabled it: an
 	// autocommit statement cannot straddle a constraint, and this type is
@@ -216,11 +216,7 @@ func (t *ConstraintTxn) TrackReservationsSince(gen uint64) {
 
 // SetStraddleStateReader installs state, which returns a [StraddleReader] over
 // this transaction's touched nodes in the latest committed state without and
-// with its writes. An explicit transaction installs it at BEGIN. It is read
-// only when a write would be refused under a UNIQUE constraint registered after
-// the transaction began, to recognise a release the transaction made before
-// that constraint existed and which therefore recorded no mark (rmp #2948); see
-// [ConstraintRegistry.adoptStraddledRelease].
+// with its writes. Nothing in the module installs or reads one.
 func (t *ConstraintTxn) SetStraddleStateReader(state func() StraddleReader) {
 	if t == nil {
 		return
@@ -291,78 +287,6 @@ func mergeReservedGen(old, gen uint64) uint64 {
 		return old | gen
 	}
 	return gen
-}
-
-// unmarkReserved withdraws a reservation mark: the reservation was rolled back.
-func (t *ConstraintTxn) unmarkReserved(key ckey, val string) {
-	if t == nil || t.reserved == nil {
-		return
-	}
-	m := t.reserved
-	kv := ckeyval{key: key, val: val}
-	for i := 0; i < m.n; i++ {
-		if m.inline[i].kv == kv {
-			m.inline[i] = m.inline[m.n-1]
-			m.inline[m.n-1] = reservedMark{}
-			m.n--
-			return
-		}
-	}
-	if m.spill != nil {
-		delete(m.spill, kv)
-	}
-}
-
-// forEachInsertedIn calls fn for every value this transaction inserted under
-// key in the value-set of generation gen. With anyMark it calls fn for every
-// value it holds a mark of there, inserted or not — the defect the inserted bit
-// closes, kept reachable only for the enumeration's mutation check.
-func (t *ConstraintTxn) forEachInsertedIn(key ckey, gen uint64, anyMark bool, fn func(val string)) {
-	if t == nil || t.reserved == nil {
-		return
-	}
-	m := t.reserved
-	var vals []string
-	for i := 0; i < m.n; i++ {
-		if m.inline[i].kv.key == key && reservedGenMatches(m.inline[i].gen, gen, anyMark) {
-			vals = append(vals, m.inline[i].kv.val)
-		}
-	}
-	for kv, g := range m.spill {
-		if kv.key == key && reservedGenMatches(g, gen, anyMark) {
-			vals = append(vals, kv.val)
-		}
-	}
-	for _, v := range vals {
-		fn(v)
-	}
-}
-
-// insertedIn reports whether this transaction inserted val under key in the
-// value-set of generation gen; anyMark is as for [ConstraintTxn.forEachInsertedIn].
-// A reservation taken in an earlier incarnation of the constraint does not count.
-func (t *ConstraintTxn) insertedIn(key ckey, val string, gen uint64, anyMark bool) bool {
-	if t == nil || t.reserved == nil {
-		return false
-	}
-	m := t.reserved
-	kv := ckeyval{key: key, val: val}
-	for i := 0; i < m.n; i++ {
-		if m.inline[i].kv == kv {
-			return reservedGenMatches(m.inline[i].gen, gen, anyMark)
-		}
-	}
-	if m.spill == nil {
-		return false
-	}
-	g, ok := m.spill[kv]
-	return ok && reservedGenMatches(g, gen, anyMark)
-}
-
-// reservedGenMatches reports whether a mark's tagged generation tagged names
-// the value-set of generation gen and, unless anyMark, records an insertion.
-func reservedGenMatches(tagged, gen uint64, anyMark bool) bool {
-	return tagged&^reservationInserted == gen && (anyMark || tagged&reservationInserted != 0)
 }
 
 // markReleased records that this transaction has released val under key.
@@ -455,7 +379,7 @@ func (t *ConstraintTxn) empty() bool { return t == nil || (t.n == 0 && len(t.spi
 //
 // The inline slots are zeroed rather than merely counted out, so a released value's
 // string does not stay reachable through a recycled adapter; the spill map is kept for
-// reuse, exactly as the undo log keeps its slice.
+// reuse.
 func (t *ConstraintTxn) Reset() {
 	if t == nil {
 		return
@@ -549,9 +473,9 @@ type ConstraintRegistry struct {
 	// it). A constraint can therefore register after one of its writes read zero
 	// here. That write is caught at the transaction's COMMIT instead: the
 	// transaction read the catalogue generation at BeginTx before any gate (rmp
-	// #3127), the registration advances it, and [ConstraintRegistry.ValidateStraddler]
-	// then validates the transaction's final state against the new constraint
-	// (rmp #2936). The counter is atomic because the DDL writing it and the write
+	// #3127), the registration advances it, and the commit of the store
+	// (paged.Tx.CommitTS) then validates the transaction's final
+	// state against the new constraint (rmp #2936). The counter is atomic because the DDL writing it and the write
 	// reading it are different goroutines.
 	uniqueActive atomic.Int64
 	// notNullActive is the same counter for NOT NULL constraints.
@@ -570,19 +494,12 @@ type ConstraintRegistry struct {
 	// or NOT NULL constraint registered, and uniqueSince / notNullSince record the
 	// generation each live constraint was registered at. An explicit transaction
 	// reads gen when it begins and again when it commits; a difference means a
-	// constraint registered while it was open, which
-	// [ConstraintRegistry.ValidateStraddler] then enforces over the transaction's
+	// constraint registered while it was open, which the commit of the
+	// store (paged.Tx.CommitTS) then enforces over the transaction's
 	// final state (rmp #2936). Both maps are guarded by mu.
 	gen          atomic.Uint64
 	uniqueSince  map[ckey]uint64
 	notNullSince map[ckey]uint64
-
-	// straddleAnyMarkForTest, set only by
-	// [ConstraintRegistry.SetStraddleAnyMarkForTest] before the registry is
-	// shared, makes [ConstraintRegistry.ValidateStraddler] treat every
-	// reservation mark as an insertion — the R5-1 defect — so the straddler
-	// enumeration can prove it detects that defect. Read under mu.
-	straddleAnyMarkForTest bool
 
 	// scope is the immutable set of labels and property keys at least one live
 	// UNIQUE or NOT NULL constraint names, rebuilt under mu by every registration
@@ -1198,7 +1115,7 @@ func (r *ConstraintRegistry) UniqueProperties(label string) []string {
 // and reach the same conclusion. Two writers then both insert and the UNIQUE
 // constraint is violated with both statements reporting success.
 //
-// That is unreachable while the engine serialises whole write statements on the
+// That was unreachable while the engine serialised whole write statements on an
 // exclusive visibility barrier, which is why this shape survived. It is NOT
 // reachable-but-rare: with the concurrent write path enabled it was measured at 14
 // of 15 runs (rmp #2321). A writer that can overlap another must therefore call
@@ -1465,10 +1382,8 @@ func (r *ConstraintRegistry) checkSetPropertyLocked(ct *ConstraintTxn, labels []
 // It is a no-op when no unique constraint exists for (label, prop).
 // # DO NOT CALL THIS FROM A WRITE PATH (rmp #2357/#2358)
 //
-// Its only legitimate caller is [releaseConstraintValue], where it IS the journaled
-// inverse of a release: a rolled-back release must put the value back.
-//
-// Every write path must reserve through [reserveConstraintValue] and nothing else.
+// Every write path must reserve through [ConstraintRegistry.ReserveSetProperty]
+// and nothing else.
 // Eleven write sites used to call this immediately AFTER their reserve, and every
 // one of those calls was dead weight: the body below is the SAME set insert as
 // [ConstraintRegistry.ReserveSetProperty]'s phase 2, over the same (labels, prop,
@@ -1712,7 +1627,8 @@ func humanConstraintValue(v lpg.PropertyValue) string {
 // IEEE-754 bits. Value-equivalence is exact-value-based and therefore transitive
 // — the property a value-set map key requires — so two integers beyond 2^53 that
 // share a float64 rounding are NOT folded together (they are distinct values).
-// Times use an injective RFC3339Nano form, bytes base64. Both the live check and
+// Times use an injective RFC3339Nano form, bytes base64, and temporals the folded key of
+// store/index, one for each instant. Both the live check and
 // the recovery re-seed apply this same function to the lpg.PropertyValue, so
 // they agree on what counts as a duplicate.
 func propertyValueToString(value lpg.PropertyValue) (string, bool) {
@@ -1742,16 +1658,13 @@ func propertyValueToString(value lpg.PropertyValue) (string, bool) {
 		raw, _ := value.Bytes()
 		return "\x00x\x00" + base64.StdEncoding.EncodeToString(raw), true
 	case lpg.PropTemporal:
-		// The typed canonical text: kind-prefixed and canonical, so injective,
-		// and two values share a key exactly when they are the same value in the
-		// same representation — the identity the tagged string carried before
-		// rmp #3186.
-		t, _ := value.Temporal()
-		text, err := t.MarshalText()
+		// The key the paged UNIQUE constraint decides on: two DateTime, or two Time, of
+		// one instant share it, whatever their offsets and zones (rmp #4025).
+		key, err := sindex.AppendFoldedKey([]byte("\x00d\x00"), value)
 		if err != nil {
 			return "", false
 		}
-		return "\x00d\x00" + string(text), true
+		return string(key), true
 	case lpg.PropPoint:
 		// Equal points (same SRID, coordinates equal under ==) share a key: -0.0
 		// is folded onto +0.0, which == treats as equal.
@@ -1797,9 +1710,9 @@ func floatCanonicalKey(f float64) string {
 	return "\x00#f\x00" + strconv.FormatUint(math.Float64bits(f), 16)
 }
 
-// encodeListKey builds an injective canonical key for a PropList by joining
-// its elements' own canonical keys with a separator the element encoding
-// cannot itself produce, so two distinct lists never share a key. A null
+// encodeListKey builds an injective canonical key for a PropList: its elements' own
+// canonical keys, each after its length, so two distinct lists never share a key
+// whatever bytes the elements hold. A null
 // element (the zero PropertyValue) is encoded with a dedicated marker so a
 // list containing a null is distinguished from a shorter list.
 func encodeListKey(elems []lpg.PropertyValue) string {
@@ -1807,12 +1720,14 @@ func encodeListKey(elems []lpg.PropertyValue) string {
 	b = append(b, "\x00l\x00"...)
 	b = strconv.AppendInt(b, int64(len(elems)), 10)
 	for _, e := range elems {
-		b = append(b, 0x1f) // unit separator: not produced by the element keys
-		if k, ok := propertyValueToString(e); ok {
-			b = append(b, k...)
-		} else {
-			b = append(b, "\x00n\x00"...) // explicit null-element marker
+		k, ok := propertyValueToString(e)
+		if !ok {
+			k = "\x00n\x00" // explicit null-element marker
 		}
+		b = append(b, ' ')
+		b = strconv.AppendInt(b, int64(len(k)), 10)
+		b = append(b, ':')
+		b = append(b, k...)
 	}
 	return string(b)
 }

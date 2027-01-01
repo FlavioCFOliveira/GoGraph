@@ -35,8 +35,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // rbFixture is one graph over (:N {k:'a'}), (:N {k:'b'}), (:N {k:'c'}).
@@ -67,7 +66,7 @@ var rbParams = map[string]expr.Value{"w": expr.IntegerValue(2), "nw": expr.Null,
 
 func rbEngine(t *testing.T, fx rbFixture) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	qs := make([]string, 0, 1+len(fx.edges))
 	qs = append(qs, `CREATE (:N {k:'a'}), (:N {k:'b'}), (:N {k:'c'})`)
@@ -318,8 +317,8 @@ func TestPatternComprehension_RelPropsBindsTheInstance(t *testing.T) {
 }
 
 // TestPatternPredicate_BoundRelNonRelationship asserts that a bound
-// relationship variable holding NULL or a value that is not a relationship fills
-// no hop, as MATCH answers (#2905).
+// relationship variable holding NULL fills no hop, as MATCH answers (#2905), and that
+// one holding a value that is not a relationship is refused (rmp #3843).
 func TestPatternPredicate_BoundRelNonRelationship(t *testing.T) {
 	t.Parallel()
 	eng := rbEngine(t, rbFixtures[1]) // parallel_diff_props
@@ -331,7 +330,12 @@ func TestPatternPredicate_BoundRelNonRelationship(t *testing.T) {
 				q + ` UNWIND [` + pattern + ` | 1] AS x RETURN a.k AS ka`,
 				q + ` WITH a, b, r, size([` + pattern + ` | 1]) AS n WHERE n > 0 RETURN a.k AS ka`,
 			} {
-				if got := rbRows(t, eng, route, "ka"); len(got) != 0 {
+				got := rbRows(t, eng, route, "ka")
+				if binding == `$notRel` {
+					if len(got) != 1 || !strings.Contains(got[0], "InvalidArgumentType") {
+						t.Errorf("%q: got %v, want an InvalidArgumentType", route, got)
+					}
+				} else if len(got) != 0 {
 					t.Errorf("%q: got %v, want no rows", route, got)
 				}
 			}

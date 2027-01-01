@@ -4,7 +4,7 @@ package cypher
 // pattern comprehensions (rmp #2294, MVCC P4e).
 //
 // The pattern evaluator holds a [lpg.ReadView] bound to its query's snapshot,
-// and then read topology through [lpg.ReadView.AdjList] — which is documented as
+// and then read topology through the deleted lpg.ReadView.AdjList — which is documented as
 // returning the adjacency UNBOUND from the view's instant. So every
 // `WHERE (a)-[:T]->(b)` existential predicate and every pattern comprehension
 // answered from the PRESENT while the rest of the same query answered from the
@@ -30,8 +30,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // readSourceFile reads a file from this package's directory. A test binary runs
@@ -53,7 +53,7 @@ func countOccurrences(s, sub string) int { return strings.Count(s, sub) }
 // evaluator rather than about key resolution.
 func snapPatternGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"a", "b"} {
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode %s: %v", k, err)
@@ -78,10 +78,7 @@ func outgoingHop(anchorVar, endVar string) *ast.PathPattern {
 // anchorRow binds anchorVar to key's interned NodeID.
 func anchorRow(t *testing.T, g *lpg.Graph[string, float64], anchorVar, key string) expr.RowContext {
 	t.Helper()
-	id, ok := g.AdjList().Mapper().Lookup(key)
-	if !ok {
-		t.Fatalf("node %q has no interned NodeID", key)
-	}
+	id := lpgtest.NodeID(t, g, key)
 	return expr.RowContextOf(map[string]expr.Value{anchorVar: expr.NodeValue{ID: uint64(id)}})
 }
 
@@ -89,7 +86,11 @@ func anchorRow(t *testing.T, g *lpg.Graph[string, float64], anchorVar, key strin
 // view bound to snap.
 func evalPredicateAt(t *testing.T, g *lpg.Graph[string, float64], snap *lpg.Snapshot) bool {
 	t.Helper()
-	pe := newPatternEvaluator(g.ReadAt(snap), 0)
+	view := g.ReadAt(snap)
+	if snap == nil { // the present: a snapshot taken now
+		view = portCView(t, g)
+	}
+	pe := newPatternEvaluator(view, 0)
 	v, err := pe.EvalPattern(context.Background(), outgoingHop("x", "y"), anchorRow(t, g, "x", "a"), nil)
 	if err != nil {
 		t.Fatalf("EvalPattern: %v", err)
@@ -105,7 +106,11 @@ func evalPredicateAt(t *testing.T, g *lpg.Graph[string, float64], snap *lpg.Snap
 // returns how many matches it produced.
 func evalComprehensionAt(t *testing.T, g *lpg.Graph[string, float64], snap *lpg.Snapshot) int {
 	t.Helper()
-	pe := newPatternEvaluator(g.ReadAt(snap), 0)
+	view := g.ReadAt(snap)
+	if snap == nil { // the present: a snapshot taken now
+		view = portCView(t, g)
+	}
+	pe := newPatternEvaluator(view, 0)
 	end := "y"
 	pc := &ast.PatternComprehension{
 		Pattern:    outgoingHop("x", end),

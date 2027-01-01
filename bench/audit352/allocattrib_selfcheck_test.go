@@ -18,6 +18,7 @@ package audit352_test
 
 import (
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/sortseam"
@@ -241,12 +242,39 @@ func TestAllocInstrumentDoesNotEnterItsOwnWindow(t *testing.T) {
 // make, its maps, the closure a caller passed to exerciseAttributed); an
 // allocation made by the runtime's scheduler or collector on its own account
 // carries none.
+// engineBackground reports whether a stack is one of the paged engine's
+// background goroutines: it carries no frame of this package and at least one
+// of package store or graph/lpg/paged. The instrument's own allocations
+// always carry an audit352_test frame (readMemProfile and its callers), so this
+// scoping cannot hide them: the #2652 falsification above still names
+// readMemProfile.
+func engineBackground(frames []string) bool {
+	engine := false
+	for _, f := range frames {
+		if strings.Contains(f, "audit352_test.") {
+			return false
+		}
+		if strings.Contains(f, "GoGraph/store/") || strings.Contains(f, "GoGraph/graph/lpg/paged.") {
+			engine = true
+		}
+	}
+	return engine
+}
+
 func nonRuntimeResidue(at *attribution) (objects, bytes int64, frames []string) {
 	seen := map[string]bool{}
 	for _, s := range at.sites {
 		leaf := leafAfterRuntime(s.frames)
 		if leaf == "" {
 			continue // entirely inside package runtime: not ours
+		}
+		if engineBackground(s.frames) {
+			// A goroutine the paged engine owns (purger, page reclaimer,
+			// evictor, checkpointer, metrics publisher: TestMain's open store
+			// runs them for the whole process). Like the runtime's own work it
+			// is neither the instrument nor preventable by it; its stacks carry
+			// no frame of this package.
+			continue
 		}
 		objects += s.objects
 		bytes += s.bytes

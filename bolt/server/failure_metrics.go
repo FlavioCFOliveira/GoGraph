@@ -85,7 +85,12 @@ func noteFailure(code string) {
 	metrics.IncCounterLabelled(metricFailures, failureClassLabel[failureClassOf(code)], 1)
 }
 
-// noteSlots publishes the MaxConnections semaphore's current occupancy.
+// noteSlots publishes the MaxConnections semaphore's current occupancy. It publishes again
+// until the occupancy is the one it published: of two connections that end together, the one
+// that looked first may publish last.
 func noteSlots(sem chan struct{}) {
-	metrics.SetGauge(metricSlotsInUse, float64(len(sem)))
+	for n := -1; n != len(sem); {
+		n = len(sem)
+		metrics.SetGauge(metricSlotsInUse, float64(n))
+	}
 }

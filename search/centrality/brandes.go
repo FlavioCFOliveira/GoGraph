@@ -5,11 +5,17 @@ package centrality
 
 import (
 	"context"
+	"math"
+	"math/bits"
 	"runtime"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // Betweenness computes the exact betweenness centrality of every
@@ -25,6 +31,10 @@ import (
 // result by (n-1)(n-2)/2 instead double-counts and can push the
 // normalised score above 1.0 — see [WeightedBetweenness], which uses the
 // same uniform 1/((n-1)(n-2)) factor.
+//
+// The number of shortest paths between two nodes does not limit the result:
+// for a source from which some count exceeds the largest float64, the counts
+// carry an exponent of their own.
 func Betweenness[W any](c *csr.CSR[W]) []float64 {
 	defer metrics.Time("search.centrality.Betweenness").Stop()
 	out, _ := BetweennessCtx(context.Background(), c)
@@ -96,6 +106,8 @@ type predArena struct {
 	off  []int // length n+1; off[w] is the fixed start of w's region
 	pos  []int // length n; running write cursor for w, in [off[w], off[w+1]]
 	flat []int // length off[n]; predecessor vertices, grouped by w
+	// safeDepth is a path length up to which no path count exceeds float64.
+	safeDepth int
 }
 
 // newPredArena builds a predecessor arena whose per-vertex regions
@@ -105,13 +117,22 @@ type predArena struct {
 // and never reallocated thereafter.
 func newPredArena(n int, indeg []int) *predArena {
 	off := make([]int, n+1)
+	maxIn := 1
 	for w := 0; w < n; w++ {
 		off[w+1] = off[w] + indeg[w]
+		maxIn = max(maxIn, indeg[w])
+	}
+	// A node has at most maxIn times the paths of its predecessor with the
+	// most, so a path of d arcs has a count of at most maxIn^d ≤ 2^(growth·d).
+	safeDepth := math.MaxInt
+	if growth := bits.Len(uint(maxIn - 1)); growth > 0 {
+		safeDepth = 1023 / growth // float64 holds every power of two up to 2^1023
 	}
 	return &predArena{
-		off:  off,
-		pos:  make([]int, n),
-		flat: make([]int, off[n]),
+		off:       off,
+		pos:       make([]int, n),
+		flat:      make([]int, off[n]),
+		safeDepth: safeDepth,
 	}
 }
 
@@ -153,7 +174,7 @@ func computeInDegrees(n int, verts []uint64, edges []graph.NodeID) []int {
 // accumulation. queue and stack are caller-owned scratch slices —
 // the function truncates them to zero length before use and returns
 // the (possibly grown) headers so the caller keeps the larger
-// capacity across iterations.
+// capacity across iterations. dist is scratch once it returns.
 func brandesSource(s, maxID int, verts []uint64, edges []graph.NodeID, sigma []float64, dist []int, delta []float64, pred *predArena, cb []float64, queue, stack []int) (queueOut, stackOut []int) {
 	// Fold the per-vertex predecessor-cursor reset into the same O(n)
 	// sweep that re-initialises sigma/dist/delta, so the arena costs no
@@ -218,6 +239,11 @@ func brandesSource(s, maxID int, verts []uint64, edges []graph.NodeID, sigma []f
 			}
 		}
 	}
+	// The last node settled is a farthest one.
+	if dist[stack[len(stack)-1]] > pred.safeDepth && overflowed(stack, sigma) {
+		scaledDependencies(s, stack, pred, sigma, dist, delta, cb)
+		return queue, stack
+	}
 	flat := pred.flat
 	for i := len(stack) - 1; i >= 0; i-- {
 		w := stack[i]
@@ -236,4 +262,124 @@ func brandesSource(s, maxID int, verts []uint64, edges []graph.NodeID, sigma []f
 		}
 	}
 	return queue, stack
+}
+
+// overflowed reports whether the path count of a reached node exceeds the
+// largest float64.
+func overflowed(stack []int, sigma []float64) bool {
+	for _, v := range stack {
+		if sigma[v] > math.MaxFloat64 {
+			return true
+		}
+	}
+	return false
+}
+
+// scaledDependencies finishes a single-source sweep in which a path count
+// exceeded the largest float64 (rmp #3799). It derives the counts again from
+// the predecessor sets, as pairs m·2^e with m in [0.5, 1) and e an integer, and
+// accumulates the dependencies from them. Brandes' recurrence reads the counts
+// only through the ratio σ(v)/σ(w) ≤ 1 of a predecessor to its successor, which
+// a float64 always represents (as 0 when it is below the smallest one, where its
+// share of the score is negligible).
+//
+// The pairs are the extended-range arithmetic of Smith, Olver and Lozier, ACM
+// TOMS 7(1), 1981, 93-105. Scaling the counts of a level by one common factor
+// would not do: the counts of one level can lie further apart than the range of
+// a float64, and the smallest would become 0 and lose their predecessors' share.
+//
+// stack holds the reached nodes in settling order, pred their predecessors, and
+// delta is still zero. The traversal no longer needs its distances, so exp, the
+// distance array, holds the exponents.
+func scaledDependencies[E int | float64](s int, stack []int, pred *predArena, sigma []float64, exp []E, delta, cb []float64) {
+	for _, w := range stack {
+		sigma[w], exp[w] = 0, 0
+	}
+	for _, w := range stack {
+		if w == s {
+			sigma[w], exp[w] = 0.5, 1
+			continue
+		}
+		m, e := 0.0, 0
+		for _, v := range pred.flat[pred.off[w]:pred.pos[w]] {
+			mv, ev := sigma[v], int(exp[v])
+			switch {
+			case m == 0:
+				m, e = mv, ev
+			case ev > e:
+				m, e = math.Ldexp(m, e-ev)+mv, ev
+			default:
+				m += math.Ldexp(mv, ev-e)
+			}
+		}
+		frac, shift := math.Frexp(m)
+		sigma[w], exp[w] = frac, E(e+shift)
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		w := stack[i]
+		for _, v := range pred.flat[pred.off[w]:pred.pos[w]] {
+			ratio := math.Ldexp(sigma[v]/sigma[w], int(exp[v])-int(exp[w]))
+			delta[v] += ratio * (1 + delta[w])
+		}
+		if w != s {
+			cb[w] += delta[w]
+		}
+	}
+}
+
+// BetweennessStore is [BetweennessCtx] over a projection of the paged store,
+// built from src through filter and run under the shared budget (D11a); proj selects the convention the
+// [csr.CSR] entry point leaves to its caller: [search.ProjectOutgoing] for
+// the CSR as stored, [search.ProjectIncoming] for its reverse,
+// [search.ProjectUndirected] for its symmetric closure.
+// Scores are indexed by store node id.
+//
+// Working state reserved before the run: the score, sigma, distance and
+// delta vectors (8n bytes each), the in-degrees and the predecessor arena
+// (8(2n+1) bytes plus 8 bytes per arc), and the BFS queue and stack (8n
+// bytes each).
+//
+// Errors: [search.ErrNoBudget] for a nil budget; [search.ErrProjection] for
+// an undeclared projection; an error wrapping memtrack.ErrPoolExhausted,
+// with nothing allocated past the refusal, when budget refuses the
+// projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [BetweennessCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func BetweennessStore[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
+	proj search.Projection, budget *memtrack.Account) ([]float64, error) {
+	var out []float64
+	err := storeproj.Run(ctx, src, filter, storeproj.Projection(proj), budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, e := storeproj.Dims(c)
+			ws.Array(n, stateWord) // in-degrees
+			brandesState(ws, 1, n, e, 0)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = BetweennessCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// brandesState declares the per-source-sweep state of workers concurrent
+// Brandes sweeps over n ids and e arcs: the score, sigma, distance and delta
+// vectors, the predecessor arena, the queue and stack (8n bytes each), and a
+// heap of heapItem-byte entries (one per arc plus one, grown by append from
+// an n-entry hint) when heapItem is not zero.
+func brandesState(ws *storeproj.WorkingSet, workers, n, e, heapItem uint64) {
+	ws.Matrix(workers, n, 4*stateWord+2*stateWord+2*stateWord)
+	ws.Matrix(workers, 1, stateWord)
+	ws.Matrix(workers, e, stateWord)
+	if heapItem > 0 {
+		ws.Matrix(workers, n+2*(e+1), heapItem)
+	}
 }

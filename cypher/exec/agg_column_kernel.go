@@ -21,14 +21,14 @@ package exec
 // Every kernel is equivalent to the [funcs.Aggregator] it replaces BY CONSTRUCTION:
 //
 //   - The streaming kernels (count/sum/avg/min/max) mirror their aggregator's exact
-//     accumulation. SUM keeps the exact int64 accumulator with the identical overflow
-//     contract, promoting to a float64 accumulator on the first float exactly as
-//     [funcs.SumAgg] does, so an integer SUM is never lost to float64 rounding.
+//     accumulation. SUM keeps the [exactsum.Sum] that the engine's row aggregator,
+//     [exactsum.Agg], keeps, so both have one rule for overflow and floats.
 //   - For a column storage the kernel cannot take unboxed (a promoted/heterogeneous
 //     boxed column, a string/bool column under a numeric aggregate, a non-numeric
 //     cell under min/max) it boxes THAT cell via [Chunk.BoxCell] and funnels it into
 //     the SAME state transition — so a heterogeneous batch, or a numeric column that
-//     later turns non-numeric, stays byte-identical to the row path.
+//     later turns non-numeric, stays byte-identical to the row path. SUM and AVG hand
+//     a group that meets a non-numeric cell to its aggregator ([boxedGroups]).
 //   - Group-key equivalence is untouched: hashing/collision resolution stay in
 //     [EagerAggregation] over [expr.EquivalentHash]/[expr.Equivalent] (#2049/#2050).
 //
@@ -46,11 +46,9 @@ package exec
 // [EagerAggregation], which is itself single-consumer.
 
 import (
-	"fmt"
-	"math"
-
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exactsum"
 )
 
 // aggKernel accumulates one aggregate slot over the chunk-input consume path, keyed
@@ -69,9 +67,18 @@ type aggKernel interface {
 	result(gid int) expr.Value
 }
 
+// finishingKernel is an aggKernel whose accumulation can fail after the last row, as the
+// overflow of a sum does. finish is called once, when the input has ended, before any
+// result.
+type finishingKernel interface {
+	aggKernel
+	finish() error
+}
+
 // buildAggKernels chooses one kernel per aggregate slot by probing the factory's
 // concrete aggregator type. The streaming aggregators (count(*)/count/sum/avg/min/max)
-// get a vectorized SoA kernel; every other aggregator — the buffering ones and any
+// get a vectorized SoA kernel, sum() by its engine aggregator [exactsum.Agg]; every other
+// aggregator — the buffering ones, [funcs.SumAgg], which fails at a step, and any
 // DISTINCT-wrapped aggregate, whose factory returns a wrapper type — falls back to a
 // [boxedKernel]. The probe instance is discarded for the vectorized kernels and
 // re-created per group by [boxedKernel] via the same factory, so no state leaks.
@@ -83,7 +90,7 @@ func buildAggKernels(factories []funcs.AggregatorFactory, budget *byteBudget) []
 			kernels[i] = &countStarKernel{}
 		case *funcs.CountAgg:
 			kernels[i] = &countKernel{}
-		case *funcs.SumAgg:
+		case *exactsum.Agg:
 			kernels[i] = &sumKernel{}
 		case *funcs.AvgAgg:
 			kernels[i] = &avgKernel{}
@@ -141,108 +148,91 @@ func (k *countKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 func (k *countKernel) result(gid int) expr.Value { return expr.IntegerValue(k.n[gid]) }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// sum(expr) — exact int64 with float promotion (mirrors funcs.SumAgg)
+// sum(expr) — exact integer total and float sum (mirrors exactsum.Agg)
 // ─────────────────────────────────────────────────────────────────────────────
 
-// sumKernel mirrors [funcs.SumAgg] per group: an exact int64 accumulator until the
-// first float promotes the group to a float64 accumulator. An integer SUM is never
-// routed through float64, so large-integer sums stay exact and bit-identical to the
-// row path.
+// sumKernel mirrors [exactsum.Agg] per group. No step fails for an overflow: finish
+// reports it when the input has ended.
 type sumKernel struct {
-	iSum   []int64
-	fSum   []float64
-	isF    []bool
-	hasAny []bool
+	sums  []exactsum.Sum
+	boxed boxedGroups
 }
 
-func (k *sumKernel) grow(ngroups int) {
-	k.iSum = growInt64(k.iSum, ngroups)
-	k.fSum = growFloat64(k.fSum, ngroups)
-	k.isF = growBool(k.isF, ngroups)
-	k.hasAny = growBool(k.hasAny, ngroups)
-}
-
-// stepInt folds an integer value into group gid, replicating funcs.SumAgg's '+' guard
-// (identical overflow message) so an integer SUM that overflows int64 fails exactly
-// as the row path does — same running sum, same operand.
-func (k *sumKernel) stepInt(gid int, iv int64) error {
-	k.hasAny[gid] = true
-	if k.isF[gid] {
-		k.fSum[gid] += float64(iv)
-		return nil
-	}
-	s := k.iSum[gid]
-	if iv > 0 && s > math.MaxInt64-iv {
-		return &expr.EvalError{Msg: fmt.Sprintf("ArithmeticOverflow: sum() result exceeds Int64 range (positive overflow at %d + %d)", s, iv)}
-	}
-	if iv < 0 && s < math.MinInt64-iv {
-		return &expr.EvalError{Msg: fmt.Sprintf("ArithmeticOverflow: sum() result exceeds Int64 range (negative overflow at %d + %d)", s, iv)}
-	}
-	k.iSum[gid] = s + iv
-	return nil
-}
-
-// stepFloat folds a float value into group gid, promoting the accumulator from int to
-// float on first sight exactly as funcs.SumAgg does (carrying the exact integer sum
-// over once, then accumulating in float64).
-func (k *sumKernel) stepFloat(gid int, fv float64) {
-	k.hasAny[gid] = true
-	if !k.isF[gid] {
-		k.fSum[gid] = float64(k.iSum[gid]) + fv
-		k.isF[gid] = true
-	} else {
-		k.fSum[gid] += fv
-	}
-}
+func (k *sumKernel) grow(ngroups int) { k.sums = growSums(k.sums, ngroups) }
 
 func (k *sumKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 	if argCol >= src.NumCols() {
 		return nil
 	}
 	switch {
-	case src.IsInt64Column(argCol):
+	case k.boxed == nil && src.IsInt64Column(argCol):
 		data, valid, allValid := src.Int64Column(argCol)
 		for row, gid := range gids {
 			if allValid || BitSet(valid, row) {
-				if err := k.stepInt(gid, data[row]); err != nil {
-					return err
-				}
+				k.sums[gid].AddInt(data[row])
 			}
 		}
-	case src.IsFloat64Column(argCol):
+	case k.boxed == nil && src.IsFloat64Column(argCol):
 		data, valid, allValid := src.Float64Column(argCol)
 		for row, gid := range gids {
 			if allValid || BitSet(valid, row) {
-				k.stepFloat(gid, data[row])
+				k.sums[gid].AddFloat(data[row])
 			}
 		}
 	default:
-		// Boxed / promoted / string / bool column: mirror funcs.SumAgg.Step on the
-		// boxed cell — integers and floats fold, NULL and non-numeric skip.
+		// Boxed / promoted / string / bool column, or a group handed over: integers and
+		// floats fold, every other cell goes to the group's own aggregator of durations.
 		for row, gid := range gids {
-			switch val := src.BoxCell(argCol, row).(type) {
-			case expr.IntegerValue:
-				if err := k.stepInt(gid, int64(val)); err != nil {
+			v := src.BoxCell(argCol, row)
+			if a := k.boxed[gid]; a != nil {
+				if err := a.Step(v); err != nil {
 					return err
 				}
+				continue
+			}
+			switch val := v.(type) {
+			case expr.IntegerValue:
+				k.sums[gid].AddInt(int64(val))
 			case expr.FloatValue:
-				k.stepFloat(gid, float64(val))
+				k.sums[gid].AddFloat(float64(val))
+			default:
+				if expr.IsNull(v) {
+					continue
+				}
+				if err := k.boxed.take(gid, &exactsum.Agg{}, k.sums[gid].Any(), v); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	return nil
 }
 
-// result mirrors funcs.SumAgg.Result: an empty/all-NULL group yields integer 0 (NOT
-// NULL), a promoted group a float, and an integer-only group the exact int64 sum.
+func (k *sumKernel) finish() error {
+	for gid := range k.sums {
+		if _, err := k.sums[gid].Result(); err != nil {
+			return err
+		}
+	}
+	for _, a := range k.boxed { // the error is the same whichever group has it
+		if err := exactsum.Err(a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// result returns the sum of group gid: Integer 0 for a group without a value. finish has
+// already refused every sum that has no value.
 func (k *sumKernel) result(gid int) expr.Value {
-	if !k.hasAny[gid] {
-		return expr.IntegerValue(0)
+	if a := k.boxed[gid]; a != nil {
+		return a.Result()
 	}
-	if k.isF[gid] {
-		return expr.FloatValue(k.fSum[gid])
+	v, err := k.sums[gid].Result()
+	if err != nil {
+		return expr.Null
 	}
-	return expr.IntegerValue(k.iSum[gid])
+	return v
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -253,8 +243,9 @@ func (k *sumKernel) result(gid int) expr.Value {
 // count. AvgAgg accumulates integer inputs through the same float64 sum, so the
 // kernel does too — bit-identical, with no separate exact-integer path.
 type avgKernel struct {
-	sum []float64
-	n   []int64
+	sum   []float64
+	n     []int64
+	boxed boxedGroups
 }
 
 func (k *avgKernel) grow(ngroups int) {
@@ -267,7 +258,7 @@ func (k *avgKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 		return nil
 	}
 	switch {
-	case src.IsInt64Column(argCol):
+	case k.boxed == nil && src.IsInt64Column(argCol):
 		data, valid, allValid := src.Int64Column(argCol)
 		for row, gid := range gids {
 			if allValid || BitSet(valid, row) {
@@ -275,7 +266,7 @@ func (k *avgKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 				k.n[gid]++
 			}
 		}
-	case src.IsFloat64Column(argCol):
+	case k.boxed == nil && src.IsFloat64Column(argCol):
 		data, valid, allValid := src.Float64Column(argCol)
 		for row, gid := range gids {
 			if allValid || BitSet(valid, row) {
@@ -285,26 +276,67 @@ func (k *avgKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 		}
 	default:
 		for row, gid := range gids {
-			switch val := src.BoxCell(argCol, row).(type) {
+			v := src.BoxCell(argCol, row)
+			if a := k.boxed[gid]; a != nil {
+				if err := a.Step(v); err != nil {
+					return err
+				}
+				continue
+			}
+			switch val := v.(type) {
 			case expr.IntegerValue:
 				k.sum[gid] += float64(int64(val))
 				k.n[gid]++
 			case expr.FloatValue:
 				k.sum[gid] += float64(val)
 				k.n[gid]++
+			default:
+				if expr.IsNull(v) {
+					continue
+				}
+				if err := k.boxed.take(gid, &funcs.AvgAgg{}, k.n[gid] > 0, v); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	return nil
 }
 
-// result mirrors funcs.AvgAgg.Result: NULL when the group saw no numeric value, else
-// the float64 mean.
+// result mirrors funcs.AvgAgg.Result: NULL when the group saw no value, the mean of
+// its durations, or the float64 mean of its numbers.
 func (k *avgKernel) result(gid int) expr.Value {
+	if a := k.boxed[gid]; a != nil {
+		return a.Result()
+	}
 	if k.n[gid] == 0 {
 		return expr.Null
 	}
 	return expr.FloatValue(k.sum[gid] / float64(k.n[gid]))
+}
+
+// boxedGroups holds, by group id, the [funcs.Aggregator] of each group of a numeric
+// kernel whose values are durations. Its Step holds the rules for them, so the kernel
+// and the row path accept and refuse the same values. nil until such a group exists.
+type boxedGroups map[int]funcs.Aggregator
+
+// take steps agg, a zero aggregator of the kernel, with v, a cell of group gid that is
+// neither a number nor NULL, and keeps agg for the group. hasNumbers tells that the
+// group already holds numbers, which refuses every such v.
+func (b *boxedGroups) take(gid int, agg funcs.Aggregator, hasNumbers bool, v expr.Value) error {
+	if hasNumbers {
+		if err := agg.Step(expr.IntegerValue(0)); err != nil {
+			return err
+		}
+	}
+	if err := agg.Step(v); err != nil {
+		return err
+	}
+	if *b == nil {
+		*b = boxedGroups{}
+	}
+	(*b)[gid] = agg
+	return nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -545,6 +577,15 @@ func (k *boxedKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 	return nil
 }
 
+func (k *boxedKernel) finish() error {
+	for _, a := range k.aggs {
+		if err := exactsum.Err(a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (k *boxedKernel) result(gid int) expr.Value { return k.aggs[gid].Result() }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -575,14 +616,14 @@ func growFloat64(s []float64, n int) []float64 {
 	return grown
 }
 
-func growBool(s []bool, n int) []bool {
+func growSums(s []exactsum.Sum, n int) []exactsum.Sum {
 	if n <= len(s) {
 		return s
 	}
 	if cap(s) >= n {
 		return s[:n]
 	}
-	grown := make([]bool, n)
+	grown := make([]exactsum.Sum, n)
 	copy(grown, s)
 	return grown
 }

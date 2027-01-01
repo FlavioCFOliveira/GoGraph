@@ -60,12 +60,11 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/feed"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // Defaults: the corpus and its golden file, relative to the module root.
@@ -161,10 +160,29 @@ func renderPlan(plan string, err error) string {
 // digests are one statement's golden stage digests.
 type digests [nStages]uint64
 
+// corpusSource are the parameters of FrontendCorpus that a corpusState was built from.
+type corpusSource struct{ corpus, golden string }
+
+// corpusInput is the input that FrontendCorpus registers: it rewinds the feed of the state in force.
+type corpusInput struct {
+	key perf.StateKey[*corpusState]
+	rc  *perf.RunContext
+}
+
+// Rewind implements perf.Input.
+func (i corpusInput) Rewind() error {
+	s, ok := i.key.Get(i.rc)
+	if !ok {
+		return nil
+	}
+	return s.feed.Rewind()
+}
+
 // corpusState is the FrontendCorpus run state.
 //
 // Concurrency: see the package documentation.
 type corpusState struct {
+	from   corpusSource
 	feed   *feed.List[feed.Query]
 	byName map[string]*parsed
 	golden map[string]digests
@@ -216,8 +234,11 @@ func compute(corpusPath string) (map[string]digests, error) {
 	if err != nil {
 		return nil, err
 	}
-	eng := newEngine()
-	defer eng.Close() //nolint:errcheck // an in-memory engine
+	eng, err := newEngine()
+	if err != nil {
+		return nil, err
+	}
+	defer eng.Close() //nolint:errcheck // closes the empty in-memory paged graph; nothing to persist
 	out := make(map[string]digests, len(stmts))
 	for _, p := range stmts {
 		var d digests
@@ -238,11 +259,16 @@ func semaOutput(p *parsed) string {
 	return renderSema(errs, sema.MapToBolt(errs), sema.CollectParamNames(p.node))
 }
 
-// newEngine returns an engine over an empty graph: the corpus is planned,
-// never executed, so the graph's content does not enter the measurement
-// (as cypher/prepare_lab_bench_test.go newLabEngine).
-func newEngine() *cypher.Engine {
-	return cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+// newEngine returns an engine over an empty graph on the paged engine's
+// in-memory mode: the corpus is planned, never executed, so the graph's
+// content does not enter the measurement (as cypher/prepare_lab_bench_test.go
+// newLabEngine). Closing the engine closes the graph.
+func newEngine() (*cypher.Engine, error) {
+	g, err := fixture.NewStringGraph(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	return cypher.NewEngine(g), nil
 }
 
 func loadCorpus(path string) ([]*parsed, error) {
@@ -447,17 +473,28 @@ func Register(reg *perf.Registry) error {
 			if width < 0 {
 				return nil, fmt.Errorf("%w: FrontendCorpus width %d", perf.ErrInvalidValue, width)
 			}
+			from := corpusSource{corpus: corpus, golden: gpath}
 			return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+				// The same files again only bind the width again; other ones replace the state.
 				s, ok := key.Get(rc)
-				if !ok {
-					var err error
-					if s, err = openCorpus(corpus, gpath); err != nil {
+				if !ok || s.from != from {
+					next, err := openCorpus(from)
+					if err != nil {
 						return perf.Result{}, err
 					}
-					if err := key.Put(rc, s); err != nil {
-						return perf.Result{}, errors.Join(err, s.Close())
+					if ok {
+						err = key.Close(rc)
 					}
-					rc.RegisterInput(s.feed)
+					if err == nil {
+						err = key.Put(rc, next)
+					}
+					if err != nil {
+						return perf.Result{}, errors.Join(err, next.Close())
+					}
+					if !ok {
+						rc.RegisterInput(corpusInput{key: key, rc: rc})
+					}
+					s = next
 				}
 				wd := width
 				if wd == 0 {
@@ -533,16 +570,20 @@ func newStageTask(key perf.StateKey[*corpusState], st *stage) perf.Task {
 
 // openCorpus loads, parses and binds the corpus, reads the golden file and
 // creates the planning engine.
-func openCorpus(corpus, gpath string) (*corpusState, error) {
-	stmts, err := loadCorpus(corpus)
+func openCorpus(from corpusSource) (*corpusState, error) {
+	stmts, err := loadCorpus(from.corpus)
 	if err != nil {
 		return nil, err
 	}
-	golden, gp, err := readGolden(gpath)
+	golden, gp, err := readGolden(from.golden)
 	if err != nil {
 		return nil, err
 	}
-	s := &corpusState{byName: make(map[string]*parsed, len(stmts)), golden: golden, gpath: gp, eng: newEngine()}
+	eng, err := newEngine()
+	if err != nil {
+		return nil, err
+	}
+	s := &corpusState{from: from, byName: make(map[string]*parsed, len(stmts)), golden: golden, gpath: gp, eng: eng}
 	qs := make([]feed.Query, 0, len(stmts))
 	for _, p := range stmts {
 		if _, dup := s.byName[p.q.Name]; dup {

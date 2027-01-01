@@ -222,8 +222,8 @@ Because the invariant is implicit, a reverse seek makes it **load-bearing**.
 `graph/csr`, so a future change to `BuildReverse`'s scatter order fails a test
 rather than silently corrupting a binary search.
 
-The executor's snapshots are the ordered ones: `csrPairFromGraph`
-(`cypher/api.go:17260`) builds the forward with `BuildFromAdjListLive` (which
+The executor's snapshots are the ordered ones: `csrPairFromGraph` (removed in
+`79b84c35`, sprint 382; historical) built the forward with `BuildFromAdjListLive` (which
 calls `OrderRuns`) and the reverse with `fwd.BuildReverse()`. Note that
 `csr.FromArrays` deliberately does *not* order — its contract requires the caller
 to call `OrderRuns` — but no read path reaches the executor through it, and the

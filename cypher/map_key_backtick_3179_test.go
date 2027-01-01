@@ -17,8 +17,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestMapKeyBackticksSurviveWriteClauses(t *testing.T) {
@@ -45,7 +44,7 @@ func TestMapKeyBackticksSurviveWriteClauses(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
-				eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+				eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 				if tc.setup != "" {
 					runEscaped(t, eng, tc.setup)
 				}
@@ -63,7 +62,7 @@ func TestMapKeyBackticksSurviveWriteClauses(t *testing.T) {
 	// A null under a backtick-edged key removes that key, not a trimmed one.
 	t.Run("SET += null removes the exact key", func(t *testing.T) {
 		t.Parallel()
-		eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+		eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 		runEscaped(t, eng, "CREATE (:N {```a`: 1, a: 2})")
 		rows := runWithParams3179(t, eng, "MATCH (n:N) SET n += {```a`: null} RETURN keys(n)", nil)
 		if got := stringsOf(t, rows[0]); !slices.Equal(got, []string{"a"}) {

@@ -25,11 +25,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // concurrencyLevels are the GOMAXPROCS values exercised by each Benchmark*.
@@ -239,7 +239,7 @@ func newBenchServerSeeded(b *testing.B, seedNodes int) string {
 	// constructs — and those warnings land ON the benchmark result lines, where
 	// they hid the ns/op values. Separating stdout from stderr does not help; the
 	// only clean fix is not to emit them.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(b)
 	eng := cypher.NewEngine(g)
 
 	// Seed nodes so read queries return non-trivially.

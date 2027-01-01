@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/plantree"
 )
 
 // PlanChildren is implemented by every operator that draws rows from other
@@ -239,12 +241,14 @@ func PlanTreeWithEstimates(op Operator, est PlanEstimates) PlanNode {
 		// Attribute the measurements to the operator that did the work, and name
 		// the node after it rather than after the wrapper.
 		inner = p.planUnwrap()
-		n.Rows, n.Time, n.DbHits, n.DbHitsKnown = p.planStats()
-		n.RowsRemovedByFilter, n.RowsRemovedByFilterKnown = p.planRowsRemoved()
-		n.Profiled = true
+		if !checksOnly(op) {
+			n.Rows, n.Time, n.DbHits, n.DbHitsKnown = p.planStats()
+			n.RowsRemovedByFilter, n.RowsRemovedByFilterKnown = p.planRowsRemoved()
+			n.Profiled = true
+		}
 	}
 
-	n.Name = operatorName(inner)
+	n.Name = planName(inner)
 	if d, ok := inner.(PlanDetail); ok {
 		n.Detail = d.PlanDetail()
 	}
@@ -262,6 +266,25 @@ func PlanTreeWithEstimates(op Operator, est PlanEstimates) PlanNode {
 	return n
 }
 
+// PlanNamer is implemented by an operator whose name in a rendered plan is
+// not its Go type name: an operator of the paged engine that does the work of
+// an operator the plan vocabulary already names (Neo4j's, which the drivers'
+// plan tooling reads, rmp #3532 FINDING 5770). An operator without it is named
+// after its type.
+type PlanNamer interface {
+	// PlanName returns the operator's name in a rendered plan.
+	PlanName() string
+}
+
+// planName returns op's name in a rendered plan: its [PlanNamer] name, or its
+// type name.
+func planName(op Operator) string {
+	if pn, ok := op.(PlanNamer); ok {
+		return pn.PlanName()
+	}
+	return operatorName(op)
+}
+
 // operatorName returns the concrete type name of op, without its package
 // qualifier or pointer marker.
 func operatorName(op Operator) string {
@@ -275,8 +298,8 @@ func operatorName(op Operator) string {
 	return t.Name()
 }
 
-// RenderPlan renders the physical plan rooted at op as an indented tree, in the
-// same shape the logical-plan renderer uses so the two read alike:
+// RenderPlanNode renders a captured tree ([PlanTree], [PlanTreeWithEstimates]) as an indented tree,
+// in the same shape the logical-plan renderer uses so the two read alike:
 //
 //	ProduceResults
 //	└─ EagerAggregation
@@ -284,30 +307,8 @@ func operatorName(op Operator) string {
 //	      ├─ NodeByLabelScan [a:P]
 //	      └─ NodeByLabelScan [b:P]
 //
-// A profiled plan appends each operator's emitted rows and self time.
-//
-// # It carries NO cardinality estimates, and has no in-tree caller
-//
-// This is [PlanTree] followed by [RenderPlanNode], so the tree it walks has no
-// [PlanNode.Est] on any node and the rendering shows no `est. rows=` — which since
-// rmp #2765 makes it DIFFER from what [cypher.Engine.Explain] prints for the same
-// operator tree. That is why Engine.Explain no longer calls it: a plan-rendering
-// caller wants [PlanTreeWithEstimates] and the estimates map its build collected.
-//
-// Nothing in this module calls it any more, tests included. It is kept because
-// removing an exported function is an API change and because it remains the right
-// shorthand for a caller that genuinely holds only an operator tree — a build that
-// collected no estimates has nothing to render — but a caller reaching for it
-// because it is the shortest path to a string will get a plan quietly missing a
-// column, and should not.
-func RenderPlan(op Operator) string {
-	tree := PlanTree(op)
-	return RenderPlanNode(&tree)
-}
-
-// RenderPlanNode renders an already-captured tree, so a caller that kept a
-// [PlanNode] (for example from a profiling run whose operators are closed) can
-// still print it. It does not modify n.
+// The operators of the tree may be closed. A profiled plan appends each operator's emitted rows and
+// self time, and a tree with estimates its `est. rows=`. It does not modify n.
 //
 // When any node in the tree carries measurements, the ones that do not are
 // labelled "(not measured)" rather than left bare. That distinction is load
@@ -342,7 +343,7 @@ func RenderPlan(op Operator) string {
 // a zero, and a future composite lowering could reopen the gap.
 func RenderPlanNode(n *PlanNode) string {
 	var b strings.Builder
-	writePlanNode(&b, n, "", "", anyProfiled(n))
+	writePlanNode(&b, n, plantree.Node{}, anyProfiled(n))
 	return strings.TrimRight(b.String(), "\n")
 }
 
@@ -359,10 +360,10 @@ func anyProfiled(n *PlanNode) bool {
 	return false
 }
 
-// writePlanNode writes n and its subtree. prefix is the text printed before this
-// node's connector; childPrefix is what the node's descendants inherit.
-func writePlanNode(b *strings.Builder, n *PlanNode, prefix, childPrefix string, anyMeasured bool) {
-	b.WriteString(prefix)
+// writePlanNode writes n, which is at at in the tree, and its subtree.
+func writePlanNode(b *strings.Builder, n *PlanNode, at plantree.Node, anyMeasured bool) {
+	b.WriteString(at.Prefix())
+	b.WriteString(at.Connector())
 	b.WriteString(n.Name)
 	if n.Detail != "" {
 		b.WriteString(" [")
@@ -409,12 +410,7 @@ func writePlanNode(b *strings.Builder, n *PlanNode, prefix, childPrefix string, 
 	b.WriteString("\n")
 
 	for i := range n.Children {
-		last := i == len(n.Children)-1
-		branch, cont := "├─ ", "│  "
-		if last {
-			branch, cont = "└─ ", "   "
-		}
-		writePlanNode(b, &n.Children[i], childPrefix+branch, childPrefix+cont, anyMeasured)
+		writePlanNode(b, &n.Children[i], at.Child(i == len(n.Children)-1), anyMeasured)
 	}
 }
 

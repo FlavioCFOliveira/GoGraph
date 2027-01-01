@@ -29,8 +29,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/sortseam"
 )
 
@@ -70,7 +70,7 @@ const sortComplexityQuery = `MATCH (p:Person) RETURN p.firstName ORDER BY coales
 // flattered by a boxing-free integer.
 func sortComplexityGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -123,6 +123,7 @@ func sortKeyEvalsFor(t *testing.T, n int) (evals uint64, rows int) {
 // would leave every assertion below measuring a different program while still
 // passing.
 func TestSortKeyEvalPlanIsSort(t *testing.T) {
+	t.Parallel()
 	g := sortComplexityGraph(t, 64)
 	eng := NewEngine(g)
 	plan, err := eng.Explain(sortComplexityQuery, nil)
@@ -139,6 +140,10 @@ func TestSortKeyEvalPlanIsSort(t *testing.T) {
 
 // TestSortKeyEvalIsLinearInRows is acceptance criterion 1 of #2652.
 func TestSortKeyEvalIsLinearInRows(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	const (
 		small = 1000
 		large = 4000
@@ -202,6 +207,10 @@ const topComplexityQuery = `MATCH (p:Person) RETURN p.firstName ORDER BY coalesc
 // decorated path makes it exactly one evaluation per input row regardless of the
 // limit, which is the stronger statement asserted here.
 func TestTopKeyEvalIsLinearInRows(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	const (
 		small = 1000
 		large = 4000
@@ -276,7 +285,7 @@ func TestOrderByResultsIdenticalAcrossSeam(t *testing.T) {
 	const n = 800
 	const salaryTieModulus = 11
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -398,8 +407,12 @@ func TestOrderByResultsIdenticalAcrossSeam(t *testing.T) {
 // stopped working, this test fails rather than the differential tests quietly
 // becoming vacuous.
 //
-// It is NOT t.Parallel: it flips a process-global control.
+// It flips a process-global control, in a process of its own.
 func TestSortKeyEvalLegacyArmIsSuperLinear(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	const (
 		small = 1000
 		large = 4000
@@ -470,7 +483,7 @@ func TestOrderByColIdxResultsIdenticalAcrossSeam(t *testing.T) {
 	const n = 800
 	const salaryTieModulus = 11
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {

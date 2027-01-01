@@ -19,11 +19,12 @@ package cypher
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestParallelScanProject_Differential proves the fused scan→filter→project path
@@ -133,6 +134,7 @@ func TestParallelScanProject_SortAbove(t *testing.T) {
 // LIMIT is non-deterministic, so the test asserts cardinality and membership —
 // NEVER row identity.
 func TestParallelScanProject_LimitAbove(t *testing.T) {
+	t.Parallel()
 	g := buildPSTestGraph(t, 200)
 	on, off := engines(g)
 
@@ -251,7 +253,8 @@ func TestParallelScanProject_SmallGraphStaysSerial(t *testing.T) {
 // yields zero rows on both paths (the fused path declines: live count 0 is not >
 // threshold).
 func TestParallelScanProject_EmptyGraph(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	on := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: 0})
 	got := drainSortedPS(t, on, `MATCH (n) RETURN n.v AS v`)
 	if len(got) != 0 {
@@ -262,6 +265,7 @@ func TestParallelScanProject_EmptyGraph(t *testing.T) {
 // TestParallelScanProject_DeterministicResult runs the fused path many times and
 // asserts the result multiset never varies despite worker interleaving.
 func TestParallelScanProject_DeterministicResult(t *testing.T) {
+	t.Parallel()
 	g := buildPSTestGraph(t, 300)
 	on := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: psTestThreshold})
 	off := NewEngineWithOptions(g, EngineOptions{DisableParallelScan: true})
@@ -281,16 +285,26 @@ func TestParallelScanProject_DeterministicResult(t *testing.T) {
 // the per-worker buildOpts isolation (#1682 must-fix #1): without a per-worker
 // nodeResolver, two workers writing bopts.nodeResolver concurrently would trip
 // the detector. The result is validated against the serial path.
+//
+// n is 4 morsels of exec.DefaultMorselSize more than there are workers, so that every
+// worker builds its own subtree. It was 60 000 until
+// rmp #3597: each fixture node costs about 1.2 ms to write under -race, and with
+// the per-worker copy replaced by one shared copy (an -overlay mutation of
+// api.go) the detector still reported the race at this size.
 func TestParallelScanProject_RaceLazyPredicate(t *testing.T) {
-	const n = 60_000
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
+	n := (runtime.GOMAXPROCS(0) + 4) * exec.DefaultMorselSize
 	g := buildPSTestGraph(t, n)
 	on := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: psTestThreshold})
 	off := NewEngineWithOptions(g, EngineOptions{DisableParallelScan: true})
 
 	// Non-property scalar item (n.v + 0) keeps this large-graph race case on the
 	// parallel path; a pure-property + simple-predicate shape now routes to the
-	// columnar chain (#2065).
-	const q = `MATCH (n) WHERE n.v >= 30000 RETURN n.v + 0 AS v`
+	// columnar chain (#2065). The predicate keeps the upper half of v.
+	q := fmt.Sprintf(`MATCH (n) WHERE n.v >= %d RETURN n.v + 0 AS v`, n/2)
 	before := parallelScanProjectBuildCount.Load()
 	gotOn := drainSortedPS(t, on, q)
 	if parallelScanProjectBuildCount.Load() == before {
@@ -298,8 +312,8 @@ func TestParallelScanProject_RaceLazyPredicate(t *testing.T) {
 	}
 	gotOff := drainSortedPS(t, off, q)
 	assertEqualRows(t, q, gotOn, gotOff)
-	if len(gotOn) != n-30000 {
-		t.Fatalf("filtered count = %d, want %d", len(gotOn), n-30000)
+	if len(gotOn) != n-n/2 {
+		t.Fatalf("filtered count = %d, want %d", len(gotOn), n-n/2)
 	}
 }
 

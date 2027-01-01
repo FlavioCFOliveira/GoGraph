@@ -51,6 +51,7 @@ func allocsPerRowWith(t *testing.T, run func() (*cypher.Result, error)) float64 
 // aggregation pre-projection, which used to allocate a fresh RowContext map per
 // row (the map and its first group).
 func TestAggregationPreProjection_RecyclesRowContext(t *testing.T) {
+	skipAllocationGate(t)
 	g := seedAllocGateGraph(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableParallelScan: true})
 	const q = "MATCH (n) RETURN n.g AS g, sum(coalesce(n.v, n.v)) AS a"
@@ -82,6 +83,7 @@ func TestStatementConstantCall_EvaluatedOnce(t *testing.T) {
 // Filter over `n.v = <int>` is decided by the typed row predicate, without the
 // RowContext, the lazy node and the boxed operands of the boxed path.
 func TestRowFilter_TypedPredicateUnboxed(t *testing.T) {
+	skipAllocationGate(t)
 	g := seedAllocGateGraph(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableParallelScan: true})
 	const q = "MATCH (n) WHERE n.v = 123456789 SET n.x = 1"

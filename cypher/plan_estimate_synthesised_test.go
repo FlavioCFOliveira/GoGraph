@@ -24,23 +24,20 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // synthEstRows returns the row figure of the "est. rows" annotation on line, and
 // false when the line carries none. It reads both renderings — the logical
-// "(est. rows=3, exact)" and the physical "(est. rows=3 exact)".
+// "(est. rows=3, exact)" and the physical "(est. rows=3 exact)" — also of a figure that is no
+// exact one: "(est. rows~3, sample)" and "(est. rows=~3 sample)".
 func synthEstRows(line string) (string, bool) {
 	i := strings.Index(line, "est. rows")
 	if i < 0 {
 		return "", false
 	}
-	rest := line[i+len("est. rows"):]
-	if rest == "" {
-		return "", false
-	}
-	rest = rest[1:] // the '=' or '~' marker
+	rest := strings.TrimLeft(line[i+len("est. rows"):], "=~") // "=", "~" or "=~"
 	j := 0
 	for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
 		j++
@@ -99,7 +96,7 @@ func TestPlanEstimateSynthesised_RangeSeekLeaf(t *testing.T) {
 	// The seek's population floor and its 10% selectivity gate need about a thousand
 	// rows; 50 of 1100 codes fall in range (see TestExplainEstimate_RangeSeekLeafExact).
 	const n = 1100
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("i%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -130,9 +127,11 @@ func TestPlanEstimateSynthesised_RangeSeekLeaf(t *testing.T) {
 // count of the label written first.
 func TestPlanEstimateSynthesised_MinLabelReanchoredScan(t *testing.T) {
 	t.Parallel()
-	// 12 :A, of which 3 are also :B. Every :B is an :A, so the label intersection
-	// removes no row over a :B scan and declines, and the re-anchor fires.
-	g := lpg.New[string, float64](adjlist.Config{})
+	// 12 :A, of which 3 are also :B. The paged label intersection (task 3531)
+	// admits whenever its bound does not exceed the smallest label, so it would
+	// pre-empt the re-anchor here; it is disabled so the re-anchor fires (rmp
+	// #3532, lane E).
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 12; i++ {
 		key := fmt.Sprintf("a%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -147,7 +146,7 @@ func TestPlanEstimateSynthesised_MinLabelReanchoredScan(t *testing.T) {
 			}
 		}
 	}
-	e := NewEngine(g)
+	e := NewEngineWithOptions(g, EngineOptions{DisableBitmapIntersection: true})
 	t.Cleanup(func() { _ = e.Close() })
 	got := synthAgree(t, e, `MATCH (n:A:B) RETURN n`, "NodeByLabelScan", "NodeByLabelScan [n:B]")
 	if got != "3" {
@@ -160,7 +159,7 @@ func TestPlanEstimateSynthesised_MinLabelReanchoredScan(t *testing.T) {
 // ir.Selection's — the figures the row plan's Expand and Filter carry.
 func TestPlanEstimateSynthesised_ColumnarExpandChain(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 3; i++ {
 		a, b := fmt.Sprintf("a%d", i), fmt.Sprintf("b%d", i)
 		for _, k := range []string{a, b} {
@@ -184,8 +183,8 @@ func TestPlanEstimateSynthesised_ColumnarExpandChain(t *testing.T) {
 	e := NewEngine(g)
 	t.Cleanup(func() { _ = e.Close() })
 	const q = `MATCH (a:A)-[:L]->(b) WHERE b.v = 0 RETURN b.k`
-	if got := synthAgree(t, e, q, "columnarExpand", "Expand"); got != "3" {
-		t.Errorf("the columnar expand's estimate is %s, want the exact degree count 3", got)
+	if got := synthAgree(t, e, q, "columnarPagedExpand", "Expand"); got != "3" {
+		t.Errorf("the columnar expand's estimate is %s, want the degree count 3", got)
 	}
 }
 
@@ -196,9 +195,11 @@ func TestPlanEstimateSynthesised_CountStoreLeaves(t *testing.T) {
 	t.Parallel()
 	const n = 4 // not 1, so a propagated count is distinguishable from the leaf's row
 	e, _, _ := seedPersonGraph(t, n, 0.0)
+	// On the paged engine both counts are served by the PagedNodeCount leaf
+	// (the in-memory engine's LabelCountScan and AllNodesCountScan are gone).
 	for _, arm := range []struct{ q, op string }{
-		{"MATCH (p:Person) RETURN count(p) AS c", "LabelCountScan"},
-		{"MATCH (p) RETURN count(*) AS c", "AllNodesCountScan"},
+		{"MATCH (p:Person) RETURN count(p) AS c", "PagedNodeCount"},
+		{"MATCH (p) RETURN count(*) AS c", "PagedNodeCount"},
 	} {
 		table := estProfileTable(t, e, arm.q)
 		col, ok := estTableColumn(table, "Est.Rows")

@@ -14,8 +14,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -25,7 +25,7 @@ import (
 // newLabeledGraph creates a graph with n nodes all tagged with the given label.
 func newLabeledGraph(tb testing.TB, n int, label string) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	for i := range n {
 		node := string(rune('A'+i%26)) + string(rune('0'+i%10))
 		if err := g.SetNodeLabel(node, label); err != nil {
@@ -40,6 +40,7 @@ func newLabeledGraph(tb testing.TB, n int, label string) *lpg.Graph[string, floa
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_NewEngineWithRegistry(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 3)
 	eng := cypher.NewEngineWithRegistry(g, funcs.DefaultRegistry)
 
@@ -66,6 +67,7 @@ func TestEngine_NewEngineWithRegistry(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Record(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 1)
 	eng := cypher.NewEngine(g)
 
@@ -93,6 +95,7 @@ func TestEngine_Record(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_LabelScan_Match(t *testing.T) {
+	t.Parallel()
 	g := newLabeledGraph(t, 4, "Person")
 	eng := cypher.NewEngine(g)
 
@@ -115,6 +118,7 @@ func TestEngine_LabelScan_Match(t *testing.T) {
 }
 
 func TestEngine_LabelScan_UnknownLabel(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 3) // no labels
 	eng := cypher.NewEngine(g)
 
@@ -142,7 +146,8 @@ func TestEngine_LabelScan_UnknownLabel(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Selection_PropertyFilter(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	// Three nodes: two matching, one not.
 	if err := g.SetNodeProperty("n1", "name", lpg.StringValue("match")); err != nil {
 		t.Fatalf("SetNodeProperty: %v", err)
@@ -178,10 +183,11 @@ func TestEngine_Selection_PropertyFilter(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Expand — MATCH (n)-[r]->(m) RETURN n  (stub: row count == node count)
+// Expand — MATCH (n)-[r]->(m) RETURN n  (one row per relationship)
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Expand_NoEdges(t *testing.T) {
+	t.Parallel()
 	// Graph with 3 nodes but no edges: MATCH (n)-[r]->(m) must return 0 rows.
 	const n = 3
 	g := newGraph(t, n)
@@ -206,8 +212,9 @@ func TestEngine_Expand_NoEdges(t *testing.T) {
 }
 
 func TestEngine_Expand_WithEdges(t *testing.T) {
+	t.Parallel()
 	// Directed graph: A→B, A→C — MATCH (n)-[r]->(m) RETURN n,m must return 2 rows.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddEdge("A", "B", 1.0); err != nil {
 		t.Fatalf("AddEdge: %v", err)
 	}
@@ -246,6 +253,7 @@ func TestEngine_Expand_WithEdges(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Projection_Alias(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 2)
 	eng := cypher.NewEngine(g)
 
@@ -274,6 +282,7 @@ func TestEngine_Projection_Alias(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_LabelScan_PlanCacheHit(t *testing.T) {
+	t.Parallel()
 	g := newLabeledGraph(t, 2, "Employee")
 	eng := cypher.NewEngine(g)
 
@@ -299,6 +308,7 @@ func TestEngine_LabelScan_PlanCacheHit(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_WithParams_NoError(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 2)
 	eng := cypher.NewEngine(g)
 
@@ -317,6 +327,7 @@ func TestEngine_WithParams_NoError(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestBindParams_TypeConversions(t *testing.T) {
+	t.Parallel()
 	t.Run("nil map", func(t *testing.T) {
 		out, err := cypher.BindParams(nil)
 		if err != nil {
@@ -443,7 +454,8 @@ func TestBindParams_TypeConversions(t *testing.T) {
 }
 
 func TestRunAny_Basic(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("A"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -467,7 +479,8 @@ func TestRunAny_Basic(t *testing.T) {
 }
 
 func TestRunInTxAny_Basic(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.RunInTxAny(context.Background(), "CREATE (n:Test)", map[string]any{"x": "hello"})
@@ -483,12 +496,16 @@ func TestRunInTxAny_Basic(t *testing.T) {
 }
 
 func TestRun_ParamTypeMismatch_Error(t *testing.T) {
-	// The engine can only enforce param types when an index provides an
-	// authoritative type signal. Build a graph with a String hash index on
-	// (Person, name) — the index proves n.name is String, so an Integer param
-	// is a genuine type mismatch.
-	g, eng := newPersonGraph(2, true) // installs person_name_hash (String)
+	t.Parallel()
+	// The engine enforces parameter types only where a property-type constraint
+	// declares the property's type (D655): IS :: STRING proves n.name is a
+	// String, so an Integer parameter is a genuine type mismatch.
+	g, eng := newPersonGraph(t, 2, true)
 	_ = g
+	if err := drainWrite(eng.Run(context.Background(),
+		"CREATE CONSTRAINT person_name_str FOR (n:Person) REQUIRE n.name IS :: STRING", nil)); err != nil {
+		t.Fatalf("CREATE CONSTRAINT: %v", err)
+	}
 
 	params := map[string]expr.Value{"p": expr.IntegerValue(42)}
 	_, err := eng.Run(context.Background(), "MATCH (n:Person) WHERE n.name = $p RETURN n", params)

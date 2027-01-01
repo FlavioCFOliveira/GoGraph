@@ -145,8 +145,8 @@ type CypherParserVisitor interface {
 	// Visit a parse tree produced by CypherParser#unaryAddSubExpression.
 	VisitUnaryAddSubExpression(ctx *UnaryAddSubExpressionContext) interface{}
 
-	// Visit a parse tree produced by CypherParser#atomicExpression.
-	VisitAtomicExpression(ctx *AtomicExpressionContext) interface{}
+	// Visit a parse tree produced by CypherParser#predicateExpression.
+	VisitPredicateExpression(ctx *PredicateExpressionContext) interface{}
 
 	// Visit a parse tree produced by CypherParser#listExpression.
 	VisitListExpression(ctx *ListExpressionContext) interface{}
@@ -288,4 +288,7 @@ type CypherParserVisitor interface {
 
 	// Visit a parse tree produced by CypherParser#reduceExpression.
 	VisitReduceExpression(ctx *ReduceExpressionContext) interface{}
+
+	// Visit a parse tree produced by CypherParser#shortestPathPattern.
+	VisitShortestPathPattern(ctx *ShortestPathPatternContext) interface{}
 }

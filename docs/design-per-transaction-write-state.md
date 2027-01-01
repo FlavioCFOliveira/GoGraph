@@ -1,5 +1,7 @@
 # Per-transaction write state
 
+> **Historical (rmp task 3495, 2026-12-16).** This document records write-side state of the in-memory engine (`lpg.Graph`, `adjlist.AdjList` as storage), which sprint 382 removed (D642). It does not describe the current code. The paged engine's per-transaction state is its undo stream and txid (storage format §7.3, §13).
+
 **rmp #2301 (MVCC A4) · sprint 334 · 2026-08-03**
 
 Audit: [`audit-mvcc-sole-cc-2026-08-02.md`](audit-mvcc-sole-cc-2026-08-02.md), findings

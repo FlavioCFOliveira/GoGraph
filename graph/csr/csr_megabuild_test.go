@@ -8,6 +8,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -34,10 +35,11 @@ func TestCSR_MegaBuild_MaxBA(t *testing.T) {
 
 	shape := shapegen.BarabasiAlbert(100_000, 2, 42)
 	g, err := shape.Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	a := g.AdjList()
+	a := lpgtest.ToAdjList(t, g)
 	t.Logf("AdjList: Order=%d Size=%d", a.Order(), a.Size())
 
 	start := time.Now()

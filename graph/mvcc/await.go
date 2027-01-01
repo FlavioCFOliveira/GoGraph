@@ -17,60 +17,161 @@ package mvcc
 //     and 4 writers; 3 at 8; 25 at 12. That rate tracks the number of concurrent
 //     writers, which is the frontier-lag signature, not a per-object contention one.
 //
-// # Where the wait goes, and why not on the committer
+// # Where the wait goes
 //
 // PostgreSQL and Memgraph both make a commit visible BEFORE Commit returns —
 // ProcArrayEndTransaction runs inside CommitTransaction, and Memgraph marks the
-// transaction committed under the engine lock before returning. Doing the same here
-// would mean every committer waits for every EARLIER in-flight commit, which is
-// precisely the convoy rmp #2302 and rmp #2193 removed to make writes scale.
+// transaction committed under the engine lock before returning. So does this engine:
+// every commit is acknowledged only once [Clock.AwaitVisible] has returned for it
+// (graph/lpg/paged: Tx.CommitTS and Graph.UpdateTS). The committer has ended its
+// transaction by then and holds nothing. So a snapshot begun after an acknowledgement
+// holds that commit, whoever begins it, and a reader never waits.
 //
-// So the wait is on the READ side: a session that has committed carries its own
-// commit instant as a FLOOR, and its next snapshot waits for the frontier to reach
-// it. Three properties follow, and they are why this placement was chosen:
+// It was not always so. rmp #2328 put the wait on the session that had committed, for its
+// next snapshot, because a committer that waits for every EARLIER commit in flight can
+// form a convoy (rmp #2302, #2193). Automatic writes wait since sprint decision D577, and
+// explicit transactions since rmp #4148: a DELETE over another connection had missed what
+// its client had been told is committed. Nobody holds a lock while waiting, and the
+// commits waited for are those of the fsync under way, so the cost is at most about one
+// more fsync of a group.
 //
-//   - a writer that does not immediately read never waits, so write throughput is
-//     untouched;
 //   - the snapshot is still taken at a contiguous frontier point, so it can never
 //     observe a state no serial order produced — which a snapshot pinned ABOVE the
-//     frontier could;
-//   - the cost falls exactly on the caller that needs the guarantee.
+//     frontier could.
 //
-// # The mechanism costs nothing when nobody is waiting
+// # The mechanism costs nothing when nobody is waiting (rmp #4226)
 //
-// A waiter registers itself, and the publisher wakes waiters only while the counter
-// is non-zero. On the overwhelmingly common path — a commit with no session blocked
-// on it — the publish path pays one atomic load.
+// The waiters are in a heap, the lowest floor first, and [visibleWaiters.lowest] holds that
+// floor. A publication reads it after it has moved the frontier, and goes on when the frontier
+// has not come to it: it takes no lock, allocates nothing and wakes nobody. Otherwise it wakes
+// the waiters whose floor the frontier has reached, each once, and nobody else. So a commit that
+// nobody waits for pays one atomic load.
+//
+// It was a channel that each publication closed and replaced while anybody waited: 0.6 of the
+// commits of 8 writers did so for 0.15 waits.
+//
+// # No wake-up is lost
+//
+// A waiter puts its floor into the heap and THEN reads the frontier; a publication moves the
+// frontier and THEN reads lowest. Go's atomics are sequentially consistent, so at least one of the
+// two sees the other. When the waiter sees the frontier at its floor it leaves by itself. Otherwise
+// the publication that brings the frontier to its floor reads lowest after the waiter
+// stored it. lowest changes only under the mutex, together with the heap, and is never above the floor
+// of a waiter in it; so that publication, or another that is at the mutex before it, takes the waiter
+// out and sends to its channel. The channel has room for one word and a waiter is taken out once: the
+// send never blocks.
 
-import "context"
+import (
+	"container/heap"
+	"context"
+	"runtime"
+	"sync"
+	"sync/atomic"
+)
 
-// waitGate is the broadcast a waiter blocks on. It is closed and replaced whenever
-// the frontier advances while at least one waiter is registered, so a waiter that
-// took the channel before re-checking the frontier cannot miss the advance.
-type waitGate struct {
-	ch chan struct{}
+// visibleWaiter is one caller of [Clock.AwaitVisible] that waits.
+type visibleWaiter struct {
+	floor uint64
+	at    int // its place in the heap, -1 once it has been taken out
+	woken chan struct{}
 }
 
-// gate returns the current broadcast channel, installing one on first use.
-func (c *Clock) gate() chan struct{} {
-	if g := c.wait.Load(); g != nil {
-		return g.ch
+// waiterHeap is a heap of waiters, the lowest floor first. It implements heap.Interface.
+type waiterHeap []*visibleWaiter
+
+func (h waiterHeap) Len() int           { return len(h) }
+func (h waiterHeap) Less(i, j int) bool { return h[i].floor < h[j].floor }
+func (h waiterHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].at, h[j].at = i, j
+}
+
+// Push implements heap.Interface.
+func (h *waiterHeap) Push(x any) {
+	w, _ := x.(*visibleWaiter) // only waiters are pushed
+	w.at = len(*h)
+	*h = append(*h, w)
+}
+
+// Pop implements heap.Interface.
+func (h *waiterHeap) Pop() any {
+	old := *h
+	w := old[len(old)-1]
+	old[len(old)-1] = nil
+	*h = old[:len(old)-1]
+	w.at = -1
+	return w
+}
+
+// visibleWaiters are the callers that wait for the frontier. The zero value is ready to use. The
+// number of entries is that of the callers blocked at once.
+type visibleWaiters struct {
+	// lowest is the lowest floor in heap, 0 when it is empty: no floor is 0.
+	lowest atomic.Uint64
+	n      atomic.Int64 // len(heap), for [Clock.AwaitingVisible]
+	mu     sync.Mutex
+	heap   waiterHeap // guarded by mu
+	woken  uint64     // guarded by mu: the waiters woken so far
+	pool   sync.Pool  // *visibleWaiter, taken out of the heap and with an empty channel
+}
+
+// changed brings lowest and n in line with the heap. The caller holds mu.
+func (v *visibleWaiters) changed() {
+	low := uint64(0)
+	if len(v.heap) > 0 {
+		low = v.heap[0].floor
 	}
-	fresh := &waitGate{ch: make(chan struct{})}
-	c.wait.CompareAndSwap(nil, fresh)
-	return c.wait.Load().ch
+	v.lowest.Store(low)
+	v.n.Store(int64(len(v.heap)))
 }
 
-// wakeWaiters closes the current broadcast channel and installs a fresh one.
-//
-// Called from [Clock.finishCommitTS] after the frontier has been stored, and only
-// while waiters are registered. The store must happen first: a waiter woken by this
-// close re-reads the frontier, and reading it before the store would send the waiter
-// straight back to sleep on the NEW channel, missing the advance it was waiting for.
-func (c *Clock) wakeWaiters() {
-	fresh := &waitGate{ch: make(chan struct{})}
-	if old := c.wait.Swap(fresh); old != nil {
-		close(old.ch)
+// add puts a waiter for floor into the heap.
+func (v *visibleWaiters) add(floor uint64) *visibleWaiter {
+	w, ok := v.pool.Get().(*visibleWaiter)
+	if !ok {
+		w = &visibleWaiter{woken: make(chan struct{}, 1)}
+	}
+	w.floor = floor
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	heap.Push(&v.heap, w)
+	v.changed()
+	return w
+}
+
+// remove ends the wait of w, which nobody waits on any more: it takes w out of the heap, unless a
+// publication has done so, and then takes the word that the publication sent under the mutex.
+func (v *visibleWaiters) remove(w *visibleWaiter) {
+	v.mu.Lock()
+	if w.at >= 0 {
+		heap.Remove(&v.heap, w.at)
+		v.changed()
+	} else {
+		<-w.woken
+	}
+	v.mu.Unlock()
+	v.pool.Put(w)
+}
+
+// reached wakes the waiters whose floor is at or below the frontier f.
+func (v *visibleWaiters) reached(f uint64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for len(v.heap) > 0 && v.heap[0].floor <= f {
+		w, _ := heap.Pop(&v.heap).(*visibleWaiter) // only waiters are in the heap
+		v.woken++
+		w.woken <- struct{}{} // never blocks: the channel is empty and has room for one
+	}
+	v.changed()
+}
+
+// wakeVisible wakes the waiters whose commits have become visible. A publication calls it after it
+// has moved the frontier.
+func (c *Clock) wakeVisible() {
+	if low := c.waiting.lowest.Load(); low != 0 {
+		if f := c.visible.Load(); f >= low {
+			c.waiting.reached(f)
+		}
 	}
 }
 
@@ -100,23 +201,58 @@ func (c *Clock) AwaitVisible(ctx context.Context, floor uint64) error {
 	if floor == 0 || c.visible.Load() >= floor {
 		return nil
 	}
-	c.waiters.Add(1)
-	defer c.waiters.Add(-1)
-	for {
-		// The channel is taken BEFORE the frontier is re-read. The reverse order
-		// loses an advance that lands between the two: the waiter would read a stale
-		// frontier and then block on a channel that has already been closed and
-		// replaced.
-		ch := c.gate()
+	done := ctx.Done() // the caller's code: before w is in the heap, should it panic
+	w := c.waiting.add(floor)
+	// In the heap first, then the frontier: see "No wake-up is lost" above.
+	if c.visible.Load() >= floor {
+		c.waiting.remove(w)
+		return nil
+	}
+	select {
+	case <-w.woken: // taken out of the heap by the publication that reached floor
+		c.waiting.pool.Put(w)
+		return nil
+	case <-done:
+		c.waiting.remove(w)
+		return ctx.Err()
+	}
+}
+
+// finishingLooks is how often [Clock.AwaitFinishing] looks at the frontier before it waits as
+// [Clock.AwaitVisible] does: less than a microsecond, in which a commit that is running ends. With 8 writers 1 000 to
+// 4 000 looks brought no more.
+const finishingLooks = 500
+
+// AwaitFinishing is [Clock.AwaitVisible] for a caller that knows that every commit below floor is already
+// finishing: between its timestamp and its publication it waits for no device and for no other
+// goroutine. That is so in an in-memory graph, which has no fsync (rmp #4250).
+//
+// Such a commit ends sooner than a waiter is entered in the heap: nine of ten waiters found the frontier at their floor
+// as soon as they stood there, and had taken the mutex, which publications take too, for nothing. So the caller first
+// looks at the frontier for a moment, on its own processor. It does not where there is one processor,
+// since the commit it waits for could not run meanwhile. When the frontier does not come, because the owner of a commit has lost
+// its processor, the caller sleeps like any other.
+//
+// Safe for concurrent use.
+func (c *Clock) AwaitFinishing(ctx context.Context, floor uint64) error {
+	if c.visible.Load() >= floor || c.comesSoon(floor, runtime.GOMAXPROCS(0)) {
+		return nil
+	}
+	return c.AwaitVisible(ctx, floor)
+}
+
+// comesSoon looks at the frontier up to [finishingLooks] times, and reports whether it reached floor. With one
+// processor it does not look.
+func (c *Clock) comesSoon(floor uint64, procs int) bool {
+	if procs == 1 {
+		return false
+	}
+	for range finishingLooks {
 		if c.visible.Load() >= floor {
-			return nil
-		}
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return ctx.Err()
+			return true
 		}
 	}
+	return false
 }
 
 // AwaitQuiescent blocks until no allocated commit timestamp remains unpublished —
@@ -191,4 +327,4 @@ func (c *Clock) AwaitQuiescent(ctx context.Context) error {
 // infer from latency alone.
 //
 // Safe for concurrent use.
-func (c *Clock) AwaitingVisible() int64 { return c.waiters.Load() }
+func (c *Clock) AwaitingVisible() int64 { return c.waiting.n.Load() }

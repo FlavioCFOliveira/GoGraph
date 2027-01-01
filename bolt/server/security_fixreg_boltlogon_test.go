@@ -135,21 +135,20 @@ func TestSec_Bolt51_LogonLogoffRunIsRejected(t *testing.T) {
 	if sess.authenticated {
 		t.Fatalf("BYPASS: RUN after LOGOFF authenticated the session")
 	}
-	if sess.state == StateStreaming || sess.state == StateTxStreaming {
-		t.Fatalf("BYPASS: RUN after LOGOFF reached streaming state %v", sess.state)
+	// RUN in AUTHENTICATION is a protocol error: DEFUNCT, the connection closes
+	// (rmp #3717).
+	if sess.state != StateDefunct {
+		t.Fatalf("RUN after LOGOFF: state %v, want DEFUNCT", sess.state)
 	}
 
-	// BEGIN after LOGOFF must also be rejected.
+	// A RESET after it recovers nothing: FAILURE, still DEFUNCT, never READY.
 	got2, err := sess.HandleMessage(ctx, &proto.Reset{})
 	if err != nil {
 		t.Fatalf("RESET: %v", err)
 	}
-	// RESET while unauthenticated returns to NEGOTIATION (never READY).
-	if !isSuccess(got2) {
-		t.Fatalf("RESET after LOGOFF: %#v", got2)
-	}
-	if sess.state != StateNegotiation || sess.authenticated {
-		t.Fatalf("BYPASS: RESET after LOGOFF reached state=%v auth=%v, want NEGOTIATION/false", sess.state, sess.authenticated)
+	if !isFailure(got2) || sess.state != StateDefunct || sess.authenticated {
+		t.Fatalf("BYPASS: RESET after LOGOFF+RUN: %#v state=%v auth=%v, want FAILURE, DEFUNCT, unauthenticated",
+			got2, sess.state, sess.authenticated)
 	}
 }
 
@@ -435,7 +434,8 @@ func TestSec_Bolt51_LogonWithoutLogoffIsRefused(t *testing.T) {
 	if !ok || f.Code != "Neo.ClientError.Request.Invalid" {
 		t.Fatalf("LOGON in READY: %#v, want FAILURE Neo.ClientError.Request.Invalid (refused before any credential check)", got)
 	}
-	if sess.identity != before || !sess.authenticated || sess.state != StateFailed {
+	// The refusal is a protocol error: DEFUNCT, the connection closes (rmp #3717).
+	if sess.identity != before || !sess.authenticated || sess.state != StateDefunct {
 		t.Fatalf("LOGON in READY changed the session: identity=%+v auth=%v state=%v", sess.identity, sess.authenticated, sess.state)
 	}
 }

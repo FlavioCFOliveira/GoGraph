@@ -12,7 +12,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -30,7 +30,10 @@ var sharedServerAddr string
 // Tests that require a dedicated server configuration (e.g. TLS, MaxConnections)
 // create their own server via startTestServer and are responsible for its cleanup.
 func TestMain(m *testing.M) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		panic("TestMain: new graph: " + err.Error())
+	}
 	eng := cypher.NewEngine(g)
 
 	srv, err := server.NewServer(eng, server.Options{ConnTimeout: 5 * time.Second, Auth: server.NoAuthHandler{}})
@@ -68,6 +71,12 @@ func TestMain(m *testing.M) {
 		}
 	case <-time.After(5 * time.Second):
 		// Best effort; do not block exit indefinitely on a stuck server.
+	}
+
+	// Close the shared graph so its engine goroutines are gone before goleak.
+	if err := g.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "TestMain: shared graph Close: %v\n", err)
+		code = 1
 	}
 
 	// Check for goroutine leaks after all servers have been shut down.

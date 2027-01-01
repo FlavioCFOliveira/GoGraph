@@ -9,6 +9,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // errAfterN is an io.Writer that returns errWriteFailed once a cumulative
@@ -69,7 +70,7 @@ func TestReadIntoCtx_ScannerError(t *testing.T) {
 // ReadWithProps convenience wrapper.
 func TestReadWithProps_ErrorWrapper(t *testing.T) {
 	t.Parallel()
-	_, _, err := ReadWithProps(strings.NewReader("not json\n"), adjlist.Config{})
+	_, _, err := ReadWithProps(strings.NewReader("not json\n"), lpg.Config{})
 	if err == nil {
 		t.Fatal("expected error from ReadWithProps on malformed JSON")
 	}
@@ -80,7 +81,7 @@ func TestReadWithProps_ErrorWrapper(t *testing.T) {
 // not reach.
 func TestReadWithPropsCtx_Branches(t *testing.T) {
 	t.Parallel()
-	cfg := adjlist.Config{}
+	cfg := lpg.Config{}
 
 	cases := []struct {
 		name  string
@@ -112,7 +113,8 @@ func TestReadWithPropsCtx_Branches(t *testing.T) {
 func TestReadWithPropsCtx_EmptyLine(t *testing.T) {
 	t.Parallel()
 	in := "\n" + `{"type":"node","id":"a"}` + "\n" + "\n"
-	g, rows, err := ReadWithPropsCtx(context.Background(), strings.NewReader(in), adjlist.Config{})
+	g, rows, err := ReadWithPropsCtx(context.Background(), strings.NewReader(in), lpg.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("ReadWithPropsCtx: %v", err)
 	}
@@ -120,7 +122,7 @@ func TestReadWithPropsCtx_EmptyLine(t *testing.T) {
 	if rows != 3 {
 		t.Fatalf("rows = %d, want 3", rows)
 	}
-	if _, ok := g.AdjList().Mapper().Lookup("a"); !ok {
+	if _, ok := lpgtest.Project(t, g).Lookup("a"); !ok {
 		t.Fatal("node a missing")
 	}
 }
@@ -131,7 +133,7 @@ func TestReadWithPropsCtx_Cancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	in := `{"type":"node","id":"a"}` + "\n"
-	_, _, err := ReadWithPropsCtx(ctx, strings.NewReader(in), adjlist.Config{})
+	_, _, err := ReadWithPropsCtx(ctx, strings.NewReader(in), lpg.Config{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
@@ -141,7 +143,7 @@ func TestReadWithPropsCtx_Cancelled(t *testing.T) {
 func TestReadWithPropsCtx_ScannerError(t *testing.T) {
 	t.Parallel()
 	huge := strings.Repeat("a", 17*1024*1024)
-	_, _, err := ReadWithPropsCtx(context.Background(), strings.NewReader(huge), adjlist.Config{})
+	_, _, err := ReadWithPropsCtx(context.Background(), strings.NewReader(huge), lpg.Config{})
 	if err == nil {
 		t.Fatal("expected scanner error for oversized line")
 	}
@@ -270,7 +272,7 @@ func TestWriteWithProps_FailingWriter(t *testing.T) {
 
 	t.Run("flush_error_small_graph", func(t *testing.T) {
 		t.Parallel()
-		g := lpg.New[string, int64](adjlist.Config{})
+		g := lpgtest.StringInt64(t)
 		if err := g.AddNode("a"); err != nil {
 			t.Fatalf("AddNode: %v", err)
 		}
@@ -295,7 +297,7 @@ func TestWriteWithProps_FailingWriter(t *testing.T) {
 		// Small graph with one node and many properties so that the node
 		// phase fits in the buffer but the property phase overflows it,
 		// surfacing the failure inside the property encode loop.
-		g := lpg.New[string, int64](adjlist.Config{})
+		g := lpgtest.StringInt64(t)
 		if err := g.AddNode("n"); err != nil {
 			t.Fatalf("AddNode: %v", err)
 		}
@@ -322,7 +324,7 @@ func TestWriteWithPropsCtx_Cancelled(t *testing.T) {
 		t.Parallel()
 		// 4096 nodes plus one edge: the edge-loop ctx check fires at
 		// written==4096 on the first edge iteration.
-		g := lpg.New[string, int64](adjlist.Config{})
+		g := lpgtest.StringInt64(t)
 		for i := range 4096 {
 			if err := g.AddNode(fmt.Sprintf("n%d", i)); err != nil {
 				t.Fatalf("AddNode: %v", err)
@@ -343,7 +345,7 @@ func TestWriteWithPropsCtx_Cancelled(t *testing.T) {
 		t.Parallel()
 		// 4096 nodes, no edges, plus one property: the property-loop ctx
 		// check fires at written==4096 on the first property iteration.
-		g := lpg.New[string, int64](adjlist.Config{})
+		g := lpgtest.StringInt64(t)
 		for i := range 4096 {
 			if err := g.AddNode(fmt.Sprintf("n%d", i)); err != nil {
 				t.Fatalf("AddNode: %v", err)
@@ -376,7 +378,7 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 // pair is linked so the edge phase also produces overflowing output.
 func bigLPG(t *testing.T, nodes int, withEdges bool) *lpg.Graph[string, int64] {
 	t.Helper()
-	g := lpg.New[string, int64](adjlist.Config{})
+	g := lpgtest.StringInt64(t)
 	for i := range nodes {
 		if err := g.AddNode(fmt.Sprintf("node-with-a-fairly-long-identifier-%06d", i)); err != nil {
 			t.Fatalf("AddNode: %v", err)

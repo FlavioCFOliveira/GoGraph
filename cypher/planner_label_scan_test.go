@@ -16,8 +16,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestPlannerLabelScan_LabeledQueryUsesLabelScan verifies that a MATCH with a
@@ -25,7 +24,7 @@ import (
 func TestPlannerLabelScan_LabeledQueryUsesLabelScan(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(20, false /* no property index */)
+	_, eng := newPersonGraph(t, 20, false /* no property index */)
 
 	plan, err := eng.Explain(`MATCH (n:Person) RETURN n`, nil)
 	if err != nil {
@@ -41,7 +40,7 @@ func TestPlannerLabelScan_LabeledQueryUsesLabelScan(t *testing.T) {
 func TestPlannerLabelScan_NotAllNodesScan(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(20, false /* no property index */)
+	_, eng := newPersonGraph(t, 20, false /* no property index */)
 
 	plan, err := eng.Explain(`MATCH (n:Person) RETURN n`, nil)
 	if err != nil {
@@ -58,7 +57,7 @@ func TestPlannerLabelScan_NotAllNodesScan(t *testing.T) {
 func TestPlannerLabelScan_UnlabeledQueryUsesAllNodesScan(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Add a bare node with no label so the planner cannot use a label scan.
@@ -81,7 +80,7 @@ func TestPlannerLabelScan_UnlabeledQueryUsesAllNodesScan(t *testing.T) {
 func TestPlannerLabelScan_MultiLabelEachUsesLabelScan(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Seed both labels via direct LPG API.
@@ -122,7 +121,7 @@ func TestPlannerLabelScan_LabelScanWithPropertyIndexPresent(t *testing.T) {
 	t.Parallel()
 
 	// Graph with property index installed but no equality filter in the query.
-	_, eng := newPersonGraph(20, true /* withIndex */)
+	_, eng := newPersonGraph(t, 20, true /* withIndex */)
 
 	plan, err := eng.Explain(`MATCH (n:Person) RETURN n`, nil)
 	if err != nil {

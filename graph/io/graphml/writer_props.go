@@ -11,13 +11,14 @@ import (
 	"math"
 	"slices"
 	"strconv"
-	"sync"
 	"time"
 	"unicode/utf8"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/jsontext"
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -111,9 +112,9 @@ func serialisePropertyValue(v lpg.PropertyValue) (string, error) {
 }
 
 const (
-	// maxEncodedListDepth bounds list-property nesting during serialisation,
-	// guarding the recursive encoder's stack (matches packstream's maxValueDepth).
-	maxEncodedListDepth = 128
+	// maxListNestingDepth bounds the nesting of a list value for the writer and the reader:
+	// 64 lists in one another. The text doubles with each level, so none fits an element.
+	maxListNestingDepth = 64
 	// maxEncodedPropertyBytes caps the serialised size of a single property
 	// value. The list encoding embeds each nested level as a re-escaped JSON
 	// string, so serialised size grows ~4x per nesting level (#1792); without a
@@ -131,9 +132,6 @@ var (
 )
 
 func serialisePropertyValueDepth(v lpg.PropertyValue, depth int) (string, error) {
-	if depth > maxEncodedListDepth {
-		return "", ErrPropertyNestingTooDeep
-	}
 	switch v.Kind() {
 	case lpg.PropString:
 		s, _ := v.String()
@@ -170,6 +168,9 @@ func serialisePropertyValueDepth(v lpg.PropertyValue, depth int) (string, error)
 	case lpg.PropTemporal:
 		// "<kind>:<canonical text>", e.g. "date:2024-02-29" (rmp #3186).
 		t, _ := v.Temporal()
+		if err := checkTemporalRange(t); err != nil {
+			return "", err
+		}
 		text, err := t.MarshalText()
 		if err != nil {
 			return "", err
@@ -184,6 +185,9 @@ func serialisePropertyValueDepth(v lpg.PropertyValue, depth int) (string, error)
 		}
 		return string(text), nil
 	case lpg.PropList:
+		if depth >= maxListNestingDepth {
+			return "", ErrPropertyNestingTooDeep
+		}
 		elems, _ := v.List()
 		// Encode as a JSON array of [kindString, encodedValueString] pairs.
 		// This mirrors the JSONL wire format so the two encoders stay in sync.
@@ -216,6 +220,10 @@ func serialisePropertyValueDepth(v lpg.PropertyValue, depth int) (string, error)
 // [graphMLAttrType] ("time", "bytes", "list") are decoded back to their
 // original PropertyKind so that round-trips are lossless.
 func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
+	return deserialisePropertyValueDepth(attrType, s, 0)
+}
+
+func deserialisePropertyValueDepth(attrType, s string, depth int) (lpg.PropertyValue, error) {
 	switch attrType {
 	case "long", "int":
 		i, err := strconv.ParseInt(s, 10, 64)
@@ -255,6 +263,9 @@ func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
 		if err := t.UnmarshalText([]byte(s)); err != nil {
 			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse temporal %q: %w", s, err)
 		}
+		if err := checkTemporalRange(t); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse temporal %q: %w", s, err)
+		}
 		return lpg.TemporalValue(t), nil
 	case "point":
 		var p lpg.Point
@@ -264,17 +275,20 @@ func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
 		return lpg.PointValue(p), nil
 	case "list":
 		// The value is a JSON array of [attrTypeString, encodedValueString] pairs.
-		var pairs [][2]string
-		if err := json.Unmarshal([]byte(s), &pairs); err != nil {
-			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse list %q: %w", s, err)
+		if depth >= maxListNestingDepth {
+			return lpg.PropertyValue{}, ErrPropertyNestingTooDeep
 		}
-		elems := make([]lpg.PropertyValue, len(pairs))
-		for i, p := range pairs {
-			elem, err := deserialisePropertyValue(p[0], p[1])
+		var elems []lpg.PropertyValue
+		err := jsontext.EachPair([]byte(s), func(i int, kind, text string) error {
+			elem, err := deserialisePropertyValueDepth(kind, text, depth+1)
 			if err != nil {
-				return lpg.PropertyValue{}, fmt.Errorf("graphml: list[%d]: %w", i, err)
+				return fmt.Errorf("[%d]: %w", i, err)
 			}
-			elems[i] = elem
+			elems = append(elems, elem)
+			return nil
+		})
+		if err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse list %s: %w", storeio.Brief(s), surrogateErr(err))
 		}
 		return lpg.ListValue(elems), nil
 	default:
@@ -283,27 +297,37 @@ func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
 	}
 }
 
-// WriteWithProps writes a GraphML document to w for the LPG g.
-// A <key> declaration is emitted for every property key encountered
-// across all nodes, with attr.type set to the GraphML equivalent
-// of the first value seen for that key. Properties are serialised as
-// <data> child elements of their respective <node> elements.
-// Edge weights are written with the standard id="w" key.
+// surrogateErr makes an error for a lone surrogate escape in the JSON text of a
+// list or of the labels match [ErrInvalidXMLChar]: a surrogate is no XML character.
+func surrogateErr(err error) error {
+	if errors.Is(err, jsontext.ErrLoneSurrogate) {
+		return fmt.Errorf("%w: %w", ErrInvalidXMLChar, err)
+	}
+	return err
+}
+
+// WriteWithProps writes a GraphML document to w: the nodes of g with their labels and
+// properties, and its relationships with their types, weights and properties.
+// [ReadWithProps] reads the same graph back, except what the format does not hold:
+// indexes and constraints, the ids of nodes and relationships, and the time zone of a
+// PropTime value, which the store does not keep either.
 //
-// Tombstoned nodes — those removed via [lpg.Graph.RemoveNode] — are
-// excluded, together with every incident edge and every <key>
-// declaration only their properties would justify, so an export→import
-// round trip never resurrects deleted data.
+// A <key> declaration is emitted for every (property name, kind) pair
+// encountered across all nodes, and for every one across all relationships, with attr.type set to the GraphML
+// equivalent of the kind. Properties are serialised as <data> child
+// elements of their respective <node> and <edge> elements. Edge weights are written
+// with the standard id="w" key, relationship types with id="reltype".
 //
-// Concurrency: WriteWithProps and [WriteWithPropsCtx] are safe to call while
-// other goroutines write to g. <node> elements cover the nodes interned when
-// the <node> walk ran; <edge> elements are bounded by the
-// [adjlist.AdjList.MaxNodeID] read just before that walk, so an edge incident
-// to a node created after that read is omitted and every <edge> references an
-// emitted <node>. Properties, labels and
-// adjacency are read per node, so the output is not an atomic snapshot of the
-// graph: a concurrent write may be reflected for some nodes and not for
-// others. For a transactionally consistent export, stop the writers first.
+// The export is [WriteStoreWithProps] over the paged store behind g: it reads
+// one snapshot, pinned for the whole export, so the document is a
+// transactionally consistent image of g whatever writers run concurrently,
+// and a removed node, its incident edges and every <key> declaration only its
+// properties would justify are never exported. Every node must carry a user
+// key ([ErrUnkeyedNode] otherwise). A graph whose backend is not the paged
+// engine returns an error wrapping [lpg.ErrBackendUnsupported].
+//
+// Concurrency: WriteWithProps and [WriteWithPropsCtx] are safe to call
+// concurrently with any reader or writer of g.
 func WriteWithProps(w io.Writer, g *lpg.Graph[string, int64]) error {
 	err := WriteWithPropsCtx(context.Background(), w, g)
 	if err != nil {
@@ -312,308 +336,20 @@ func WriteWithProps(w io.Writer, g *lpg.Graph[string, int64]) error {
 	return err
 }
 
-// WriteWithPropsCtx is the context-aware variant of [WriteWithProps].
-// ctx.Err() is checked before the node and edge encoding phases.
-//
-// GraphML typed-property write: key scan + XML emit + node/edge loop
+// WriteWithPropsCtx is the context-aware variant of [WriteWithProps]: ctx is
+// checked every 4096 records read, as [WriteStoreWithPropsCtx] checks it.
 func WriteWithPropsCtx(ctx context.Context, w io.Writer, g *lpg.Graph[string, int64]) error {
 	defer metrics.Time("graph.io.graphml.WriteWithProps").Stop()
-	if err := ctx.Err(); err != nil {
+	pg, ok := g.Backend().(*paged.Graph[string, int64])
+	if !ok {
 		metrics.IncCounter("graph.io.graphml.WriteWithPropsCtx.errors", 1)
-		return err
+		return fmt.Errorf("graphml: export of a %T backend: %w", g.Backend(), lpg.ErrBackendUnsupported)
 	}
-
-	a := g.AdjList()
-
-	// The Mapper retains tombstoned (logically removed) ids for NodeID
-	// stability; exporting them would resurrect deleted nodes on
-	// re-import. Build the removed set once so every pass below skips
-	// them — and their incident edges — with an O(1) lookup.
-	var dead map[graph.NodeID]struct{}
-	if ids := g.TombstonedIDsStored(); len(ids) > 0 {
-		dead = make(map[graph.NodeID]struct{}, len(ids))
-		for _, id := range ids {
-			dead[id] = struct{}{}
-		}
-	}
-
-	// First pass: collect, for every property-key name, the SET of value kinds
-	// observed across all live nodes. GraphML declares attr.type per <key>, so a
-	// name carrying more than one kind needs one <key> per kind to round-trip
-	// faithfully (#1791); a name with a single kind keeps the legacy single
-	// declaration (and id) so homogeneous exports are byte-identical.
-	keyKinds := make(map[string]map[lpg.PropertyKind]struct{})
-	anyLabels := false
-	scanKinds := func(id graph.NodeID, name string) {
-		if _, gone := dead[id]; gone {
-			return
-		}
-		props := g.NodeProperties(name)
-		for k, v := range props {
-			set, ok := keyKinds[k]
-			if !ok {
-				set = make(map[lpg.PropertyKind]struct{})
-				keyKinds[k] = set
-			}
-			set[v.Kind()] = struct{}{}
-		}
-		if len(g.NodeLabels(name)) > 0 {
-			anyLabels = true
-		}
-	}
-	// One pooled pair buffer serves both walks of this export.
-	refs := getNodeRefs()
-	defer putNodeRefs(refs)
-	walkNodeRefs(a, refs)
-	for _, r := range *refs {
-		scanKinds(r.id, r.name)
-	}
-
-	if _, err := io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>`+"\n"); err != nil {
-		return err
-	}
-	enc := xml.NewEncoder(w)
-	enc.Indent("", "  ")
-
-	root := xml.StartElement{
-		Name: xml.Name{Local: "graphml"},
-		Attr: []xml.Attr{{Name: xml.Name{Local: "xmlns"}, Value: "http://graphml.graphdrawing.org/xmlns"}},
-	}
-	if err := enc.EncodeToken(root); err != nil {
-		return err
-	}
-
-	// Emit the standard edge-weight <key>.
-	if err := enc.EncodeElement(struct {
-		XMLName  xml.Name `xml:"key"`
-		ID       string   `xml:"id,attr"`
-		For      string   `xml:"for,attr"`
-		AttrName string   `xml:"attr.name,attr"`
-		AttrType string   `xml:"attr.type,attr"`
-	}{ID: "w", For: "edge", AttrName: "weight", AttrType: "long"}, xml.StartElement{Name: xml.Name{Local: "key"}}); err != nil {
-		return err
-	}
-
-	// Emit the reserved node-label <key> only when some node is labelled, so a
-	// label-less graph's output stays byte-identical and back-compatible (#1793).
-	// Its id (labelsKeyID) never collides with a property key (those are
-	// "p_<name>"-prefixed), mirroring the reserved "w" weight key.
-	if anyLabels {
-		if err := enc.EncodeElement(struct {
-			XMLName  xml.Name `xml:"key"`
-			ID       string   `xml:"id,attr"`
-			For      string   `xml:"for,attr"`
-			AttrName string   `xml:"attr.name,attr"`
-			AttrType string   `xml:"attr.type,attr"`
-		}{ID: labelsKeyID, For: "node", AttrName: "labels", AttrType: "string"}, xml.StartElement{Name: xml.Name{Local: "key"}}); err != nil {
-			return err
-		}
-	}
-
-	// Emit <key> declarations. A homogeneous name gets one declaration with the
-	// legacy "p_<name>" id; a heterogeneous name gets one declaration per kind,
-	// each with a per-kind id, so every value round-trips with its own type.
-	// Deterministic ordering: names lexicographically, kinds by attr.type.
-	propKeyNames := sortedNames(keyKinds)
-	for _, kn := range propKeyNames {
-		if err := validateXMLText(kn); err != nil {
-			metrics.IncCounter("graph.io.graphml.WriteWithPropsCtx.errors", 1)
-			return fmt.Errorf("graphml: property key %q: %w", kn, err)
-		}
-		kinds := sortedKinds(keyKinds[kn])
-		multi := len(kinds) > 1
-		for _, kind := range kinds {
-			if err := enc.EncodeElement(struct {
-				XMLName  xml.Name `xml:"key"`
-				ID       string   `xml:"id,attr"`
-				For      string   `xml:"for,attr"`
-				AttrName string   `xml:"attr.name,attr"`
-				AttrType string   `xml:"attr.type,attr"`
-			}{ID: graphMLKeyID(kn, kind, multi), For: "node", AttrName: kn, AttrType: graphMLAttrType(kind)},
-				xml.StartElement{Name: xml.Name{Local: "key"}}); err != nil {
-				return err
-			}
-		}
-	}
-
-	const dir = "directed"
-	graphStart := xml.StartElement{
-		Name: xml.Name{Local: "graph"},
-		Attr: []xml.Attr{
-			{Name: xml.Name{Local: "id"}, Value: "G"},
-			{Name: xml.Name{Local: "edgedefault"}, Value: dir},
-		},
-	}
-	if err := enc.EncodeToken(graphStart); err != nil {
-		return err
-	}
-
-	if err := ctx.Err(); err != nil {
+	err := writeStore(ctx, w, pg, true)
+	if err != nil {
 		metrics.IncCounter("graph.io.graphml.WriteWithPropsCtx.errors", 1)
-		return err
 	}
-
-	// Emit <node> elements with <data> children for each property.
-	var encErr error
-	emitNode := func(id graph.NodeID, name string) bool {
-		if _, gone := dead[id]; gone {
-			return true
-		}
-		if encErr = validateXMLText(name); encErr != nil {
-			encErr = fmt.Errorf("graphml: node id %q: %w", name, encErr)
-			return false
-		}
-		nodeStart := xml.StartElement{Name: xml.Name{Local: "node"},
-			Attr: []xml.Attr{{Name: xml.Name{Local: "id"}, Value: name}}}
-		if encErr = enc.EncodeToken(nodeStart); encErr != nil {
-			return false
-		}
-		props := g.NodeProperties(name)
-		for _, kn := range propKeyNames {
-			v, ok := props[kn]
-			if !ok {
-				continue
-			}
-			sv, sErr := serialisePropertyValue(v)
-			if sErr != nil {
-				encErr = fmt.Errorf("graphml: node %q property %q: %w", name, kn, sErr)
-				return false
-			}
-			if encErr = validateXMLText(sv); encErr != nil {
-				encErr = fmt.Errorf("graphml: node %q property %q: %w", name, kn, encErr)
-				return false
-			}
-			encErr = encodeDataElem(enc, graphMLKeyID(kn, v.Kind(), len(keyKinds[kn]) > 1), sv)
-			if encErr != nil {
-				return false
-			}
-		}
-		// Emit the node's labels under the reserved label key (#1793). Labels
-		// are JSON-encoded so any label text (including commas) round-trips.
-		if labels := g.NodeLabels(name); len(labels) > 0 {
-			// NodeLabels returns a fresh slice in unspecified order — a node
-			// with more than eight labels holds them in a Go map — so sort it,
-			// keeping the export a deterministic function of the graph, as the
-			// property keys already are (rmp #2519).
-			slices.Sort(labels)
-			lj, mErr := json.Marshal(labels)
-			if mErr != nil {
-				encErr = fmt.Errorf("graphml: node %q labels: %w", name, mErr)
-				return false
-			}
-			if encErr = validateXMLText(string(lj)); encErr != nil {
-				encErr = fmt.Errorf("graphml: node %q labels: %w", name, encErr)
-				return false
-			}
-			if encErr = encodeDataElem(enc, labelsKeyID, string(lj)); encErr != nil {
-				return false
-			}
-		}
-		encErr = enc.EncodeToken(nodeStart.End())
-		return encErr == nil
-	}
-	// edgeBound is read before the <node> walk, so every edge endpoint below
-	// it was interned before that walk and is emitted as a <node>: no <edge>
-	// references a node a concurrent writer created mid-export (rmp #2902).
-	edgeBound := uint64(a.MaxNodeID())
-	walkNodeRefs(a, refs)
-	for _, r := range *refs {
-		if !emitNode(r.id, r.name) {
-			break
-		}
-	}
-	if encErr != nil {
-		metrics.IncCounter("graph.io.graphml.WriteWithPropsCtx.errors", 1)
-		return encErr
-	}
-
-	if err := ctx.Err(); err != nil {
-		metrics.IncCounter("graph.io.graphml.WriteWithPropsCtx.errors", 1)
-		return err
-	}
-
-	// Emit <edge> elements using the same batched-name pattern as the
-	// plain writer, skipping any edge incident to a tombstoned node.
-	if err := encodeEdges(enc, a, edgeBound, dead); err != nil {
-		return err
-	}
-
-	if err := enc.EncodeToken(graphStart.End()); err != nil {
-		return err
-	}
-	if err := enc.EncodeToken(root.End()); err != nil {
-		return err
-	}
-	return enc.Flush()
-}
-
-// nodeRef is one interned (NodeID, name) pair captured by [walkNodeRefs].
-type nodeRef struct {
-	name string
-	id   graph.NodeID
-}
-
-// walkNodeRefs returns every interned (NodeID, name) pair of a, in Walk order.
-//
-// The callback only appends: the per-node reads the exporter makes by name —
-// NodeProperties and NodeLabels, both a Mapper Lookup on the key's own shard,
-// which is the shard being walked — and the XML encoding, which writes to the
-// caller's io.Writer, all run after Walk has released its last shard lock
-// (rmp #2897). A nested Lookup inside the callback deadlocks against a writer
-// queued on that shard's write lock, and a blocking io.Writer would otherwise
-// hold the shard's read lock, and so every writer to it, for as long as it
-// blocks.
-//
-// The pairs are collected into bp, replacing what it held; bp comes from
-// [getNodeRefs] and goes back with [putNodeRefs] once the caller has finished
-// with every walk it serves.
-func walkNodeRefs(a *adjlist.AdjList[string, int64], bp *[]nodeRef) {
-	m := a.Mapper()
-	clear(*bp)
-	if n := m.Len(); cap(*bp) < n {
-		*bp = make([]nodeRef, 0, n)
-	}
-	refs := (*bp)[:0]
-	m.Walk(func(id graph.NodeID, name string) bool {
-		refs = append(refs, nodeRef{id: id, name: name})
-		return true
-	})
-	*bp = refs
-}
-
-// nodeRefPoolMaxCap bounds the capacity, in pairs, of a buffer [putNodeRefs]
-// returns to the pool: 1<<20 pairs is 24 MiB. A larger export's buffer is left
-// to the GC, so one very large export does not stay pinned.
-const nodeRefPoolMaxCap = 1 << 20
-
-// nodeRefPool recycles [walkNodeRefs] buffers. It holds *[]nodeRef so a Put
-// does not allocate.
-var nodeRefPool = sync.Pool{New: func() any {
-	metrics.IncCounter("graph.pool.node_ref.new", 1)
-	return new([]nodeRef)
-}}
-
-// getNodeRefs returns a pooled pair buffer for [walkNodeRefs].
-func getNodeRefs() *[]nodeRef {
-	metrics.IncCounter("graph.pool.node_ref.get", 1)
-	bp, _ := nodeRefPool.Get().(*[]nodeRef)
-	if bp == nil {
-		metrics.IncCounter("graph.pool.node_ref.new", 1)
-		bp = new([]nodeRef)
-	}
-	return bp
-}
-
-// putNodeRefs returns bp to the pool unless it outgrew [nodeRefPoolMaxCap].
-// The used prefix is cleared first so a pooled buffer holds no name strings.
-func putNodeRefs(bp *[]nodeRef) {
-	if cap(*bp) > nodeRefPoolMaxCap {
-		return
-	}
-	clear(*bp)
-	*bp = (*bp)[:0]
-	metrics.IncCounter("graph.pool.node_ref.put", 1)
-	nodeRefPool.Put(bp)
+	return err
 }
 
 // encodeDataElem emits a single <data key="k">value</data> token sequence.
@@ -629,21 +365,54 @@ func encodeDataElem(enc *xml.Encoder, key, value string) error {
 
 // labelsKeyID is the reserved <key id> carrying a node's labels (#1793). Like
 // the "w" weight key it has no "p_" prefix, so it never collides with a
-// property key (which graphMLKeyID always prefixes with "p_").
+// property key (which assignKeyIDs always prefixes with "p_").
 const labelsKeyID = "labels"
 
-// graphMLKeyID returns the <key id="..."> for property (name, kind). We prefix
-// with "p_" to avoid collision with the reserved "w" edge-weight key. A name
-// observed with a single kind keeps the legacy "p_<name>" id so homogeneous
-// exports are byte-identical; a name observed with multiple kinds gets a
-// per-kind id "p_<name>_<attrType>" so each value round-trips with its own
-// type (#1791). attr.type values are drawn from a fixed underscore-free
-// vocabulary, so distinct (name, kind) pairs always yield distinct ids.
-func graphMLKeyID(name string, kind lpg.PropertyKind, multiKind bool) string {
-	if multiKind {
-		return "p_" + name + "_" + graphMLAttrType(kind)
+// relTypeKeyID is the reserved <key id> of a relationship's type (rmp #4069). Property keys
+// of relationships begin with "e_", so it never collides with one.
+const relTypeKeyID = "reltype"
+
+// keyRef names one <key> declaration of the writer: a property name with a kind.
+type keyRef struct {
+	name string
+	kind lpg.PropertyKind
+}
+
+// assignKeyIDs returns the <key id="..."> of every (property name, kind) pair. The
+// prefix, "p_" for nodes and "e_" for relationships, keeps them apart from the reserved "w" and "labels" keys. A name with a
+// single kind keeps the legacy id "p_<name>", so homogeneous exports are
+// byte-identical; a name with several kinds gets one id per kind,
+// "p_<name>_<attrType>", so each value round-trips with its own type (#1791).
+//
+// The second form can spell the first one of another name: a property "a" of kinds
+// long and string, and a property "a_long". A "_" is then appended until the id is
+// free; with one id for both, a reader took the values of one property for the other
+// (rmp #4000).
+func assignKeyIDs(prefix string, names []string, kinds map[string]map[lpg.PropertyKind]struct{}) map[keyRef]string {
+	ids := make(map[keyRef]string, len(names))
+	used := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if len(kinds[name]) == 1 {
+			for kind := range kinds[name] {
+				ids[keyRef{name, kind}] = prefix + name
+			}
+			used[prefix+name] = struct{}{}
+		}
 	}
-	return "p_" + name
+	for _, name := range names {
+		if len(kinds[name]) == 1 {
+			continue
+		}
+		for _, kind := range sortedKinds(kinds[name]) {
+			id := prefix + name + "_" + graphMLAttrType(kind)
+			for _, taken := used[id]; taken; _, taken = used[id] {
+				id += "_"
+			}
+			used[id] = struct{}{}
+			ids[keyRef{name, kind}] = id
+		}
+	}
+	return ids
 }
 
 // sortedNames returns the map keys in a stable lexicographic order so the
@@ -653,14 +422,7 @@ func sortedNames[V any](m map[string]V) []string {
 	for k := range m {
 		out = append(out, k)
 	}
-	// Insertion-sort: key count is typically small (< 64 properties).
-	for i := 1; i < len(out); i++ {
-		j := i
-		for j > 0 && out[j-1] > out[j] {
-			out[j-1], out[j] = out[j], out[j-1]
-			j--
-		}
-	}
+	slices.Sort(out)
 	return out
 }
 
@@ -683,9 +445,9 @@ func sortedKinds(set map[lpg.PropertyKind]struct{}) []lpg.PropertyKind {
 }
 
 // ReadWithProps parses a GraphML document from r and returns an
-// [lpg.Graph] with typed node properties derived from <key>
+// [lpg.Graph] with typed properties of nodes and relationships derived from <key>
 // declarations and <data> elements. Edge weights are read via the
-// standard "weight" key. The second return value is the number of
+// standard "weight" key, relationship types via the key with id "reltype". The second return value is the number of
 // edges added.
 func ReadWithProps(r io.Reader) (*lpg.Graph[string, int64], int, error) {
 	g, n, err := ReadWithPropsCtx(context.Background(), r)
@@ -696,16 +458,19 @@ func ReadWithProps(r io.Reader) (*lpg.Graph[string, int64], int, error) {
 }
 
 // ReadWithPropsCtx is the context-aware variant of [ReadWithProps]. The
-// input is capped at [DefaultMaxBytes]; use [ReadWithPropsCappedCtx] for
-// an explicit ceiling.
+// graph is built in a private directory under the temporary directory and
+// memory does not grow with the document, so the document has no ceiling; use
+// [ReadWithPropsCappedCtx] for one.
 //
 // On any error — a parse error, context cancellation, or the
 // [ErrInputTooLarge] cap — the returned graph is nil; the import is
 // all-or-nothing at the in-memory level, so a caller cannot accidentally
-// commit a half-built graph. The typed error is returned unchanged; only
-// the graph value is discarded.
+// commit a half-built graph. The half-built graph is closed; the typed error
+// is returned unchanged (joined with the close error only when the close
+// fails). On success the caller owns the returned graph and must close it
+// ([lpg.Graph.Close]).
 func ReadWithPropsCtx(ctx context.Context, r io.Reader) (*lpg.Graph[string, int64], int, error) {
-	return ReadWithPropsCappedCtx(ctx, r, DefaultMaxBytes)
+	return ReadWithPropsCappedCtx(ctx, r, 0)
 }
 
 // ReadWithPropsCappedCtx is [ReadWithPropsCtx] with an explicit
@@ -720,96 +485,21 @@ func ReadWithPropsCtx(ctx context.Context, r io.Reader) (*lpg.Graph[string, int6
 // GraphML typed-property read: key index + node props + edge decode + ctx tick
 func ReadWithPropsCappedCtx(ctx context.Context, r io.Reader, maxBytes int64) (*lpg.Graph[string, int64], int, error) {
 	defer metrics.Time("graph.io.graphml.ReadWithProps").Stop()
-	if maxBytes > 0 {
-		r = newLimitReader(r, maxBytes)
-	}
-	dec := xml.NewDecoder(r)
-
-	var (
-		g         *lpg.Graph[string, int64]
-		keyIndex  map[string]keyDecl
-		weightKey string
-		added     int
-	)
-	err := streamGraphMLFirstGraph(ctx, dec,
-		func(keys []keyDecl) error {
-			// Index <key> declarations by id so data elements resolve in O(1);
-			// track the weight key separately. Keys precede <graph> per the
-			// GraphML spec and this package's writer, so the index is complete
-			// before any node/edge is folded.
-			keyIndex = make(map[string]keyDecl, len(keys))
-			for _, k := range keys {
-				keyIndex[k.ID] = k
-			}
-			weightKey = findWeightKey(keys)
-			g = lpg.New[string, int64](adjlist.Config{})
-			return nil
-		},
-		func(n *nodeElement) error {
-			if err := g.AddNode(n.ID); err != nil {
-				return fmt.Errorf("graphml: AddNode(%q): %w", n.ID, err)
-			}
-			for _, d := range n.Data {
-				// Reserved node-label key (#1793): the value is a JSON array of
-				// label strings; restore them via SetNodeLabel rather than
-				// decoding a property. Handled before the keyIndex lookup so it
-				// works even if a writer ever omits the <key> declaration.
-				if d.Key == labelsKeyID {
-					var labels []string
-					if err := json.Unmarshal([]byte(d.Value), &labels); err != nil {
-						return fmt.Errorf("graphml: node %q labels: %w", n.ID, err)
-					}
-					for _, lbl := range labels {
-						if err := g.SetNodeLabel(n.ID, lbl); err != nil {
-							return fmt.Errorf("graphml: node %q SetNodeLabel(%q): %w", n.ID, lbl, err)
-						}
-					}
-					continue
-				}
-				decl, ok := keyIndex[d.Key]
-				if !ok {
-					continue
-				}
-				// Skip the edge-weight key if it appears on a node.
-				if d.Key == weightKey {
-					continue
-				}
-				pv, err := deserialisePropertyValue(decl.AttrType, d.Value)
-				if err != nil {
-					return fmt.Errorf("graphml: node %q key %q: %w", n.ID, decl.AttrName, err)
-				}
-				if err := g.SetNodeProperty(n.ID, decl.AttrName, pv); err != nil {
-					return fmt.Errorf("graphml: SetNodeProperty(%q, %q): %w", n.ID, decl.AttrName, err)
-				}
-			}
-			return nil
-		},
-		func(e *edgeElement) error {
-			var w int64
-			for _, d := range e.Data {
-				if d.Key == weightKey && weightKey != "" {
-					v, err := strconv.ParseInt(d.Value, 10, 64)
-					if err != nil {
-						return fmt.Errorf("graphml: edge (%q,%q) weight %q: %w", e.Source, e.Target, d.Value, err)
-					}
-					w = v
-				}
-			}
-			if err := g.AdjList().AddEdge(e.Source, e.Target, w); err != nil {
-				return fmt.Errorf("graphml: AddEdge(%q, %q): %w", e.Source, e.Target, err)
-			}
-			added++
-			return nil
-		},
-	)
+	g, err := newPropsGraph(ctx)
 	if err != nil {
 		metrics.IncCounter("graph.io.graphml.ReadWithPropsCtx.errors", 1)
-		return nil, added, err
+		return nil, 0, err
 	}
-	// No <graph> element: an empty directed graph (matches the prior
-	// len(doc.Graphs) == 0 behaviour).
-	if g == nil {
-		return lpg.New[string, int64](adjlist.Config{}), 0, nil
+	added, err := storeio.Fill(ctx, g, func(sink storeio.Sink) (int, error) { return readDocument(ctx, r, maxBytes, sink) })
+	if err != nil {
+		metrics.IncCounter("graph.io.graphml.ReadWithPropsCtx.errors", 1)
+		return nil, added, errors.Join(err, g.Close())
 	}
 	return g, added, nil
+}
+
+// newPropsGraph returns the empty graph [ReadWithPropsCappedCtx] fills:
+// string keys, int64 weights.
+func newPropsGraph(ctx context.Context) (*lpg.Graph[string, int64], error) {
+	return lpg.NewCtx[string, int64](ctx, lpg.Config{}, codec.String(), codec.Int64Weight())
 }

@@ -20,14 +20,12 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // orderingOpsOf extracts, in plan order, the ordering/pagination operator names
-// a rendered physical plan contains. It reads the same rendering grammar
-// internal/sim's orderingPlanOps does — indented "Name" or "Name [detail]"
-// behind tree glyphs — so the two cannot disagree about what a plan says.
+// a rendered physical plan contains. It reads the plan rendering grammar —
+// indented "Name" or "Name [detail]" behind tree glyphs.
 func orderingOpsOf(plan string) []string {
 	var out []string
 	for _, line := range strings.Split(plan, "\n") {
@@ -316,7 +314,7 @@ func TestFusedTopRejectsHostileSkip(t *testing.T) {
 // needs its own test.
 func TestFusedTopStillFiresWrites(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 
 	res, err := eng.RunInTx(context.Background(),
@@ -364,7 +362,7 @@ func TestFusedTopStillFiresWrites(t *testing.T) {
 // result budget cannot make the fixture itself fail to build.
 func seedPeopleWithOptions(t *testing.T, n, buckets int, opts *EngineOptions) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	seed := NewEngine(g)
 	for i := 0; i < n; i++ {
 		r, err := seed.RunInTx(context.Background(),

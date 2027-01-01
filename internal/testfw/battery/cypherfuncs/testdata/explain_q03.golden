@@ -1,0 +1,19 @@
+-- MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.id, b.id
+-- ExplainTable
++----------------------------------------+----------+-------------+
+| Operator                               | Est.Rows | Vars        |
++----------------------------------------+----------+-------------+
+| ProduceResults                         |        - | a.id, b.id  |
+| └─ Projection                          |        - | a.id, b.id  |
+|    └─ Selection                        |        - | __anon_0, b |
+|       └─ Expand (a)-[:KNOWS]->(b)      |      ~11 | __anon_0, b |
+|          └─ NodeByLabelScan [a:Person] |       12 | a           |
++----------------------------------------+----------+-------------+
+
+-- ExplainLogical
+ProduceResults
+└─ Projection
+   └─ Selection
+      └─ Expand (a)-[:KNOWS]->(b) (est. rows~11, sample)
+         └─ NodeByLabelScan [a:Person] (est. rows=12, exact)
+

@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -118,6 +119,17 @@ func oracleRun(t *testing.T, src string) []Record {
 	})
 	mk("Sleep", func(v int64) Task {
 		return &oracle{do: func(Worker) Result { time.Sleep(time.Duration(v) * time.Microsecond); return Result{Count: 1} }}
+	})
+	// Signal and AwaitSignal order two items without a clock: AwaitSignal
+	// returns only once some Signal has run, however the scheduler delays
+	// either (rmp #3593).
+	signal := make(chan struct{})
+	var signalOnce sync.Once
+	mk("Signal", func(int64) Task {
+		return &oracle{do: func(Worker) Result { signalOnce.Do(func() { close(signal) }); return Result{Count: 1} }}
+	})
+	mk("AwaitSignal", func(int64) Task {
+		return &oracle{do: func(Worker) Result { <-signal; return Result{Count: 1} }}
 	})
 	mk("Verified", func(v int64) Task {
 		return &verifying{oracle{do: func(Worker) Result { return Result{Count: 1, Digest: 7} }, verify: func() uint64 {

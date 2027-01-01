@@ -22,8 +22,7 @@ type MapperWatermark struct {
 // Watermark returns each shard's high-water mark, read shard by shard under each
 // shard's read lock. Every per-shard mark is exact for the moment its shard was
 // read; marks of different shards may straddle a concurrent intern. A capture
-// reads it just after its instant, so every id assigned at the instant is covered
-// (lpg.Graph.BeginCaptureRead).
+// reads it just after its instant, so every id assigned at the instant is covered.
 //
 // It allocates one fixed-size value (256 counts) and is O(shards).
 //

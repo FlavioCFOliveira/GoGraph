@@ -13,8 +13,10 @@ package mvccwrite
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // coalesceFloor is how much lower syncs-per-commit must be at [gateWriters] than
@@ -40,7 +42,7 @@ const coalesceFloor = 1.60
 // The coalescing itself was never missing: wal.Writer.SyncGroup has been
 // leader/follower since it was written, and store/txn has carried the apply-ordering
 // gate since #1507. What blocked it was structural — the engine called
-// Tx.CommitWALOnly from inside the EXCLUSIVE visibility barrier, so there was never
+// the WAL-only commit (since deleted) from inside the EXCLUSIVE visibility barrier, so there was never
 // a second committer in flight for a leader to coalesce with, and the mechanism was
 // present but unreachable. Retiring the single-writer semaphore (#2296) and moving
 // version ownership onto the transaction left the commit finalisation running under
@@ -69,7 +71,11 @@ func TestWALGroupCommit_FsyncsPerCommitFall(t *testing.T) {
 
 	measure := func(writers int) float64 {
 		t.Helper()
-		r := newRig(t, wiringWAL)
+		// A fixed 2 ms fsync: coalescing needs committers to arrive during a
+		// leader's fsync, a window the RAM drive's ~12 µs fsync removes —
+		// under the race detector the arms then measured ~1.0 fsyncs per
+		// commit with the mechanism intact (task 3484, FINDING 5408).
+		r := newWALRig(t, wal.NewSyncLatency(1, 2*time.Millisecond, 2*time.Millisecond))
 		defer func() { _ = r.close() }()
 		if r.wr == nil {
 			t.Fatal("the WAL wiring did not expose its writer")

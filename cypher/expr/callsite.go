@@ -139,6 +139,22 @@ func callName(n *ast.FunctionInvocation) string {
 	return strings.Join(parts, ".")
 }
 
+// builtinResolver is the optional [FunctionRegistry] capability that resolves the
+// built-in functions beneath those of the host.
+type builtinResolver interface {
+	ResolveBuiltin(name string) (BuiltinFn, bool)
+}
+
+// resolveFunction returns the function n calls; name is [callName] of n.
+func resolveFunction(n *ast.FunctionInvocation, name string, reg FunctionRegistry) (BuiltinFn, bool) {
+	if n.Internal {
+		if b, ok := reg.(builtinResolver); ok {
+			return b.ResolveBuiltin(name)
+		}
+	}
+	return reg.Resolve(name)
+}
+
 // resolveCallSite returns the memo for n in host, creating and publishing it on
 // the first evaluation of n in the statement. It returns nil when the host's
 // table is full; the caller then takes the unmemoised path.
@@ -148,7 +164,7 @@ func resolveCallSite(host callSiteHost, n *ast.FunctionInvocation, reg FunctionR
 		return site
 	}
 	site := &callSite{name: callName(n)}
-	site.fn, site.found = reg.Resolve(site.name)
+	site.fn, site.found = resolveFunction(n, site.name, reg)
 	site.fold = site.found && host.FoldsStatementConstants() && isStatementConstantCall(n)
 	stored, _ := host.StoreCallSite(n, site).(*callSite)
 	return stored

@@ -1,5 +1,7 @@
 # Design: return space from deleted nodes and edges
 
+> **Historical (rmp task 3495, 2026-12-16).** This design concerns space reclamation in the in-memory engine, which sprint 382 removed (D642). It does not describe the current code. The paged engine frees slots, ids, runs, chains and pages by purge: [`storage-format-v1.md`](storage-format-v1.md) §6, §7.5, §12.9, §15.6.
+
 **Task #2194** · round-3 audit finding `r3-no-space-reclamation` · drafted 2026-07-26
 
 Status: **design only, not implemented.**

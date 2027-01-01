@@ -33,9 +33,9 @@ package server_test
 // request to fail.
 //
 // The live three-vector comparison — that the aggregate decode pool, the wire
-// nesting cap and this cap all answer DIFFERENTLY — is owned by the rmp #2487 DST
-// scenario (internal/sim/bolt_decode_pressure.go), which drives all three against
-// a real server. This file owns the bind cap: both chain shapes, the exact
+// nesting cap and this cap all answer DIFFERENTLY — was owned by the rmp #2487
+// scenario of the former deterministic simulator (removed in rmp #3723), which drove all three
+// against a real server; no test drives the three together now. This file owns the bind cap: both chain shapes, the exact
 // boundary, the code, the message, and the session state.
 
 import (

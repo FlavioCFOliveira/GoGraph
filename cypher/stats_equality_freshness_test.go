@@ -40,8 +40,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -58,7 +58,7 @@ const mcvQuery = `MATCH (p:Person) WHERE p.grp = 'hot' RETURN p`
 // provider could not land on a plausible number by accident.
 func seedMCVEngine(t *testing.T, hot, cold int) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	add := func(key, grp string, rank int64) {
 		t.Helper()
 		if err := g.AddNode(key); err != nil {
@@ -92,7 +92,7 @@ func seedMCVEngine(t *testing.T, hot, cold int) *Engine {
 // the RENDERING path does.
 func mcvEstimate(t *testing.T, e *Engine) (estimate, statsFallbackReason) {
 	t.Helper()
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	return statsEqualityEstimateInner(src, "Person", "grp",
 		expr.StringValue("hot"), resolveLabelPopulation(src, "Person"))
 }
@@ -160,12 +160,13 @@ func dirtyByReplacingGrp(t *testing.T, e *Engine, n int) {
 // profiled table ([Engine.ProfileTable]) — and a fix applied to one of them would
 // leave the other two presenting the same stale count as ground truth.
 func TestStatsEqualityFreshness_StaleMCVIsNotRenderedAsExact(t *testing.T) {
+	t.Parallel()
 	e := seedMCVEngine(t, 1000, 400)
 	dirtyByReplacingGrp(t, e, 990)
 
 	// Premise: the statistic really is stale by the counters it maintains. Without
 	// this the gates below could pass because no estimate was derivable at all.
-	st, ok := lookupStats(liveResolver(e), "Person", "grp")
+	st, ok := lookupStats(liveResolver(t, e), "Person", "grp")
 	if !ok {
 		t.Fatal("the (Person, grp) statistic vanished; the fixture has no subject")
 	}
@@ -201,6 +202,7 @@ func TestStatsEqualityFreshness_StaleMCVIsNotRenderedAsExact(t *testing.T) {
 // path outright: a count from a snapshot nothing has invalidated is still exact, and
 // still renders as a bare number on every surface.
 func TestStatsEqualityFreshness_FreshMCVIsStillRenderedAsExact(t *testing.T) {
+	t.Parallel()
 	e := seedMCVEngine(t, 1000, 400)
 
 	tree, err := e.Explain(mcvQuery, nil)
@@ -237,6 +239,7 @@ func TestStatsEqualityFreshness_FreshMCVIsStillRenderedAsExact(t *testing.T) {
 // The window is narrow by construction and the premise is asserted, because a
 // fixture that drifted out of it would leave this gate passing while testing nothing.
 func TestStatsEqualityFreshness_GrowthAloneDemotesTheMCVCount(t *testing.T) {
+	t.Parallel()
 	e := seedMCVEngine(t, 1000, 0)
 	for i := 0; i < 100; i++ {
 		if _, err := e.RunInTx(context.Background(), `CREATE (p:Person {grp:'hot', rank:-1})`, nil); err != nil {
@@ -244,7 +247,7 @@ func TestStatsEqualityFreshness_GrowthAloneDemotesTheMCVCount(t *testing.T) {
 		}
 	}
 
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	st, ok := lookupStats(src, "Person", "grp")
 	if !ok {
 		t.Fatal("the (Person, grp) statistic vanished; the fixture has no subject")
@@ -277,12 +280,13 @@ func TestStatsEqualityFreshness_GrowthAloneDemotesTheMCVCount(t *testing.T) {
 // counters stay at zero, the snapshot is pristine by its own measure, and the live
 // count is nevertheless zero.
 func TestStatsEqualityFreshness_EmptiedLabelDemotesAndNamesTheReason(t *testing.T) {
+	t.Parallel()
 	e := seedMCVEngine(t, 1000, 0)
 	if _, err := e.RunInTx(context.Background(), `MATCH (p:Person) REMOVE p:Person`, nil); err != nil {
 		t.Fatalf("REMOVE label: %v", err)
 	}
 
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	st, ok := lookupStats(src, "Person", "grp")
 	if !ok {
 		t.Fatal("the (Person, grp) statistic vanished; the fixture has no subject")
@@ -318,7 +322,7 @@ func TestStatsEqualityFreshness_DemotionIsCountedAndNamed(t *testing.T) {
 	cmetrics.SetBackend(probe)
 	defer cmetrics.SetBackend(nil)
 
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 	if got := statsEqualityEstimate(src, "Person", "grp", expr.StringValue("hot")); got.source != estFallback {
 		t.Fatalf("the provider returned %v, want %v; there is no demotion to count",
 			got.source, estFallback)
@@ -346,6 +350,7 @@ func TestStatsEqualityFreshness_DemotionIsCountedAndNamed(t *testing.T) {
 // than argued, because "provably a no-op" is exactly the claim a later change to
 // either side would silently falsify.
 func TestReorderStatsFreshness_EqualityScreenIsRedundant(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		dirty func(t *testing.T, e *Engine)
@@ -367,7 +372,7 @@ func TestReorderStatsFreshness_EqualityScreenIsRedundant(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := seedMCVEngine(t, 1000, 400)
 			tc.dirty(t, e)
-			src := liveResolver(e)
+			src := liveResolver(t, e)
 			drain := labelCardinalityEstimate(src, "Person")
 			bare := statsEqualityEstimateWith(src, "Person", "grp",
 				expr.StringValue("hot"), populationFromDrain(drain))
@@ -393,9 +398,10 @@ func TestReorderStatsFreshness_EqualityScreenIsRedundant(t *testing.T) {
 // stale snapshot makes `= NaN` match a row, so the demotion was a loss and its
 // removal is the correction.
 func TestStatsEqualityFreshness_NaNLiteralSurvivesStaleness(t *testing.T) {
+	t.Parallel()
 	e := seedMCVEngine(t, 1000, 400)
 	dirtyByReplacingGrp(t, e, 990)
-	src := liveResolver(e)
+	src := liveResolver(t, e)
 
 	scan := &ir.NodeByLabelScan{NodeVar: "p", Label: "Person"}
 	sel := &ir.Selection{Child: scan, PredicateExpr: &ast.BinaryOp{

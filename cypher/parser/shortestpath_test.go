@@ -69,7 +69,7 @@ func TestParse_ShortestPath_Kind(t *testing.T) {
 
 // TestParse_ShortestPath_PreservesInnerDetail checks the wrapped pattern's
 // relationship type filter, variable-length bound and direction are preserved
-// through the rewrite (the inner pattern is copied verbatim).
+// in the wrapper.
 func TestParse_ShortestPath_PreservesInnerDetail(t *testing.T) {
 	q, err := Parse(`MATCH p = shortestPath((a)-[:KNOWS|FOLLOWS*1..4]->(b)) RETURN p`)
 	if err != nil {
@@ -94,11 +94,11 @@ func TestParse_ShortestPath_PreservesInnerDetail(t *testing.T) {
 	}
 }
 
-// TestParse_ShortestPath_NotRewrittenInStringsOrComments ensures the scanner
-// only rewrites real path bindings, never the word inside a string literal, a
+// TestParse_ShortestPath_NotInStringsOrComments ensures that only a real path
+// binding is a shortest path, never the word inside a string literal, a
 // backtick identifier, or a comment, and does not misfire on a `=` equality in
 // WHERE/RETURN.
-func TestParse_ShortestPath_NotRewrittenInStringsOrComments(t *testing.T) {
+func TestParse_ShortestPath_NotInStringsOrComments(t *testing.T) {
 	cases := []string{
 		`MATCH (a) WHERE a.name = 'shortestPath((x)-[*]-(y))' RETURN a`,
 		"MATCH (a) RETURN a.`shortestPath` AS s",
@@ -113,42 +113,11 @@ func TestParse_ShortestPath_NotRewrittenInStringsOrComments(t *testing.T) {
 			}
 			// None of these bind a named shortest path, so no PathPattern in the
 			// query may carry a non-None Shortest kind.
-			walkPathPatterns(q, func(pp *ast.PathPattern) {
-				if pp.Shortest != ast.ShortestNone {
+			for n := range ast.Walk(q) {
+				if pp, ok := n.(*ast.PathPattern); ok && pp.Shortest != ast.ShortestNone {
 					t.Errorf("unexpected Shortest=%d on %q", pp.Shortest, query)
 				}
-			})
+			}
 		})
-	}
-}
-
-// TestRewriteShortestPath_Markers unit-tests the text rewrite in isolation.
-func TestRewriteShortestPath_Markers(t *testing.T) {
-	in := `MATCH p = shortestPath((a)-[*]-(b)), q = allShortestPaths((c)-[*]-(d)) RETURN p, q`
-	out, markers := rewriteShortestPath(in)
-	if got := out; got != `MATCH p = (a)-[*]-(b), q = (c)-[*]-(d) RETURN p, q` {
-		t.Errorf("rewrite = %q", got)
-	}
-	if len(markers) != 2 {
-		t.Fatalf("markers = %d, want 2", len(markers))
-	}
-	if markers[0] != (spMarker{pathVar: "p", kind: ast.ShortestSingle}) {
-		t.Errorf("markers[0] = %+v", markers[0])
-	}
-	if markers[1] != (spMarker{pathVar: "q", kind: ast.ShortestAll}) {
-		t.Errorf("markers[1] = %+v", markers[1])
-	}
-}
-
-// TestRewriteShortestPath_NoWrapperUntouched confirms the fast path returns the
-// input verbatim with nil markers when no wrapper is present.
-func TestRewriteShortestPath_NoWrapperUntouched(t *testing.T) {
-	in := `MATCH p = (a)-[*]-(b) WHERE a.x = 1 RETURN p`
-	out, markers := rewriteShortestPath(in)
-	if out != in {
-		t.Errorf("expected untouched, got %q", out)
-	}
-	if markers != nil {
-		t.Errorf("expected nil markers, got %+v", markers)
 	}
 }

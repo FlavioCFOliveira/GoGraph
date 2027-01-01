@@ -6,8 +6,6 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 )
 
@@ -26,7 +24,7 @@ func TestBuildDep_TopoAndSCC(t *testing.T) {
 	// Build a random DAG: only add edge i→j when i < j, guaranteeing acyclicity.
 	// Target ≈150 edges: accept each candidate pair with probability 150/(n*(n-1)/2) ≈ 12%.
 	rng := rand.New(rand.NewPCG(seed, 0)) //nolint:gosec // deterministic PRNG for test-data generation, not cryptography
-	a := adjlist.New[int, struct{}](adjlist.Config{})
+	a := arcs{n: n}
 
 	type edge struct{ u, v int }
 	var edges []edge
@@ -35,9 +33,7 @@ func TestBuildDep_TopoAndSCC(t *testing.T) {
 		for j := i + 1; j < n; j++ {
 			// Accept with probability ≈ 12/100 to hit ~150 edges.
 			if rng.IntN(100) < 12 {
-				if err := a.AddEdge(i, j, struct{}{}); err != nil {
-					t.Fatalf("AddEdge(%d→%d): %v", i, j, err)
-				}
+				a.add(i, j)
 				edges = append(edges, edge{i, j})
 			}
 		}
@@ -48,7 +44,7 @@ func TestBuildDep_TopoAndSCC(t *testing.T) {
 		t.Fatal("no edges generated — check RNG parameters")
 	}
 
-	c := csr.BuildFromAdjList(a)
+	c := a.csr()
 
 	// --- TopologicalSort ---
 	order, err := search.TopologicalSort(c)
@@ -59,11 +55,7 @@ func TestBuildDep_TopoAndSCC(t *testing.T) {
 	// Build position map: user key → position in topo order.
 	pos := make(map[int]int, len(order))
 	for idx, id := range order {
-		key, ok := a.Mapper().Resolve(id)
-		if !ok {
-			t.Fatalf("Resolve(%d): NodeID not found in mapper", id)
-		}
-		pos[key] = idx
+		pos[int(id)] = idx // denseCSR: a node's id is its key
 	}
 
 	// Verify linear extension: for every edge u→v, pos(u) < pos(v).

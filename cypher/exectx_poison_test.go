@@ -24,7 +24,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 )
 
 // failAlwaysRejector is a lpg.SchemaValidator that rejects every write for the
@@ -116,10 +115,10 @@ func TestExplicitTx_PoisonedByFailedExec_CommitRejected(t *testing.T) {
 		}
 
 		// Only the seed remains; the :Good node created inside the tx is gone.
-		if n := liveNodeCount(g); n != 1 {
+		if n := liveNodeCount(t, g); n != 1 {
 			t.Errorf("post-rollback live = %d, want 1 (only seed)", n)
 		}
-		g.AdjList().Mapper().Walk(func(_ graph.NodeID, key string) bool {
+		portIWalk(t, g, func(_ graph.NodeID, key string) bool {
 			if _, ok := g.GetNodeProperty(key, "v"); ok {
 				v, _ := g.GetNodeProperty(key, "v")
 				if s, _ := v.String(); s == "1" {
@@ -135,8 +134,7 @@ func TestExplicitTx_PoisonedByFailedExec_CommitRejected(t *testing.T) {
 	// ── WAL-backed variant: partial writes must NOT be in the WAL ─────────────
 	t.Run("wal_backed", func(t *testing.T) {
 		t.Parallel()
-		eng, g, w, dir := walEngineWithGraph(t)
-		t.Cleanup(func() { _ = w.Close() })
+		eng, g, st := walEngineWithGraph(t)
 
 		if err := runWrite(t, eng, `CREATE (:Seed {v:0})`); err != nil {
 			t.Fatalf("seed: %v", err)
@@ -189,22 +187,9 @@ func TestExplicitTx_PoisonedByFailedExec_CommitRejected(t *testing.T) {
 			t.Fatalf("Rollback after poisoned Commit (WAL): %v", rerr)
 		}
 
-		// Close the WAL and recover: only the seed node must exist.
-		if err := w.Close(); err != nil {
-			t.Fatalf("wal.Close: %v", err)
-		}
-		res3, err := recovery.Open[string, float64](dir, recOpts())
-		if err != nil {
-			t.Fatalf("recovery.Open: %v", err)
-		}
-		liveAfterRecovery := 0
-		res3.Graph.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-			if !res3.Graph.IsTombstoned(id) {
-				liveAfterRecovery++
-			}
-			return true
-		})
-		if liveAfterRecovery != 1 {
+		// Reopen the store (recovery): only the seed node must exist.
+		st.Reopen()
+		if liveAfterRecovery := liveNodeCount(t, st.Graph()); liveAfterRecovery != 1 {
 			t.Errorf("recovered graph has %d live nodes, want 1 (only seed — no partial writes)", liveAfterRecovery)
 		}
 	})

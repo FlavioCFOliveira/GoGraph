@@ -10,20 +10,16 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-// itxWALEngine returns a WAL-backed engine over a fresh directory, so every
-// batch goes through the store's commit path.
+// itxWALEngine returns an engine over a fresh paged graph, whose engine is its
+// own durable store, so every batch goes through the store's commit path.
 func itxWALEngine(t *testing.T) *Engine {
 	t.Helper()
-	eng, _, w := riOpen(t, t.TempDir())
-	t.Cleanup(func() { _ = w.Close() })
-	return eng
+	return NewEngine(lpgtest.StringFloat64(t))
 }
 
 // itxRun runs q through RunInTx and returns its rows, or the error of the call
@@ -77,6 +73,7 @@ func itxInt(t *testing.T, v expr.Value, want int64) {
 // while the statement is paused between batches sees exactly the batches
 // committed so far.
 func TestInTransactions_SecondReaderSeesCommittedBatches(t *testing.T) {
+	t.Parallel()
 	eng := itxWALEngine(t)
 	at := make(chan int64)
 	resume := make(chan struct{})
@@ -114,6 +111,7 @@ func TestInTransactions_SecondReaderSeesCommittedBatches(t *testing.T) {
 // TestInTransactions_LaterBatchesSeeEarlierBatches: every run of the body sees
 // every node the runs before it created, in its own batch and in earlier ones.
 func TestInTransactions_LaterBatchesSeeEarlierBatches(t *testing.T) {
+	t.Parallel()
 	eng := itxWALEngine(t)
 	if _, err := itxRun(t, eng,
 		"UNWIND range(1, 7) AS i CALL { WITH i OPTIONAL MATCH (s:S) WITH i, count(s) AS seen CREATE (:S {i: i, seen: seen}) } IN TRANSACTIONS OF 2 ROWS RETURN count(*) AS c", nil); err != nil {
@@ -135,6 +133,7 @@ func TestInTransactions_LaterBatchesSeeEarlierBatches(t *testing.T) {
 // TestInTransactions_FailureInBatchK is AC 3: a failure in batch k rolls batch k
 // back, leaves batches 1..k-1 committed, and reports both.
 func TestInTransactions_FailureInBatchK(t *testing.T) {
+	t.Parallel()
 	t.Run("runtime error", func(t *testing.T) {
 		eng := itxWALEngine(t)
 		// Rows 7..9 form batch 3; row 7 divides by zero after the body created its node.
@@ -183,6 +182,7 @@ func TestInTransactions_FailureInBatchK(t *testing.T) {
 // [InTransactionsError.Prefix] and the cause, which the Bolt server relies on to
 // rewrite the cause alone (rmp #3364).
 func TestInTransactionsError_Message(t *testing.T) {
+	t.Parallel()
 	cause := errors.New("boom")
 	cases := []struct {
 		name       string
@@ -212,6 +212,7 @@ func itxItoa(i int64) string { return strconv.FormatInt(i, 10) }
 // CALL read at an instant after the last batch, so a node the body created and
 // returned is readable there.
 func TestInTransactions_ReturningBodyReadsAfterTheLastBatch(t *testing.T) {
+	t.Parallel()
 	eng := itxWALEngine(t)
 	rows, err := itxRun(t, eng,
 		"UNWIND range(1, 5) AS i CALL { WITH i CREATE (n:R {i: i * 10}) RETURN n } IN TRANSACTIONS OF 2 ROWS RETURN i, n.i AS ni ORDER BY i", nil)
@@ -230,6 +231,7 @@ func TestInTransactions_ReturningBodyReadsAfterTheLastBatch(t *testing.T) {
 // TestInTransactions_Forms covers the batch-size forms, a leading CALL, a
 // read-only body through RunAny, and the counters summed over the batches.
 func TestInTransactions_Forms(t *testing.T) {
+	t.Parallel()
 	eng := itxWALEngine(t)
 	var batches int64
 	eng.inTxBatchCommittedHookForTest = func(k int64) { batches = k }
@@ -304,8 +306,9 @@ func TestInTransactions_Forms(t *testing.T) {
 // both kinds of explicit transaction refuse the statement with
 // ErrInTransactionsNotAutocommit and write nothing.
 func TestInTransactions_RefusedOutsideAutocommit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	const writing = "UNWIND [1, 2] AS i CALL { WITH i CREATE (:X) } IN TRANSACTIONS RETURN count(*) AS c"
 	const reading = "UNWIND [1, 2] AS i CALL { WITH i RETURN i AS j } IN TRANSACTIONS RETURN count(*) AS c"
 	check := func(name string, err error) {
@@ -360,7 +363,8 @@ func TestInTransactions_RefusedOutsideAutocommit(t *testing.T) {
 // TestInTransactions_CompileTimeRules: the placement rules and the unsupported
 // options are refused before anything runs.
 func TestInTransactions_CompileTimeRules(t *testing.T) {
-	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	t.Parallel()
+	eng := NewEngine(lpgtest.StringFloat64(t))
 	for _, c := range []struct{ q, want string }{
 		{"UNWIND [1] AS i CALL { WITH i CALL { WITH i CREATE (:X) } IN TRANSACTIONS RETURN 1 AS o } RETURN o", "nested"},
 		{"MATCH (n) WHERE EXISTS { CALL { CREATE (:X) } IN TRANSACTIONS MATCH (m) RETURN m } RETURN n", ""},
@@ -389,10 +393,10 @@ func TestInTransactions_CompileTimeRules(t *testing.T) {
 	}
 }
 
-// TestInTransactions_StopsBetweenBatches: a cancelled context and a revoked
-// outer snapshot each stop the statement before the next batch, with the
-// earlier batches committed.
+// TestInTransactions_StopsBetweenBatches: a cancelled context stops the
+// statement before the next batch, with the earlier batches committed.
 func TestInTransactions_StopsBetweenBatches(t *testing.T) {
+	t.Parallel()
 	t.Run("cancelled", func(t *testing.T) {
 		eng := itxWALEngine(t)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -411,93 +415,13 @@ func TestInTransactions_StopsBetweenBatches(t *testing.T) {
 			t.Fatalf("%d :C nodes, want the 2 of batch 1", got)
 		}
 	})
-	t.Run("revoked outer snapshot", func(t *testing.T) {
-		g := lpg.New[string, float64](adjlist.Config{})
-		eng := NewEngine(g)
-		if err := g.AddNode("a"); err != nil {
-			t.Fatal(err)
-		}
-		eng.inTxBatchCommittedHookForTest = func(k int64) {
-			if k == 1 {
-				itxChurnUntilRevoked(t, g)
-			}
-		}
-		_, err := eng.RunInTx(context.Background(),
-			"UNWIND range(1, 6) AS i CALL { WITH i CREATE (:V) } IN TRANSACTIONS OF 2 ROWS RETURN count(*) AS c", nil)
-		var ite *InTransactionsError
-		if !errors.As(err, &ite) || ite.Batch != 2 || ite.CommittedBatches != 1 || !errors.Is(err, lpg.ErrSnapshotTooOld) {
-			t.Fatalf("err = %v, want batch 2 stopped by ErrSnapshotTooOld after 1 committed", err)
-		}
-		g.SetMVCCRetentionBudget(0)
-		if got := itxCount(t, eng, "MATCH (v:V) RETURN count(v)"); got != 2 {
-			t.Fatalf("%d :V nodes, want the 2 of batch 1", got)
-		}
-	})
-}
-
-// itxChurnUntilRevoked shrinks the retention budget and writes until the vacuum
-// revokes the oldest revocable reader — the statement's outer snapshot, the only
-// reader open while the statement waits between batches.
-func itxChurnUntilRevoked(t *testing.T, g *lpg.Graph[string, float64]) {
-	t.Helper()
-	g.SetMVCCRetentionBudget(1)
-	for i := int64(0); g.MVCCStats().SnapshotsRevoked == 0; i++ {
-		if i > 2_000_000 {
-			t.Fatalf("no snapshot revoked: %+v", g.MVCCStats())
-		}
-		if err := g.SetNodeProperty("a", "w", lpg.Int64Value(i)); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-// TestInTransactions_BatchWaitsForThePreviousCommit: batch k+1 must observe
-// batch k even while an unrelated, older commit holds the visible frontier
-// back. A peer transaction reserves a commit instant before the statement
-// starts and publishes it 100 ms after batch 1 commits, so for those 100 ms the
-// frontier sits below batch 1's instant. A batch that took its start instant
-// from the frontier without waiting for its own session's last commit would
-// start below batch 1 and miss it; the session wait holds batch 2 until the
-// frontier passes batch 1.
-func TestInTransactions_BatchWaitsForThePreviousCommit(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
-	eng := NewEngine(g)
-	peer := g.BeginVersionedTx()
-	if g.AllocateCommitTS(peer) == 0 {
-		t.Fatal("the peer transaction reserved no commit instant")
-	}
-	released := make(chan struct{})
-	eng.inTxBatchCommittedHookForTest = func(k int64) {
-		if k == 1 {
-			go func() {
-				time.Sleep(100 * time.Millisecond)
-				g.EndVersionedTx(peer)
-				close(released)
-			}()
-		}
-	}
-	if _, err := itxRun(t, eng,
-		"UNWIND range(1, 4) AS i CALL { WITH i OPTIONAL MATCH (s:W) WITH i, count(s) AS seen CREATE (:W {i: i, seen: seen}) } IN TRANSACTIONS OF 2 ROWS RETURN count(*) AS c", nil); err != nil {
-		t.Fatal(err)
-	}
-	<-released
-	rows, err := itxRun(t, eng, "MATCH (s:W) RETURN s.i, s.seen ORDER BY s.i", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 4 {
-		t.Fatalf("%d :W nodes, want 4", len(rows))
-	}
-	for i, row := range rows {
-		itxInt(t, row[0], int64(i+1))
-		itxInt(t, row[1], int64(i))
-	}
 }
 
 // TestCallSubquery_ConcludesStatement: a statement may end with a unit CALL
 // subquery, plain or IN TRANSACTIONS, and returns no row and no column; one that
 // returns columns must be followed by RETURN (Neo4j Query.checkLastClause).
 func TestCallSubquery_ConcludesStatement(t *testing.T) {
+	t.Parallel()
 	eng := itxWALEngine(t)
 	var batches int64
 	eng.inTxBatchCommittedHookForTest = func(k int64) { batches = k }

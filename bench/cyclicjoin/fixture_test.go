@@ -20,6 +20,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/bench/cyclicjoin"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -65,6 +67,7 @@ func TestSeedUniform_IsUniformAndHasTriangles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SeedUniform(%d, %d): %v", n, degree, err)
 		}
+		fixture.CloseAtCleanup(t, g)
 		// Every node has exactly degree+1 out-edges (degree forward, one back).
 		wantEdges := int64(n * (degree + 1))
 		if got := countOf(t, g, `MATCH ()-[:K]->() RETURN count(*) AS n`); got != wantEdges {
@@ -116,6 +119,7 @@ func TestSeedPowerLaw_IsActuallySkewed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SeedPowerLaw: %v", err)
 	}
+	fixture.CloseAtCleanup(t, g)
 	distinct := countOf(t, g,
 		`MATCH (a)-[:K]->() WITH a, count(*) AS d RETURN count(DISTINCT d) AS n`)
 	if distinct < 5 {
@@ -144,10 +148,12 @@ func TestFixtures_DeterministicAcrossBuilds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SeedPowerLaw a: %v", err)
 	}
+	fixture.CloseAtCleanup(t, a)
 	b, err := cyclicjoin.SeedPowerLaw(n, 5, 0.9, 4242)
 	if err != nil {
 		t.Fatalf("SeedPowerLaw b: %v", err)
 	}
+	fixture.CloseAtCleanup(t, b)
 	for _, q := range []string{
 		`MATCH ()-[:K]->() RETURN count(*) AS n`,
 		cyclicjoin.TriangleQuery,
@@ -167,6 +173,7 @@ func TestNonQualifyingQueries_ReturnRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SeedUniform: %v", err)
 	}
+	fixture.CloseAtCleanup(t, g)
 	for _, q := range []string{cyclicjoin.LabelledTriangleQuery, cyclicjoin.AcyclicQuery} {
 		if n := countOf(t, g, q); n <= 0 {
 			t.Fatalf("non-qualifying control %q returned %d rows; a control that matches "+

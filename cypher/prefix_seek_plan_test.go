@@ -18,13 +18,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // prefixSeekPop is above rangeSeekMinLabelPopulation so the gate's population
-// floor is not what declines a case under test.
-const prefixSeekPop = 2000
+// floor is not what declines a case under test, and large enough for the hundred names
+// of "name00" to stay under the share of the label a range seek may read.
+const prefixSeekPop = 1200
 
 // buildPrefixSeekEngine seeds :PfxPerson nodes with a sortable "name" and an
 // unindexed "note" carrying the same value, then creates the bound string btree
@@ -32,7 +33,7 @@ const prefixSeekPop = 2000
 // self-maintaining, backfilled btree.
 func buildPrefixSeekEngine(t *testing.T, disablePrefix bool) *Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < prefixSeekPop; i++ {
 		key := fmt.Sprintf("p%04d", i)
 		if err := g.AddNode(key); err != nil {

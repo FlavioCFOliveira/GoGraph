@@ -24,7 +24,7 @@ import (
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/tools/neo4jdiff/internal/canon"
 )
@@ -57,25 +57,31 @@ type GoGraph struct {
 }
 
 // NewGoGraph returns a GoGraph adapter over an empty in-memory graph.
-func NewGoGraph() *GoGraph {
+func NewGoGraph() (*GoGraph, error) {
 	g := &GoGraph{}
-	g.reset()
-	return g
+	if err := g.reset(); err != nil {
+		return nil, err
+	}
+	return g, nil
 }
 
-func (g *GoGraph) reset() {
+// reset replaces the engine with one over an empty graph. On error the
+// previous engine is left in place.
+func (g *GoGraph) reset() error {
+	gr, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		return fmt.Errorf("create graph: %w", err)
+	}
 	if g.eng != nil {
 		_ = g.eng.Close() // a closed in-memory engine holds nothing worth an error path
 	}
-	g.eng = cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	g.eng = cypher.NewEngine(gr)
 	g.sess = g.eng.NewSession()
+	return nil
 }
 
 // Reset replaces the graph with an empty one.
-func (g *GoGraph) Reset(context.Context) error {
-	g.reset()
-	return nil
-}
+func (g *GoGraph) Reset(context.Context) error { return g.reset() }
 
 // Close releases the engine.
 func (g *GoGraph) Close() error { return g.eng.Close() }

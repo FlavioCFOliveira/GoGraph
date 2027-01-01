@@ -36,8 +36,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -80,7 +80,7 @@ func shapeIdentityGraph(t *testing.T) *lpg.Graph[string, float64] {
 		{true, lpg.DateValue(day)},
 		{false, lpg.PropertyValue{}}, // absent v → NULL
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	keys := make([]string, len(vals))
 	for i, cell := range vals {
 		k := fmt.Sprintf("s%03d", i)
@@ -114,11 +114,8 @@ func shapeIdentityGraph(t *testing.T) *lpg.Graph[string, float64] {
 	}
 	// A chain of K edges so every traversal shape has edges to walk.
 	for i := 0; i+1 < len(keys); i++ {
-		if err := g.AddEdge(keys[i], keys[i+1], 1.0); err != nil {
+		if err := g.AddEdgeLabeled(keys[i], keys[i+1], 1.0, "K"); err != nil {
 			t.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel(keys[i], keys[i+1], "K"); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return g

@@ -22,8 +22,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -42,10 +41,11 @@ func (p *planCacheEvictionProbe) ObserveLatency(string, time.Duration) {}
 func (p *planCacheEvictionProbe) SetGauge(string, float64) {}
 
 // thrashQuery returns a syntactically valid Cypher query that is unique per
-// (goroutineID, index) pair. The WHERE clause uses a literal integer so each
-// text is different and occupies its own cache slot.
+// index. The name of the result column differs, so each has a plan of its own; a
+// literal would not do, because the engine makes a parameter of it and all the
+// texts share one plan.
 func thrashQuery(idx int) string {
-	return fmt.Sprintf("MATCH (n) WHERE n.x = %d RETURN n", idx)
+	return fmt.Sprintf("MATCH (n) WHERE n.x = 1 RETURN n AS r%d", idx)
 }
 
 // TestPlanCache_Thrash runs 16 goroutines submitting 1e5 distinct queries
@@ -64,7 +64,7 @@ func TestPlanCache_Thrash(t *testing.T) {
 		n = 1_000
 	}
 
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // first cleanup: runs after the graph closes
 
 	// Install the eviction probe before constructing the engine so that cache
 	// misses from the very first query are counted. This must NOT run parallel
@@ -73,7 +73,7 @@ func TestPlanCache_Thrash(t *testing.T) {
 	metrics.SetBackend(probe)
 	t.Cleanup(func() { metrics.SetBackend(nil) })
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{PlanCacheCapacity: cacheCapacity})
 	ctx := context.Background()
 

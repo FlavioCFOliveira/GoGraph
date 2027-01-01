@@ -19,7 +19,7 @@ import (
 func TestScanIndexHash_AliceFound(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(100, true)
+	_, eng := newPersonGraph(t, 100, true)
 
 	res, err := eng.Run(context.Background(),
 		`MATCH (n:Person {name: "Alice"}) RETURN n.name`, nil)
@@ -46,7 +46,7 @@ func TestScanIndexHash_AliceFound(t *testing.T) {
 func TestScanIndexHash_Person42Found(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(100, true)
+	_, eng := newPersonGraph(t, 100, true)
 
 	res, err := eng.Run(context.Background(),
 		`MATCH (n:Person {name: "Person42"}) RETURN n.name`, nil)
@@ -73,7 +73,7 @@ func TestScanIndexHash_Person42Found(t *testing.T) {
 func TestScanIndexHash_NotInGraph(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(100, true)
+	_, eng := newPersonGraph(t, 100, true)
 
 	res, err := eng.Run(context.Background(),
 		`MATCH (n:Person {name: "NotInGraph"}) RETURN n.name`, nil)
@@ -93,7 +93,7 @@ func TestScanIndexHash_NotInGraph(t *testing.T) {
 func TestScanIndexHash_UsesIndexSeekPlan(t *testing.T) {
 	t.Parallel()
 
-	_, eng := newPersonGraph(100, true)
+	_, eng := newPersonGraph(t, 100, true)
 
 	plan, err := eng.Explain(`MATCH (n:Person {name: "Alice"}) RETURN n.name`, nil)
 	if err != nil {

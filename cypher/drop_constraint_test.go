@@ -24,9 +24,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runWriteRejected runs a write statement and reports whether it was rejected,
@@ -50,7 +49,7 @@ func runWriteRejected(t *testing.T, ctx context.Context, eng *cypher.Engine, q s
 // for the formerly constrained property.
 func TestDropConstraint_RemovesEnforcement(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -75,7 +74,7 @@ func TestDropConstraint_RemovesEnforcement(t *testing.T) {
 // on a name that was never created returns no error (clean no-op).
 func TestDropConstraint_IfExists_NoError(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -91,7 +90,7 @@ func TestDropConstraint_IfExists_NoError(t *testing.T) {
 // exec.ErrConstraintNotFound — never a fail-silent success.
 func TestDropConstraint_Missing_NoIfExists_Errors(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -110,17 +109,14 @@ func TestDropConstraint_Missing_NoIfExists_Errors(t *testing.T) {
 // constraint and produce stale entries.
 func TestDropConstraint_RemovesBackingIndex(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
 	drainResult(t, mustRun(t, ctx, eng,
 		`CREATE CONSTRAINT user_login ON (n:User) ASSERT n.login IS UNIQUE`))
 
-	mgr := g.IndexManager()
-	if mgr == nil {
-		t.Fatal("IndexManager must be non-nil")
-	}
+	mgr := portICatalog(t, eng)
 	if _, err := mgr.GetIndex(exec.UniqueIndexName("User", "login")); err != nil {
 		t.Fatalf("backing index missing before drop: %v", err)
 	}
@@ -138,7 +134,7 @@ func TestDropConstraint_RemovesBackingIndex(t *testing.T) {
 // permanently block.
 func TestDropConstraint_ThenRecreate(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

@@ -12,14 +12,18 @@ The public API is every exported identifier in every package
 - The root package (`doc.go` only) and the `graph`, `graph/adjlist`,
   `graph/csr`, `graph/lpg`, `graph/lpg/schema`, `graph/mvcc`,
   `graph/index`, `graph/index/btree`, `graph/index/count`,
-  `graph/index/hash`, `graph/index/label`, `graph/index/stats`,
+  `graph/index/bsi`, `graph/index/hash`, `graph/index/label`,
+  `graph/index/relprop`, `graph/index/stats`, `graph/codec`,
+  `graph/csr/storecsr`, `graph/lpg/paged`, `graph/lpg/value`,
   `graph/query`, `graph/generation` packages, and the exporters
   `graph/io/csv`, `graph/io/dot`, `graph/io/graphml`, `graph/io/jsonl`.
 - The `search`, `search/centrality`, `search/community`,
   `search/extern`, `search/flow` packages.
 - The `store` package itself (`store.DB`) and the `store/wal`,
-  `store/snapshot`, `store/txn`, `store/checkpoint`, `store/recovery`,
-  `store/csrfile`, `store/bulk`, `store/bulkimport` packages.
+  `store/snapshot`, `store/txn`, `store/txn/pagedcommit`,
+  `store/checkpoint`, `store/recovery`, `store/csrfile`, `store/bulk`,
+  `store/btree`, `store/index`, `store/kernel`, `store/pagecache`,
+  `store/pagefile`, `store/record`, `store/undo` packages.
 - The `cypher` package and its subpackages `cypher/ast`, `cypher/exec`,
   `cypher/explain`, `cypher/expr`, `cypher/funcs`, `cypher/ir`,
   `cypher/parser`, `cypher/procs`, `cypher/sema`.
@@ -79,22 +83,44 @@ Increment PATCH when:
 
 ## On-disk formats
 
-Nine on-disk formats are versioned:
+Formats this version writes:
 
-| Format        | Current version | Spec                            |
-|---------------|-----------------|---------------------------------|
-| WAL frame     | 4               | `store/wal/FORMAT.md`           |
-| Snapshot manifest | 6           | embedded JSON, validated by `store/snapshot.LoadManifest`; readers accept versions ≤ 6 (v1 CSR-only, v2 CSR + labels + properties, v3 adds typed mapper/indexes; v4 to v6 are described in `docs/persistence.md`). Two additions landed in `v0.12.0` **without a version step**, and both are deliberate: a 16-byte **CRC32C framing trailer** — magic, algorithm, CRC over every preceding byte, marked in the document by `integrity: "crc32c-trailer"` (`snapshot.IntegrityCRC32CTrailer`) — because integrity is enforced on the *framing* and never on the schema, so an older decoder stops at the closing brace and never reads it (rmp #2520); and an additive `indexes_commit_ts` field carrying the bounding instant that lets recovery prove a snapshot index payload is not stale, absent-means-zero as the schema policy already allows (rmp #2490). A third additive field, `index_builder_epoch`, was added on the same terms (rmp #2797): it names the index *builder* that produced the payloads, and a reader hydrates only on an exact match with `snapshot.CurrentIndexBuilderEpoch`, so a store written by a build whose backfill fabricated entries (rmp #2778, rmp #2792) rebuilds its indexes once instead of reloading them. Absent-means-never-hydrate again, so no migration and no version step. |
+| Format | Current version | Spec |
+|---|---|---|
+| Data files of a store (`pages/*.bin`) | 2.0 (`pagefile.FormatMajor`, `FormatMinor`); page header 1 (`pagefile.PageFormatVersion`) | [`storage-format-v1.md`](storage-format-v1.md). A build opens only stores of its own format version. |
+| WAL frame | 6 (`wal.PagedVersion`) | [`storage-format-v1.md` §14](storage-format-v1.md) |
+| `wal.control` | 4 (`wal.ControlVersionPaged`) | [`storage-format-v1.md` §3](storage-format-v1.md) |
+| WAL segment header | 3 | `store/wal/FORMAT.md` |
+| csrfile       | 1               | `docs/csrfile-v1.md`. Weight-kind wire values **5 and 6** (the 1- and 2-byte kinds) were added in `v0.12.0` without a version step (rmp #2529): values 0-4 keep their meaning so every earlier file reads unchanged, and an older reader meeting a 5 or 6 refuses it with `ErrUnknownWeightKind` rather than misreading it. |
+
+Formats of v0.19.0 and earlier. `store.OpenCtx` refuses them; only `cmd/gograph-migrate` reads them
+([`migration-v1.md`](migration-v1.md)):
+
+| Format | Last version | Notes |
+|---|---|---|
+| WAL frame | 4 | `store/wal/FORMAT.md` |
+| `wal.control` | 2 | Bumped 1 → 2 in `v0.18.0` (rmp #3138). |
+| Snapshot manifest | 6           | embedded JSON, validated by `store/snapshot.LoadManifest`; readers accept versions ≤ 6 (v1 CSR-only, v2 CSR + labels + properties, v3 adds typed mapper/indexes; v4 to v6 are described in `docs/persistence.md` of v0.19.0). Two additions landed in `v0.12.0` **without a version step**, and both are deliberate: a 16-byte **CRC32C framing trailer** — magic, algorithm, CRC over every preceding byte, marked in the document by `integrity: "crc32c-trailer"` (`snapshot.IntegrityCRC32CTrailer`) — because integrity is enforced on the *framing* and never on the schema, so an older decoder stops at the closing brace and never reads it (rmp #2520); and an additive `indexes_commit_ts` field carrying the bounding instant that lets recovery prove a snapshot index payload is not stale, absent-means-zero as the schema policy already allows (rmp #2490). A third additive field, `index_builder_epoch`, was added on the same terms (rmp #2797): it names the index *builder* that produced the payloads, and a reader hydrates only on an exact match with `snapshot.CurrentIndexBuilderEpoch`, so a store written by a build whose backfill fabricated entries (rmp #2778, rmp #2792) rebuilds its indexes once instead of reloading them. Absent-means-never-hydrate again, so no migration and no version step. |
 | Snapshot `labels.bin` | 2       | Bumped 1 → 2 in `v0.11.0`: the edge record gains a `Slot` field, so a relationship *type* is durable per slot rather than per node pair. Version 1 stored `EdgeLabelEntry{Src, Dst, StringIdx}` with no slot ordinal, so parallel edges folded into one key on disk. |
-| Snapshot `properties.bin` | 3   | Bumped 1 → 2 in `v0.18.0` for the temporal property kind (rmp #3186), and 2 → 3 for the point kind (rmp #2048). Versions 1 and 2 are still read; the tagged temporal strings of version 1 are converted on load. See `docs/persistence.md`. |
-| Snapshot `edgehandles.bin` | 5  | Bumped in `v0.18.0`: 1 → 2 wraps the body in one zstd frame (rmp #3138), 2 → 3 column-encodes the records and adds the temporal kind (rmp #3153, #3186), 3 → 4 adds the point kind (rmp #2048). Bumped 4 → 5 in `v0.19.0` to stream the body: no declared payload length, an end marker and the record count after the groups (rmp #3305). Versions 1 to 4 are still read. See `docs/persistence.md`. |
+| Snapshot `properties.bin` | 3   | Bumped 1 → 2 in `v0.18.0` for the temporal property kind (rmp #3186), and 2 → 3 for the point kind (rmp #2048). Versions 1 and 2 are still read; the tagged temporal strings of version 1 are converted on load. |
+| Snapshot `edgehandles.bin` | 5  | Bumped in `v0.18.0`: 1 → 2 wraps the body in one zstd frame (rmp #3138), 2 → 3 column-encodes the records and adds the temporal kind (rmp #3153, #3186), 3 → 4 adds the point kind (rmp #2048). Bumped 4 → 5 in `v0.19.0` to stream the body: no declared payload length, an end marker and the record count after the groups (rmp #3305). Versions 1 to 4 are still read. |
 | Snapshot `constraints.bin` | 2  | Version 2 (`v0.18.0`, rmp #2202) is written **only** when a property-type constraint exists; otherwise the writer emits version 1. A build that predates version 2 refuses it rather than misreading it. |
 | Snapshot `indexdefs.bin` | 2    | Version 2 (`v0.18.0`, rmp #2166, #3200) is written **only** when a relationship or bit-sliced index exists, because only it may carry an index kind above 1 (the highest kind read is 5); otherwise the writer emits version 1. A build that predates version 2 refuses it. |
-| `wal.control` | 2               | Bumped 1 → 2 in `v0.18.0` (rmp #3138): version 2 is written once a store has completed the manifest-6 edge-property migration. Version 1 is still read; with the manifest version, recovery uses it to detect a store that has not yet migrated (see `docs/persistence.md`). |
-| csrfile       | 1               | `docs/csrfile-v1.md`. Weight-kind wire values **5 and 6** (the 1- and 2-byte kinds) were added in `v0.12.0` without a version step (rmp #2529): values 0-4 keep their meaning so every earlier file reads unchanged, and an older reader meeting a 5 or 6 refuses it with `ErrUnknownWeightKind` rather than misreading it. |
 
 Format-version bumps follow the bump-on-incompatible-change rule
 (MAJOR) or the forward-compatible bump rule (MINOR) above.
+
+## Supported platforms
+
+This is the one place that states them.
+
+| Platform | Status |
+|---|---|
+| linux/amd64, linux/arm64, darwin/amd64, darwin/arm64 | Supported. The whole module builds, and releases are published for them. The full test suite is run on darwin/arm64 before a release; no gate runs it on the other three. |
+| windows/amd64 | Not supported. The library, `cmd/gograph-import`, `cmd/gograph-migrate` and `cmd/gograph-check` build; `cmd/gograph-bench` does not, and nothing is tested. The WAL lock is a file that only a clean close removes: after a crash every open fails with `wal.ErrWALLocked` until `wal.lock` is deleted by hand, with no process using the store. Directory entries are not synced. |
+| 32-bit platforms | Not supported. `search/flow` and `bolt/server` do not compile. |
+
+A module that requires GoGraph needs the Go version of the `go` line of `go.mod` or a later one. cgo is not needed.
 
 ## Pre-release
 

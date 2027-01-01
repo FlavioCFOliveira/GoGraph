@@ -14,18 +14,20 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/csv"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 	"github.com/FlavioCFOliveira/GoGraph/search/centrality"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn/pagedcommit"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // newSmokeGraph returns a fresh lpg.Graph for the store.txn smoke
-// section. We use string-keyed nodes with int64 weights so the
-// generic Store instantiation matches the recovery harness.
-func newSmokeGraph() *lpg.Graph[string, int64] {
-	return lpg.New[string, int64](adjlist.Config{})
+// section, closed when tb ends. We use string-keyed nodes with int64
+// weights so the generic Store instantiation matches the recovery harness.
+func newSmokeGraph(tb testing.TB) *lpg.Graph[string, int64] {
+	return lpgtest.StringInt64(tb)
 }
 
 // countingBackend records every metric event so the wire-up smoke
@@ -187,16 +189,16 @@ func driveWALSample(t *testing.T, be *countingBackend, walPath string) {
 }
 
 // driveTxnSample exercises store/txn Begin + Commit on an empty Tx.
-func driveTxnSample(t *testing.T, be *countingBackend, walPath string) {
+func driveTxnSample(t *testing.T, be *countingBackend) {
 	t.Helper()
-	w, err := wal.Open(walPath)
+	gph := newSmokeGraph(t)
+	store, err := pagedcommit.NewStore(gph, txn.Options[string, int64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewInt64WeightCodec(),
+	}, 0)
 	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
+		t.Fatalf("pagedcommit.NewStore: %v", err)
 	}
-	defer func() { _ = w.Close() }()
-
-	gph := newSmokeGraph()
-	store := txn.NewStoreWithCodec[string, int64](gph, w, txn.NewStringCodec())
 	tx := store.Begin()
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("txn.Commit: %v", err)
@@ -213,8 +215,7 @@ func driveTxnSample(t *testing.T, be *countingBackend, walPath string) {
 // that all concurrency control now rests on with no latency series at all.
 func driveMVCCSample(t *testing.T, be *countingBackend) {
 	t.Helper()
-	gph := newSmokeGraph()
-	defer func() { _ = gph.Close() }()
+	gph := newSmokeGraph(t)
 
 	if err := gph.ApplyVersioned(func(tx lpg.WriteTx) error {
 		return gph.Writer(tx).AddNode("smoke")
@@ -258,7 +259,7 @@ func TestWireUp_FiresPerCallSite(t *testing.T) {
 
 	dir := t.TempDir()
 	driveWALSample(t, be, filepath.Join(dir, "wal.bin"))
-	driveTxnSample(t, be, filepath.Join(dir, "wal2.bin"))
+	driveTxnSample(t, be)
 	driveMVCCSample(t, be)
 }
 

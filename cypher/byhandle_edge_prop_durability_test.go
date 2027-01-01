@@ -16,111 +16,60 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
-	"path/filepath"
 	"sort"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
-// bhRecOpts / bhStoreOpts mirror the codec wiring used across the recovery
-// tests (string keys, float64 weights).
-func bhRecOpts() recovery.Options[string, float64] {
-	return recovery.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-}
-
-func bhStoreOpts() txn.Options[string, float64] {
-	return txn.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
-}
-
-// bhWriteCycle reopens dir, runs each query in its own committed autocommit
-// transaction, then persists. When snap is true it writes a full snapshot and
-// truncates the WAL (self-sufficient snapshot recovery on the next open);
-// otherwise it only fsyncs the WAL (pure WAL-replay recovery).
+// bhWriteCycle opens the paged store in dir (creating it when absent;
+// recovery replays what an earlier cycle committed), runs each query in its
+// own committed autocommit transaction, and closes the store. When snap is
+// true it first runs a checkpoint, so the next open recovers from the
+// checkpointed data files rather than from WAL replay.
 func bhWriteCycle(t *testing.T, dir string, snap bool, queries ...string) {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, bhRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open: %v", err)
-	}
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	store := txn.NewStoreWithOptions[string, float64](res.Graph, w, bhStoreOpts())
-	eng := cypher.NewEngineWithStore(store)
+	o, eng := portDOpen(t, dir)
+	defer portDClose(t, o, eng)
 	for _, q := range queries {
 		r, err := eng.RunInTxAny(context.Background(), q, nil)
 		if err != nil {
-			w.Close()
 			t.Fatalf("RunInTx(%q): %v", q, err)
 		}
 		for r.Next() { // drain to run the write to completion
 		}
 		if rerr := r.Err(); rerr != nil {
 			_ = r.Close()
-			w.Close()
 			t.Fatalf("result err (%q): %v", q, rerr)
 		}
 		if err := r.Close(); err != nil {
-			w.Close()
 			t.Fatalf("Close(%q): %v", q, err)
 		}
 	}
 	if snap {
-		if err := checkpointTestStore(dir, res.Graph, w, nil); err != nil {
-			w.Close()
-			t.Fatalf("checkpoint: %v", err)
-		}
-	}
-	if err := w.Sync(); err != nil {
-		w.Close()
-		t.Fatalf("Sync: %v", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("wal.Close: %v", err)
+		portDCheckpoint(t, o)
 	}
 }
 
 // byHandleValuesForPair reopens dir and returns, for the ordered pair
 // (:N{key:src}) -> (:N{key:dst}), one map of properties per parallel edge
-// instance (keyed by stable handle). It reads the by-handle store DIRECTLY (the
-// read path is not rerouted to it in #1686), enumerating live handles via
-// [lpg.Graph.WalkEdgeHandles] and reading each via EdgePropertiesByHandleID.
+// instance (keyed by stable handle), read per handle with
+// EdgePropertiesByHandle.
 func byHandleValuesForPair(t *testing.T, dir, src, dst string) map[uint64]map[string]lpg.PropertyValue {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, bhRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open(read): %v", err)
-	}
-	g := res.Graph
-	srcID, ok := g.AdjList().Mapper().Lookup(keyNode(t, g, src))
-	if !ok {
-		t.Fatalf("src node %q not found after reopen", src)
-	}
-	dstID, ok := g.AdjList().Mapper().Lookup(keyNode(t, g, dst))
-	if !ok {
-		t.Fatalf("dst node %q not found after reopen", dst)
+	o, eng := portDOpen(t, dir)
+	defer portDClose(t, o, eng)
+	g := o.Graph()
+	srcKey, dstKey := keyNode(t, g, src), keyNode(t, g, dst)
+	if srcKey == "" || dstKey == "" {
+		t.Fatalf("node %q or %q not found after reopen", src, dst)
 	}
 	perInstance := make(map[uint64]map[string]lpg.PropertyValue)
-	g.WalkEdgeHandles(func(tr lpg.EdgeHandleTriple) bool {
-		if tr.Src == srcID && tr.Dst == dstID {
-			perInstance[tr.Handle] = g.EdgePropertiesByHandleID(srcID, dstID, tr.Handle)
-		}
-		return true
-	})
+	for _, h := range portIHandles(t, g, srcKey, dstKey) {
+		perInstance[h] = g.EdgePropertiesByHandle(srcKey, dstKey, h)
+	}
 	return perInstance
 }
 
@@ -130,7 +79,7 @@ func byHandleValuesForPair(t *testing.T, dir, src, dst string) map[uint64]map[st
 func keyNode(t *testing.T, g *lpg.Graph[string, float64], val string) string {
 	t.Helper()
 	var found string
-	g.AdjList().Mapper().Walk(func(_ graph.NodeID, k string) bool {
+	portIWalk(t, g, func(_ graph.NodeID, k string) bool {
 		props := g.NodeProperties(k)
 		if sv, ok := props["key"]; ok {
 			if s, ok := sv.String(); ok && s == val {
@@ -151,12 +100,10 @@ func keyNode(t *testing.T, g *lpg.Graph[string, float64], val string) string {
 // read path in #1686), for the relationship of the given type between the pair.
 func perPairValueAfterReopen(t *testing.T, dir, relType, key string) []string {
 	t.Helper()
-	res, err := recovery.Open[string, float64](dir, bhRecOpts())
-	if err != nil {
-		t.Fatalf("recovery.Open(perpair): %v", err)
-	}
+	_, eng, closeStore := portIOpenDir(t, dir)
+	defer closeStore()
 	q := "MATCH (:N {key:'x'})-[r:" + relType + "]->(:N {key:'y'}) RETURN r." + key + " AS v"
-	r, err := cypher.NewEngine(res.Graph).RunAny(context.Background(), q, nil)
+	r, err := eng.RunAny(context.Background(), q, nil)
 	if err != nil {
 		t.Fatalf("per-pair read: %v", err)
 	}

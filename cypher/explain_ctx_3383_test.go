@@ -7,8 +7,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestExplainLogicalAndTableCtx_HonourContext is the regression gate for rmp
@@ -20,7 +19,7 @@ import (
 // render exactly what the context-free methods render.
 func TestExplainLogicalAndTableCtx_HonourContext(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
 	if _, err := eng.RunInTx(context.Background(), "CREATE (:P {age: 1})-[:R]->(:P {age: 2})", nil); err != nil {

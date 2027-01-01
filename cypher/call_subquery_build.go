@@ -15,6 +15,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // callSubqueryChildBuilder builds the child plans of a CALL subquery with the
@@ -67,15 +68,16 @@ func (b *callSubqueryChildBuilder) build(plan ir.LogicalPlan, schema map[string]
 //
 // # Scope facts
 //
-// After the body is built the outer schema and the outer scope facts are put
-// back verbatim, as for every Apply-family operator whose inner bindings are
-// private. A returned column then needs the one kind of fact that survives a
+// Each branch is built with columns and scope facts of its own
+// ([buildOpts.beginBody]), as for every Apply-family operator whose inner bindings
+// are private, so the outer ones are as the outer plan left them. A returned column then needs the one kind of fact that survives a
 // projection: whether it holds a scalar, which tells the row binder not to read
 // an integer in it as a node id. The entity facts (relationship, path and
 // variable-length metadata) are column coordinates below a projection and are
-// dropped by every projection, so the returned columns carry none. A column is
-// recorded as scalar only when every branch says so, because a UNION may combine
-// a scalar in one branch with an entity in another.
+// dropped by every projection, so the returned columns carry none. A UNION may
+// combine a scalar in one branch with a node in another. Such a column is recorded
+// as scalar, and the branches that put node ids in it are made to return the nodes
+// themselves, or a number of the one branch would be read as a node (rmp #3843).
 func buildCallSubquery(p *ir.CallSubquery, schema map[string]int, argByTag map[uint32]*exec.Argument, bopts *buildOpts, b *callSubqueryChildBuilder) (exec.Operator, error) {
 	if argByTag == nil {
 		argByTag = make(map[uint32]*exec.Argument, len(p.ArgTags))
@@ -101,9 +103,7 @@ func buildCallSubqueryBody(p *ir.CallSubquery, outer exec.Operator, schema map[s
 	if argByTag == nil {
 		argByTag = make(map[uint32]*exec.Argument, len(p.ArgTags))
 	}
-	outerSchema := copySchema(schema)
-	outerFacts := bopts.snapshotScopeFacts()
-	outerWidth := schemaWidth(schema)
+	outerWidth := bopts.columns(schema)
 
 	branchPlans, distinct := unfoldCallSubqueryBranches(p.Inner)
 	if len(branchPlans) != len(p.ArgTags) {
@@ -113,8 +113,7 @@ func buildCallSubqueryBody(p *ir.CallSubquery, outer exec.Operator, schema map[s
 	ops := make([]exec.Operator, len(branchPlans))
 	scalar := newReturnedScalarFacts(p.Columns)
 	for i, bp := range branchPlans {
-		restoreSchema(schema, outerSchema)
-		bopts.restoreScopeFacts(outerFacts)
+		body, outerFacts := bopts.beginBody(bp, schema, outerWidth)
 		var cols []string
 		if pr, ok := bp.(*ir.ProduceResults); ok {
 			cols = pr.Columns
@@ -122,35 +121,42 @@ func buildCallSubqueryBody(p *ir.CallSubquery, outer exec.Operator, schema map[s
 		}
 		args[i] = exec.NewArgument()
 		argByTag[p.ArgTags[i]] = args[i]
-		op, err := b.build(bp, schema, argByTag)
+		op, err := b.build(bp, body, argByTag)
 		delete(argByTag, p.ArgTags[i])
 		if err != nil {
 			return nil, err
 		}
 		if !p.Unit {
-			if op, _, err = wrapWithColumnPassthrough(op, cols, schema, bopts); err != nil {
+			if op, _, err = wrapWithColumnPassthrough(op, cols, body, bopts); err != nil {
 				return nil, err
 			}
-			scalar.intersect(bopts)
+			scalar.note(bopts)
 		}
+		bopts.endBody(outerFacts)
 		ops[i] = op
+	}
+	if mixed := scalar.mixed(); len(mixed) > 0 {
+		for i := range ops {
+			ops[i] = scalar.withNodeValues(ops[i], i, mixed, b)
+		}
 	}
 	inner := ops[0]
 	for _, op := range ops[1:] {
 		if distinct {
-			inner = exec.NewUnion(inner, op, 0)
+			inner = exec.NewUnion(inner, op, 0).WithByteBudget(resultByteBudget(bopts))
 		} else {
 			inner = exec.NewUnionAll(inner, op)
 		}
 	}
 
-	restoreSchema(schema, outerSchema)
-	bopts.restoreScopeFacts(outerFacts)
-	if !p.Unit {
+	if p.Unit {
+		bopts.noteWidth(p, schema, outerWidth)
+	} else {
 		for i, c := range p.Columns {
 			schema[c] = outerWidth + i
 		}
 		scalar.apply(bopts)
+		bopts.noteWidth(p, schema, outerWidth+len(p.Columns))
 	}
 	return exec.NewCallSubquery(outer, inner, args, p.Unit), nil
 }
@@ -185,60 +191,120 @@ func unfoldCallSubqueryBranches(plan ir.LogicalPlan) ([]ir.LogicalPlan, bool) {
 	return out, distinct
 }
 
-// returnedScalarFacts accumulates, for each returned column, whether every
-// branch built so far recorded it in each of the three scalar-column sets.
+// returnedScalarFacts holds, for each branch built so far and each returned column,
+// in which of the three scalar-column sets the branch recorded the column.
 type returnedScalarFacts struct {
-	cols                  []string
-	scalar, alias, aggKey []bool
-	seeded                bool
+	cols     []string
+	branches [][]scalarFact
 }
+
+// scalarFact is the presence of a column in the three scalar-column sets.
+type scalarFact struct{ scalar, alias, aggKey bool }
+
+func (f scalarFact) any() bool { return f.scalar || f.alias || f.aggKey }
 
 func newReturnedScalarFacts(cols []string) *returnedScalarFacts {
-	return &returnedScalarFacts{
-		cols:   cols,
-		scalar: make([]bool, len(cols)),
-		alias:  make([]bool, len(cols)),
-		aggKey: make([]bool, len(cols)),
-	}
+	return &returnedScalarFacts{cols: cols}
 }
 
-// intersect folds the facts the branch just built left on bopts.
-func (f *returnedScalarFacts) intersect(bopts *buildOpts) {
-	if bopts == nil {
-		return
-	}
-	for i, c := range f.cols {
-		_, s := bopts.scalarCols[c]
-		_, a := bopts.projAliasScalarCols[c]
-		_, k := bopts.aggKeyScalarCols[c]
-		if !f.seeded {
-			f.scalar[i], f.alias[i], f.aggKey[i] = s, a, k
-			continue
+// note records the facts the branch just built left on bopts.
+func (f *returnedScalarFacts) note(bopts *buildOpts) {
+	facts := make([]scalarFact, len(f.cols))
+	if bopts != nil {
+		for i, c := range f.cols {
+			_, facts[i].scalar = bopts.scalarCols[c]
+			_, facts[i].alias = bopts.projAliasScalarCols[c]
+			_, facts[i].aggKey = bopts.aggKeyScalarCols[c]
 		}
-		f.scalar[i] = f.scalar[i] && s
-		f.alias[i] = f.alias[i] && a
-		f.aggKey[i] = f.aggKey[i] && k
 	}
-	f.seeded = true
+	f.branches = append(f.branches, facts)
 }
 
-// apply records the accumulated facts on bopts, under the returned names.
+// mixed returns the columns some branches recorded as scalar and others did not.
+func (f *returnedScalarFacts) mixed() []int {
+	var out []int
+	for i := range f.cols {
+		for _, b := range f.branches[1:] {
+			if b[i].any() != f.branches[0][i].any() {
+				out = append(out, i)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// withNodeValues returns op, the pipeline of a branch, returning node values for the
+// node ids of the mixed columns the branch did not record as scalar.
+func (f *returnedScalarFacts) withNodeValues(op exec.Operator, branch int, mixed []int, b *callSubqueryChildBuilder) exec.Operator {
+	var cols []int
+	for _, c := range mixed {
+		if !f.branches[branch][c].any() {
+			cols = append(cols, c)
+		}
+	}
+	if len(cols) == 0 {
+		return op
+	}
+	var g *lpg.ReadView[string, float64]
+	if lw, ok := b.walker.(*lpgNodeWalker); ok {
+		g = lw.g
+	}
+	return &nodeValueColumns{Operator: op, cols: cols, g: g}
+}
+
+// apply records on bopts, under the returned names, the facts every branch agrees
+// on, and a mixed column as scalar.
 func (f *returnedScalarFacts) apply(bopts *buildOpts) {
 	if bopts == nil {
 		return
 	}
 	for i, c := range f.cols {
-		if f.scalar[i] {
+		all, some := scalarFact{true, true, true}, false
+		for _, b := range f.branches {
+			some = some || b[i].any()
+			all = scalarFact{all.scalar && b[i].scalar, all.alias && b[i].alias, all.aggKey && b[i].aggKey}
+		}
+		if all.scalar || some && !all.any() {
 			bopts.scalarCols = addFact(bopts.scalarCols, c)
 		}
-		if f.alias[i] {
+		if all.alias {
 			bopts.projAliasScalarCols = addFact(bopts.projAliasScalarCols, c)
 		}
-		if f.aggKey[i] {
+		if all.aggKey {
 			bopts.aggKeyScalarCols = addFact(bopts.aggKeyScalarCols, c)
 		}
 	}
 }
+
+// nodeValueColumns replaces the node ids in cols of its input's rows by the nodes.
+// It is driven by one goroutine.
+type nodeValueColumns struct {
+	exec.Operator
+	cols []int
+	g    *lpg.ReadView[string, float64]
+	out  exec.Row
+}
+
+// Next implements [exec.Operator]. The input's row is copied: it may be a buffer the
+// input reuses or a row it still holds.
+func (op *nodeValueColumns) Next(out *exec.Row) (bool, error) {
+	ok, err := op.Operator.Next(out)
+	if err != nil || !ok {
+		return false, err
+	}
+	op.out = append(op.out[:0], *out...)
+	for _, c := range op.cols {
+		if c < len(op.out) {
+			op.out[c] = upgradeNodeIDToValue(op.out[c], op.g)
+		}
+	}
+	*out = op.out
+	return true, nil
+}
+
+// PlanChildren reports the input.
+func (op *nodeValueColumns) PlanChildren() []exec.Operator { return []exec.Operator{op.Operator} }
 
 // addFact adds name to the fact set m, creating it when nil.
 func addFact(m map[string]struct{}, name string) map[string]struct{} {
@@ -290,7 +356,16 @@ func buildInTxRows(schema map[string]int, bopts *buildOpts) (exec.Operator, erro
 	}
 	restoreSchema(schema, st.outSchema)
 	bopts.restoreScopeFacts(st.outFacts)
-	return exec.NewStaticRows(st.rows), nil
+	rows := st.rows
+	if schemaWidth(schema) == 0 {
+		// The column that only counted the rows ([buildInTxBatch]) is none of the
+		// layout: the next clause would read it for its own first column (rmp #4032).
+		rows = make([]exec.Row, len(st.rows))
+		for i := range rows {
+			rows[i] = exec.Row{}
+		}
+	}
+	return exec.NewStaticRows(rows), nil
 }
 
 // positionalColumns returns n placeholder column names, one per row position.

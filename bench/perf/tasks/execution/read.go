@@ -135,7 +135,7 @@ func paramTuples(seed uint64, persons int64, n int) ([][]int64, error) {
 }
 
 // Packages exercised by the read family.
-var readPackages = []string{"cypher", "cypher/exec", "cypher/expr", "graph/lpg", "graph/index"}
+var readPackages = []string{"cypher", "cypher/exec", "cypher/expr", "graph/lpg", "graph/index", "graph/lpg/value", "store/record", "store/pagefile"}
 
 // queryState is the CypherQueries run state: the query feed, the parameter
 // feed drawn in lockstep with it (same length, same stride, so query item i
@@ -143,6 +143,7 @@ var readPackages = []string{"cypher", "cypher/exec", "cypher/expr", "graph/lpg",
 //
 // Concurrency: see the package documentation.
 type queryState struct {
+	from   querySource
 	q      *feed.List[feed.Query]
 	p      *feed.Gen[[]int64]
 	golden *goldenFile  // nil: results are not checked
@@ -151,6 +152,28 @@ type queryState struct {
 
 	prime    sync.Once
 	primeErr error
+}
+
+// querySource are the parameters of CypherQueries that a queryState was built from.
+type querySource struct {
+	dir, files, golden string
+	reps               int64
+}
+
+// queryInput is the one input that CypherQueries registers for a state: it rewinds the feeds of the
+// state in force, whichever CypherQueries has built it.
+type queryInput struct {
+	k  keys
+	rc *perf.RunContext
+}
+
+// Rewind implements perf.Input.
+func (i queryInput) Rewind() error {
+	qs, ok := i.k.queries.Get(i.rc)
+	if !ok {
+		return nil
+	}
+	return errors.Join(qs.q.Rewind(), qs.p.Rewind())
 }
 
 // primePlans compiles every query into e's plan cache once per state
@@ -269,31 +292,27 @@ func engineSpec(rc *perf.RunContext, target string) (fixture.Spec, fixture.Opene
 // openEngine opens the fixture (fixture.Opener.Open) and engine of a
 // CypherEngine execution. The caller verifies the fixture (fixture.VerifyRun)
 // and takes the graph's baseline counts (graphCounts) after the clock stops.
-func openEngine(ctx context.Context, op fixture.Opener, spec fixture.Spec, cold, csrCache bool) (*engineState, error) {
+func openEngine(ctx context.Context, op fixture.Opener, spec fixture.Spec, cold bool) (*engineState, error) {
 	f, err := op.Open(ctx, spec)
 	if err != nil {
 		return nil, err
 	}
-	opts := cypher.EngineOptions{DisableCSRPairCache: !csrCache}
-	if o := f.Opened(); o != nil {
-		// A fixture is bulk-imported: it carries no constraint and no index,
-		// so the recovered schema the store constructors re-register is empty.
-		opts.Store = o.Store()
-	}
-	return &engineState{fix: f, eng: cypher.NewEngineWithOptions(f.Graph(), opts), cold: cold, expected: make(map[string]golden)}, nil
+	// The fixture's graph is backed by the paged engine, which is its own
+	// durable store: the engine reads and writes it through the backend hook
+	// and ignores EngineOptions.Store (cypher.NewEngineWithOptions).
+	return &engineState{fix: f, eng: cypher.NewEngineWithOptions(f.Graph(), cypher.EngineOptions{}), cold: cold, expected: make(map[string]golden)}, nil
 }
 
 func registerRead(reg *perf.Registry, k keys) error {
 	newEngine := func(p perf.Params) (perf.Task, error) {
 		pc, err1 := p.Str("plancache")
-		cc, err2 := p.Str("csrpaircache")
-		target, err3 := p.Str("target")
-		if err := errors.Join(err1, err2, err3); err != nil {
+		target, err2 := p.Str("target")
+		if err := errors.Join(err1, err2); err != nil {
 			return nil, err
 		}
-		if (pc != "warm" && pc != "cold") || (cc != "on" && cc != "off") || (target != "store" && target != "memory") {
-			return nil, fmt.Errorf("%w: CypherEngine(plancache: %q, csrpaircache: %q, target: %q): want warm|cold, on|off, store|memory",
-				perf.ErrInvalidValue, pc, cc, target)
+		if (pc != "warm" && pc != "cold") || (target != "store" && target != "memory") {
+			return nil, fmt.Errorf("%w: CypherEngine(plancache: %q, target: %q): want warm|cold, store|memory",
+				perf.ErrInvalidValue, pc, target)
 		}
 		// Setup reads the fixture spec and properties; Do opens the fixture
 		// and the engine; Verify, after the clock stops,
@@ -314,13 +333,17 @@ func registerRead(reg *perf.Registry, k keys) error {
 			},
 			do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 				var err error
-				if s, err = openEngine(ctx, op, spec, pc == "cold", cc == "on"); err != nil {
+				if s, err = openEngine(ctx, op, spec, pc == "cold"); err != nil {
 					return perf.Result{}, err
 				}
 				if err := k.engine.Put(rc, s); err != nil {
 					return perf.Result{}, errors.Join(err, s.Close(), s.Erase())
 				}
-				return perf.Result{Count: int64(s.fix.Graph().LiveOrder())}, nil //nolint:gosec // G115: node count
+				n, err := s.fix.Graph().Order(ctx)
+				if err != nil {
+					return perf.Result{}, errors.Join(err, s.Close(), s.Erase())
+				}
+				return perf.Result{Count: int64(n)}, nil //nolint:gosec // G115: node count
 			},
 			verify: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
 				if err := fixture.VerifyRun(rc, s.fix); err != nil {
@@ -332,7 +355,7 @@ func registerRead(reg *perf.Registry, k keys) error {
 				}
 				return s.fix.Fingerprint().Logical, errors.Join(
 					rc.Annotate("cypher/plan_cache", map[string]any{"enabled": true, "state": pc, "capacity": cypher.DefaultPlanCacheCapacity}),
-					rc.Annotate("cypher/csr_pair_cache", map[string]any{"enabled": cc == "on"}),
+					rc.Annotate("storage/engine", "paged"),
 				)
 			},
 		}, nil
@@ -349,13 +372,26 @@ func registerRead(reg *perf.Registry, k keys) error {
 		if reps < 1 || width < 0 {
 			return nil, fmt.Errorf("%w: CypherQueries reps %d, width %d", perf.ErrInvalidValue, reps, width)
 		}
+		from := querySource{dir: dir, files: files, golden: gpath, reps: reps}
 		return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+			// The same parameters again only bind the width again, as a sweep of the workers needs;
+			// other ones replace the state.
 			qs, ok := k.queries.Get(rc)
-			if !ok {
-				var err error
-				if qs, err = openQueries(rc, k, dir, files, gpath, reps); err != nil {
+			if !ok || qs.from != from {
+				next, err := openQueries(rc, k, from)
+				if err == nil && ok {
+					err = k.queries.Close(rc)
+				}
+				if err == nil {
+					err = k.queries.Put(rc, next)
+				}
+				if err != nil {
 					return perf.Result{}, err
 				}
+				if !ok {
+					rc.RegisterInput(queryInput{k: k, rc: rc})
+				}
+				qs = next
 			}
 			wd := width
 			if wd == 0 {
@@ -372,10 +408,9 @@ func registerRead(reg *perf.Registry, k keys) error {
 	}
 	return errors.Join(
 		reg.Register(&perf.TaskType{
-			Name: "CypherEngine", Unit: "node", Fixture: true, Packages: []string{"cypher", "bench/perf/fixture", "store"},
+			Name: "CypherEngine", Unit: "node", Fixture: true, Packages: []string{"cypher", "bench/perf/fixture", "store", "graph/lpg/paged"},
 			Params: []perf.ParamSpec{
 				{Name: "plancache", Kind: perf.KindString, Default: "warm", Doc: "warm (read with CypherQuery) or cold (read with CypherQueryCold)"},
-				{Name: "csrpaircache", Kind: perf.KindString, Default: "on", Doc: "on or off (EngineOptions.DisableCSRPairCache)"},
 				{Name: "target", Kind: perf.KindString, Default: "store", Doc: "fixture target: store or memory"},
 			},
 			Check: checkVia(newEngine), New: newEngine,
@@ -463,24 +498,24 @@ func newQueryTask(k keys, cold bool) perf.Task {
 	}
 }
 
-// openQueries builds and registers the CypherQueries state.
-func openQueries(rc *perf.RunContext, k keys, dir, files, gpath string, reps int64) (*queryState, error) {
+// openQueries builds the CypherQueries state of from.
+func openQueries(rc *perf.RunContext, k keys, from querySource) (*queryState, error) {
 	s, err := k.state(rc)
 	if err != nil {
 		return nil, err
 	}
-	qs := &queryState{}
-	if gpath != "" {
-		if qs.golden, err = readGolden(gpath); err != nil {
+	qs := &queryState{from: from}
+	if from.golden != "" {
+		if qs.golden, err = readGolden(from.golden); err != nil {
 			return nil, err
 		}
 	}
-	base, err := loadQueries(dir, files)
+	base, err := loadQueries(from.dir, from.files)
 	if err != nil {
 		return nil, err
 	}
-	all := make([]feed.Query, 0, len(base)*int(reps))
-	for range reps {
+	all := make([]feed.Query, 0, len(base)*int(from.reps))
+	for range from.reps {
 		all = append(all, base...)
 	}
 	qs.q = feed.NewQueries(slices.Clip(all))
@@ -497,10 +532,5 @@ func openQueries(rc *perf.RunContext, k keys, dir, files, gpath string, reps int
 		return nil, err
 	}
 	qs.base, qs.first = base, first[0]
-	if err := k.queries.Put(rc, qs); err != nil {
-		return nil, err
-	}
-	rc.RegisterInput(qs.q)
-	rc.RegisterInput(qs.p)
 	return qs, nil
 }

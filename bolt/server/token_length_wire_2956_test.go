@@ -20,8 +20,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestTokenLength_WireCodeOnEveryEngine_2956(t *testing.T) {
@@ -40,7 +40,7 @@ func TestTokenLength_WireCodeOnEveryEngine_2956(t *testing.T) {
 	}{
 		{"wal", newWALEngine},
 		{"in-memory", func(*testing.T) *cypher.Engine {
-			return cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			return cypher.NewEngine(lpgtest.StringFloat64(t))
 		}},
 	}
 	for _, e := range engines {

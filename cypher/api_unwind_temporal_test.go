@@ -9,8 +9,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -22,7 +21,7 @@ import (
 // happy path: ListExpr present, evaluator returns an expr.ListValue.
 func TestEngine_Unwind_LiteralList(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(), `UNWIND [1, 2, 3] AS x RETURN x`, nil)
@@ -47,7 +46,7 @@ func TestEngine_Unwind_LiteralList(t *testing.T) {
 // of zero elements emits zero rows.
 func TestEngine_Unwind_EmptyList(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(), `UNWIND [] AS x RETURN x`, nil)
@@ -69,7 +68,7 @@ func TestEngine_Unwind_EmptyList(t *testing.T) {
 // keeps the test independent of parameter machinery.
 func TestEngine_Unwind_NullList(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.Run(context.Background(), `UNWIND null AS x RETURN x`, nil)
@@ -90,7 +89,7 @@ func TestEngine_Unwind_NullList(t *testing.T) {
 // exercising the params capture in the evaluator closure.
 func TestEngine_Unwind_ParamList(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	res, err := eng.RunAny(context.Background(),
@@ -126,7 +125,7 @@ func TestEngine_Unwind_ParamList(t *testing.T) {
 // every parseable temporal tag without poking the private encoding directly.
 func TestEngine_TemporalProperty_DateRoundTrip(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Seed a node with a DATE property.

@@ -21,6 +21,17 @@ var update = flag.Bool("update", false, "rewrite the golden files of the shipped
 // scriptSeed is the seed of the shipped scripts; goldens are keyed by it.
 const scriptSeed = 20261207
 
+// closeAfter closes f when the test ends. The store of the graph belongs to f: closing
+// an engine over it leaves the store open.
+func closeAfter(t *testing.T, f *fixture.Fixture) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 // computeGoldens returns the read and builtins golden entries of one scale,
 // computed directly on an in-memory fixture with the same rendering the tasks
 // use (results are content-rendered, so a store fixture yields the same).
@@ -36,7 +47,7 @@ func computeGoldens(t *testing.T, scale string) (read, builtins map[string]golde
 		t.Fatal(err)
 	}
 	e := cypher.NewEngine(f.Graph())
-	t.Cleanup(func() { _ = e.Close() })
+	closeAfter(t, f)
 	scope := f.Spec().Key()
 	r := renderer{g: f.Graph()}
 	read, builtins = make(map[string]golden), make(map[string]golden)
@@ -135,7 +146,7 @@ func TestRowDigestIsMultiset(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := cypher.NewEngine(f.Graph())
-	t.Cleanup(func() { _ = e.Close() })
+	closeAfter(t, f)
 	r := renderer{g: f.Graph()}
 	var got [3]golden
 	for i, q := range []string{"UNWIND [1, 2, 2, 3] AS x RETURN x", "UNWIND [3, 2, 1, 2] AS x RETURN x", "UNWIND [3, 2, 1, 1] AS x RETURN x"} {

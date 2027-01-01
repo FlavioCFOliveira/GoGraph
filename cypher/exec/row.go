@@ -17,6 +17,31 @@
 // operator that does not implement it is drained row-at-a-time exactly as before.
 // The [Chunk] documentation names the operators that produce and consume one.
 //
+// # Cancellation
+//
+// The context of a statement ends it for two reasons: the caller gave up, or a read of
+// the store behind a value failed (internal/readfail). Its error is asked for once for a
+// row, by the operator the row comes from (rmp #4184):
+//
+//   - It is born there: [Argument], [SingleRow], [StaticRows], [AllNodesScan],
+//     [NodeByLabelScan], [PagedNodeScan], the index seeks, the relationship scans, the
+//     count scans, [ProcedureCallOp], [ParallelScanProject].
+//   - It leaves a buffer there: [Sort], [Top], [Eager], [EagerAggregation],
+//     [ParallelAggregateScan], [HashJoin], [MergeActions]. Each also asks while it fills
+//     the buffer, at least every 4096 rows.
+//   - One row gives many, or many give one: [Unwind], the expansions, the shortest paths,
+//     the apply family, the joins, [Distinct], [CountRows].
+//   - It changes the store there: every write operator.
+//
+// These hand on what their child gives, one pull for each row, and rely on it: [Filter],
+// [Project], [ColumnarProject], [Limit], [Skip], [UnionAll], [Union], [EntityCheck], and
+// [ResultSet], which drives the plan. An operator that fills a [Chunk] asks for each batch.
+//
+// An operator that relies on its child asks once more when the child has no more rows, or
+// when it stops pulling. A predicate or an item that could not read its node answers with a
+// stand-in, so without that question the failure of the last row would pass for the end of
+// the rows, and an operator above would compute on a part of them.
+//
 // # Concurrency
 //
 // Neither layout is safe for concurrent use, and neither is an [Operator]: each

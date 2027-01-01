@@ -34,6 +34,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 )
 
 // srEarlier is a clause sequence that binds x, and the number of rows it yields.
@@ -132,7 +134,8 @@ func TestScopeRebinding_Foreach(t *testing.T) {
 	t.Parallel()
 	for _, e := range srEarliers {
 		for _, name := range []string{"x", "z"} {
-			eng := ipEngine(t, false)
+			part := cypher.NewScope(t)
+			eng := ipEngine(part, false)
 			q := e.clauses + ` WITH 1 AS one FOREACH (` + name + ` IN [3] | CREATE (:Z {v: ` + name + ` + one})) RETURN one AS v`
 			res, err := eng.RunInTx(context.Background(), q, nil)
 			if err != nil {
@@ -155,6 +158,7 @@ func TestScopeRebinding_Foreach(t *testing.T) {
 			if got := strings.Join(ipRows(t, eng, `MATCH (z:Z) RETURN z.v AS v`, "v"), ";"); got != want {
 				t.Errorf("%q: created [%s], want [%s]", q, got, want)
 			}
+			part.End()
 		}
 	}
 }

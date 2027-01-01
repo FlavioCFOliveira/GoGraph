@@ -20,6 +20,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -34,11 +35,12 @@ func TestHopcroftTarjanBCC_Tree_Path5(t *testing.T) {
 
 	const n = 5
 	g, err := shapegen.Path(n).Build(defaultCfg())
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Path(%d).Build: %v", n, err)
 	}
-	a := g.AdjList()
-	c := csr.BuildFromAdjList(a).BuildSymmetric()
+	a := lpgtest.Project(t, g)
+	c := a.CSR.BuildSymmetric()
 	res := HopcroftTarjanBCC(c)
 
 	// Each of the n-1 edges is its own BCC in a tree.
@@ -53,7 +55,7 @@ func TestHopcroftTarjanBCC_Tree_Path5(t *testing.T) {
 
 	// Articulation points are exactly the internal nodes {1, 2, 3}.
 	wantArtic := []int{1, 2, 3}
-	gotArtic := resolveNodeIDs(a.Mapper(), res.Articulation)
+	gotArtic := resolveNodeIDs(a, res.Articulation)
 	sort.Ints(gotArtic)
 	if !intsEqual(gotArtic, wantArtic) {
 		t.Errorf("Articulation: got %v, want %v", gotArtic, wantArtic)
@@ -112,7 +114,9 @@ func TestHopcroftTarjanBCC_Tree_BinaryDepth2(t *testing.T) {
 // resolveNodeIDs converts a slice of NodeIDs to their integer keys via
 // the mapper. Unknown IDs are silently omitted (should not occur in
 // well-formed tests).
-func resolveNodeIDs(m *graph.Mapper[int], ids []graph.NodeID) []int {
+func resolveNodeIDs(m interface {
+	Resolve(graph.NodeID) (int, bool)
+}, ids []graph.NodeID) []int {
 	out := make([]int, 0, len(ids))
 	for _, id := range ids {
 		v, ok := m.Resolve(id)

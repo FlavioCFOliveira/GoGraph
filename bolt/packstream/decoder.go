@@ -179,7 +179,7 @@ type Decoder struct {
 	r *bufio.Reader
 	// shared is the optional engine-wide inbound-decode ceiling (nil = no
 	// aggregate bound). Set per decode via SetInboundBudget; the decoder draws
-	// poolHeld bytes from it in inboundReserveChunk steps and returns them via
+	// poolHeld bytes from it in steps of up to inboundReserveChunk and returns them via
 	// ReleaseInboundBudget/Reset. It bounds total decode memory ACROSS
 	// connections, complementing the per-message decodedRemaining. See
 	// [InboundBudget] and ErrInboundBudgetExceeded.
@@ -307,16 +307,16 @@ func (d *Decoder) ReleaseInboundBudget() {
 // releaseShared returns poolHeld bytes to the shared budget and zeroes the
 // local counters. It does not detach d.shared (Reset/ReleaseInboundBudget do).
 func (d *Decoder) releaseShared() {
-	if d.shared != nil && d.poolHeld > 0 {
-		d.shared.release(d.poolHeld)
+	held := d.poolHeld
+	d.poolHeld, d.poolAvail = 0, 0 // first: the release can panic, and is not repeated
+	if d.shared != nil {
+		d.shared.release(held)
 	}
-	d.poolHeld = 0
-	d.poolAvail = 0
 }
 
 // reserveShared charges cost bytes against the shared budget, drawing more from
-// the shared pool in inboundReserveChunk steps when the local slack runs out.
-// It returns [ErrInboundBudgetExceeded] when the pool cannot satisfy the charge
+// the shared pool in steps of up to inboundReserveChunk when the local slack runs out.
+// It returns an [*InboundRefusal] when the pool cannot satisfy the charge
 // (fail-fast backpressure) WITHOUT consuming any slack, so the caller can reject
 // the message with the per-message budget left balanced. A nil budget is a
 // no-op.
@@ -329,15 +329,12 @@ func (d *Decoder) reserveShared(cost int64) error {
 		return nil
 	}
 	need := cost - d.poolAvail
-	chunk := need
-	if chunk < inboundReserveChunk {
-		chunk = inboundReserveChunk
-	}
+	chunk := max(need, min(max(d.poolHeld, minReserveChunk), inboundReserveChunk))
 	if !d.shared.tryReserve(chunk) {
 		// A full chunk will not fit; try the exact remainder before giving up.
 		chunk = need
 		if !d.shared.tryReserve(chunk) {
-			return ErrInboundBudgetExceeded
+			return &InboundRefusal{Need: d.poolHeld + need}
 		}
 	}
 	d.poolHeld += chunk
@@ -712,9 +709,27 @@ func (d *Decoder) ReadString() (string, error) {
 	if err := d.reserveShared(int64(n)); err != nil {
 		return "", err
 	}
-	out := make([]byte, n)
-	_, err = d.readFull(out)
-	return string(out), err
+	return d.readStringBody(n)
+}
+
+// readStringBody reads n bytes into a string without a second copy of them (rmp #4179):
+// the charge of a long string is what it occupies while it is read, too.
+func (d *Decoder) readStringBody(n int) (string, error) {
+	var b strings.Builder
+	b.Grow(n)
+	for b.Len() < n {
+		if _, err := d.r.Peek(1); err != nil { // fills the buffer when it is empty
+			if err == io.EOF && b.Len() > 0 {
+				err = io.ErrUnexpectedEOF // as io.ReadFull reports it
+			}
+			return b.String(), err
+		}
+		p, _ := d.r.Peek(min(n-b.Len(), d.r.Buffered())) // buffered: cannot fail
+		b.Write(p)
+		_, _ = d.r.Discard(len(p)) // buffered: cannot fail
+		d.consume(len(p))
+	}
+	return b.String(), nil
 }
 
 // ReadListHeader reads the list marker and returns the number of elements.

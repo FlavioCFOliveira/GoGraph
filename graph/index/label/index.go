@@ -32,8 +32,8 @@
 // both halves of its event stream; ScopeEdge, today, has one.
 //
 // The scoped surface, the range operations and the serialized form are
-// exercised by the `label-index-scoped` simulator scenario
-// (internal/sim/label_index_scoped.go).
+// exercised by the index conformance suite (internal/testfw/conform/indexconf,
+// run from this package's conform_test.go).
 package label
 
 import (
@@ -66,8 +66,7 @@ const (
 	// scope entirely.
 	ScopeNode Scope = iota + 1
 	// ScopeEdge listens for [index.OpAddEdgeLabel] / [index.OpRemoveEdgeLabel].
-	// Edge bitmaps are keyed by the source NodeID, mirroring the LPG
-	// convention exposed by [lpg.Graph.EdgeIndex].
+	// Edge bitmaps are keyed by the source NodeID.
 	ScopeEdge
 )
 
@@ -191,9 +190,8 @@ type entry struct {
 // guarantee: even under the old index-wide lock, Add(L1, n) and Add(L2, n) were
 // two separate critical sections, so a concurrent Intersect(L1, L2) could
 // already land between the two halves of one logical write. Snapshot-correct
-// answers come from the MVCC layer above — graph/lpg's LabelBitmapAsOf and
-// LabelsBitmapAsOf re-check every suspect node against the versioned label bag
-// and existence record — not from the atomicity of a single index read.
+// answers must come from a snapshot-aware layer above, not from the atomicity
+// of a single index read.
 type Index struct {
 	mu    sync.RWMutex
 	spine map[uint32]*entry

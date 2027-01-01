@@ -19,14 +19,13 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newLeadingWithEngine returns a store-less engine backed by an empty graph.
 func newLeadingWithEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	return cypher.NewEngine(g)
 }
 
@@ -91,7 +90,9 @@ func TestLeadingWithWhere_IR_NoPanic(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestLeadingWithWhere_Run_ReturnsRow(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	// Registered first, so it runs last: after the graph's own cleanup has
+	// closed it and stopped its page-cache goroutines.
+	t.Cleanup(func() { goleak.VerifyNone(t) })
 	eng := newLeadingWithEngine(t)
 	ctx := context.Background()
 
@@ -114,7 +115,9 @@ func TestLeadingWithWhere_Run_ReturnsRow(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestLeadingWithWhere_Run_FilteredOut(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	// Registered first, so it runs last: after the graph's own cleanup has
+	// closed it and stopped its page-cache goroutines.
+	t.Cleanup(func() { goleak.VerifyNone(t) })
 	eng := newLeadingWithEngine(t)
 	ctx := context.Background()
 
@@ -138,7 +141,9 @@ func TestLeadingWithWhere_Run_FilteredOut(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestLeadingWithWhere_Explain_NoCrash(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	// Registered first, so it runs last: after the graph's own cleanup has
+	// closed it and stopped its page-cache goroutines.
+	t.Cleanup(func() { goleak.VerifyNone(t) })
 	eng := newLeadingWithEngine(t)
 
 	queries := []string{
@@ -164,7 +169,9 @@ func TestLeadingWithWhere_Explain_NoCrash(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestLeadingWithWhere_Chained(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	// Registered first, so it runs last: after the graph's own cleanup has
+	// closed it and stopped its page-cache goroutines.
+	t.Cleanup(func() { goleak.VerifyNone(t) })
 	eng := newLeadingWithEngine(t)
 	ctx := context.Background()
 

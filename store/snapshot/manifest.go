@@ -25,7 +25,7 @@ import (
 
 // ManifestVersion is the highest on-disk schema version this build
 // understands, and the version stamped on every manifest it writes:
-// by [WriteSnapshotFull] with mapper.bin (CSR + labels + properties +
+// by the deleted WriteSnapshotFull with mapper.bin (CSR + labels + properties +
 // mapper + nodeids.bin, fully self-sufficient on load) or without it
 // (WAL replay reconstructs the natural-key mapper), and by the legacy
 // [WriteSnapshotCSR] code path (CSR-only snapshots). Which components a
@@ -63,18 +63,11 @@ const ManifestVersion = 6
 // [ManifestVersion].
 const ManifestVersionSlotProps = 6
 
-// manifestVersionV2 is the schema version that builds before rmp #3072
-// stamped on a [WriteSnapshotFull] manifest without mapper.bin. This
-// build writes no such manifest; the constant remains so tests can
-// construct one and pin that it still loads.
-const manifestVersionV2 = 2
-
 // CurrentIndexBuilderEpoch identifies the secondary-index BUILDER this build
-// ships, and is what [WriteSnapshotFull] stamps into
+// ships, and is what the deleted WriteSnapshotFull stamps into
 // [Manifest.IndexBuilderEpoch] on every full snapshot it writes. A reader
 // hydrates an `indexes/<name>.bin` payload only when the manifest names THIS
-// epoch; see [Manifest.IndexBuilderEpoch] for why, and
-// store/recovery.indexImageReason for where the refusal is applied.
+// epoch; see [Manifest.IndexBuilderEpoch] for why.
 //
 // # When to bump it
 //
@@ -98,12 +91,6 @@ const manifestVersionV2 = 2
 // before this one, and which therefore includes every payload the two defects
 // above could have fabricated.
 const CurrentIndexBuilderEpoch uint64 = 1
-
-// manifestVersionLegacy is the schema version that builds before
-// rmp #3072 stamped on a [WriteSnapshotCSR] manifest. This build writes
-// no such manifest; the constant remains so tests can construct one and
-// pin that it still loads.
-const manifestVersionLegacy = 1
 
 // ErrManifestUnsupported is returned by [LoadManifest] when the
 // manifest version is newer than this build understands.
@@ -452,7 +439,7 @@ const WALFormatSegmented = 2
 // existed (and the CSR-only legacy writer, which has no live graph to
 // read) is therefore byte-identical to what it would have been. A
 // reader that finds the field absent must default the configuration to
-// the default [adjlist.Config]; see [store/recovery.Open]. Only NEW snapshots
+// the default [adjlist.Config]. Only snapshots
 // produced by the full writer carry the real config.
 type Manifest struct {
 	CreatedAt   time.Time        `json:"created_at"`
@@ -479,7 +466,7 @@ type Manifest struct {
 	// Corruption can no longer zero this field silently: it lies inside the
 	// region the trailer checksums, so a flip in the `commit_ts` KEY — which
 	// leaves valid JSON whose renamed key encoding/json would drop, decoding the
-	// timestamp as 0 and skipping RestoreMVCCClock — now fails the manifest
+	// timestamp as 0 and skipping the deleted RestoreMVCCClock — now fails the manifest
 	// checksum and fail-stops recovery. See the integrity section above.
 	CommitTS uint64 `json:"commit_ts,omitempty"`
 
@@ -494,7 +481,7 @@ type Manifest struct {
 	// has one: it opens an MVCC snapshot, pairs it with the WAL watermark, and
 	// captures at that instant, so everything committed afterwards is in the WAL
 	// suffix a recovery replays. The present-time writers
-	// ([WriteSnapshotFull] and friends) call the capture with a nil instant —
+	// (the deleted WriteSnapshotFull and friends) call the capture with a nil instant —
 	// "read the present under the caller's own exclusion" — and have no such
 	// pairing, so they write NO watermark and every payload they publish is
 	// unhydratable by construction.
@@ -555,10 +542,8 @@ type Manifest struct {
 	//	engine construction only, rebuild vs hydrate
 	//	                   26.59m ±3% vs 10.54m ±4%  (+152%, p=0.000, n=10)
 	//
-	// against a same-code noise floor of about 3% on the same host. The two
-	// benchmarks are BenchmarkIndexBuilderEpochFirstOpen (which drives this field
-	// directly) and BenchmarkRecoveredIndexPopulation (which isolates the
-	// rebuild-versus-hydrate step), both in package cypher.
+	// against a same-code noise floor of about 3% on the same host. The
+	// benchmarks were removed with the engine they measured.
 	//
 	// NO MANIFEST VERSION BUMP and no migration, for the reason
 	// [Manifest.CommitTS] gives two fields up: the manifest is JSON, an older
@@ -713,9 +698,8 @@ func ReadManifestFile(path string) (Manifest, error) {
 }
 
 // ReadManifestFileFS is the filesystem-seam variant of [ReadManifestFile]:
-// it opens the manifest through fsys instead of the default OS backend. It
-// is the entry point the deterministic-simulation harness (internal/sim)
-// uses to read a manifest backed by an in-memory disk. Passing osBackend{}
+// it opens the manifest through fsys instead of the default OS backend, so a
+// manifest backed by an in-memory test disk can be read. Passing osBackend{}
 // reproduces [ReadManifestFile] exactly.
 func ReadManifestFileFS(fsys fileSystem, path string) (Manifest, error) {
 	return readManifestFileWith(fsys, path)

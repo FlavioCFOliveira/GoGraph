@@ -9,15 +9,15 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildLabeledTestGraph creates a graph with nPerson Person nodes and nMovie
 // Movie nodes. Keys are "person0".."personN-1" and "movie0".."movieM-1".
 func buildLabeledTestGraph(t *testing.T, nPerson, nMovie int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range nPerson {
 		key := fmt.Sprintf("person%d", i)
 		if err := g.AddNode(key); err != nil {

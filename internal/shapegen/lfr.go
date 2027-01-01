@@ -125,7 +125,7 @@ var ErrLFRAssignmentFailed = errors.New("shapegen: LFR node-to-community assignm
 // (Name, Knobs, Build) carry the exact same semantics across families.
 type lfrBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -138,7 +138,18 @@ func (s lfrBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s lfrBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return materialise(s.build, nil, cfg)
+}
+
+// buildWith is [lfrBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s lfrBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s lfrBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // LFR returns a Shape that builds a simplified LFR community
@@ -218,8 +229,11 @@ func LFR(n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent
 			{Name: "maxCom", Min: 10, Max: 1000, Default: 50},
 			{Name: "mu", Min: 0, Max: 100, Default: 30},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildLFR(g, n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent, seed)
 		},
 	}
@@ -280,7 +294,7 @@ func validateLFRParams(n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, max
 //
 //nolint:gosec // G404: math/rand/v2 is the pinned PRNG for catalogue determinism. gocyclo: phase orchestration with err-gated sequencing is a single intent. paramTypeCombine: signature mirrors LFR.
 func buildLFR(
-	g *lpg.Graph[int, int64],
+	g *recorder[int, int64],
 	n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent int,
 	seed uint64,
 ) error {
@@ -570,7 +584,7 @@ func lfrPickCommunity(remainingSeats, comSizes []int, kIntra int) (int, bool) {
 // the loop, matching the branch-free err-thread convention shared
 // across the random family. SetNodeProperty surfaces the same shard-
 // full error from the underlying [adjlist.AdjList.AddNode] guard.
-func lfrAttachCommunityLabels(g *lpg.Graph[int, int64], nodeCom []int) error {
+func lfrAttachCommunityLabels(g *recorder[int, int64], nodeCom []int) error {
 	var err error
 	for i := 0; i < len(nodeCom) && err == nil; i++ {
 		err = g.SetNodeProperty(canonicalNode(i), "community_id", lpg.Int64Value(int64(nodeCom[i])))
@@ -601,7 +615,7 @@ func lfrAttachCommunityLabels(g *lpg.Graph[int, int64], nodeCom []int) error {
 //
 // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see LFR godoc.
 func lfrRealiseEdges(
-	g *lpg.Graph[int, int64],
+	g *recorder[int, int64],
 	degrees, nodeCom []int,
 	numCom int,
 	mu float64,

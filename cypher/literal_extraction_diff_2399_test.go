@@ -12,8 +12,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/tck"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // AC2 of rmp #2399: plan-cache literal extraction is RESULT-IDENTICAL. Each test
@@ -58,8 +58,8 @@ func diffErrClass(err error) string {
 }
 
 // diffObserve is litRun with a per-statement deadline, reduced to what must be
-// identical: columns, rows (sorted when the statement imposes no order), and
-// the error class.
+// identical: columns, rows (entity ids renumbered by [diffNormaliseIDs], sorted
+// when the statement imposes no order), and the error class.
 func diffObserve(e *Engine, q string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -67,12 +67,37 @@ func diffObserve(e *Engine, q string) (string, bool) {
 	if ctx.Err() != nil {
 		return "", false // inconclusive: the host, not the engine, decided it
 	}
-	rows := o.rows
+	rows := make([]string, len(o.rows))
+	for i, r := range o.rows {
+		rows[i] = diffNormaliseIDs(r)
+	}
 	if !strings.Contains(strings.ToUpper(q), "ORDER BY") {
-		rows = slices.Clone(rows)
 		slices.Sort(rows)
 	}
 	return fmt.Sprintf("cols=%q rows=%q err=%s", o.cols, rows, diffErrClass(o.err)), true
+}
+
+// diffEntityID matches a rendered node or relationship id.
+var diffEntityID = regexp.MustCompile(`\b(node|rel)#(\d+)`)
+
+// diffNormaliseIDs renumbers the node and relationship ids of one rendered row
+// by order of first appearance within the row, per kind. Paged ids are opaque
+// (allocated per page block), so two engines that run identical statements may
+// assign different ids to the same entity; the renumbering removes that while
+// keeping which positions in the row name the same entity.
+func diffNormaliseIDs(row string) string {
+	seen := map[string]int{}
+	next := map[string]int{}
+	return diffEntityID.ReplaceAllStringFunc(row, func(m string) string {
+		sub := diffEntityID.FindStringSubmatch(m)
+		n, ok := seen[m]
+		if !ok {
+			n = next[sub[1]]
+			next[sub[1]] = n + 1
+			seen[m] = n
+		}
+		return fmt.Sprintf("%s#%d", sub[1], n)
+	})
 }
 
 // diffWrites matches a statement that may change the graph. openCypher has no
@@ -81,9 +106,9 @@ func diffObserve(e *Engine, q string) (string, bool) {
 // Matching a keyword inside a string literal only costs a fresh engine pair.
 var diffWrites = regexp.MustCompile(`(?i)\b(CREATE|MERGE|SET|DELETE|REMOVE|DROP|CALL|FOREACH|LOAD)\b`)
 
-func diffEngine(t *testing.T, extraction bool) *Engine {
+func diffEngine(t testing.TB, extraction bool) *Engine {
 	t.Helper()
-	e := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	e := NewEngine(lpgtest.StringFloat64(t))
 	e.literalExtractionOff = !extraction
 	if o := litRun(context.Background(), e, diffSeed, nil); o.err != nil {
 		t.Fatalf("seed: %v", o.err)
@@ -103,27 +128,37 @@ func diffEngine(t *testing.T, extraction bool) *Engine {
 // fresh pair. Building and seeding a pair per statement was 74% of this test's
 // CPU under -race, and 3,423 of the 3,790 statements are read-only (rmp #3230).
 func TestLiteralExtraction_DifferentialTCKCorpus(t *testing.T) {
-	t.Parallel()
+	env := testfw.Begin(t)
+	env.Parallel()
 	scenarios, err := tck.LoadScenarios()
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedOn, sharedOff := diffEngine(t, true), diffEngine(t, false)
+	// Every scenario runs in the soak layer, a random fourth in the short one.
+	every := 4
+	if testfw.Layer() >= testfw.Soak {
+		every = 1
+	}
+	first := env.Rand().IntN(every)
 	var compared, rewritten, inconclusive int
-	for _, sc := range scenarios {
+	sharedOn, sharedOff := diffEngine(t, true), diffEngine(t, false)
+	for i := first; i < len(scenarios); i += every {
+		sc := scenarios[i]
 		q := sc.Query
 		if sc.SkipReason == tck.SkipPlaceholder || diffNonDeterministic.MatchString(q) {
 			continue
 		}
 		on, off := sharedOn, sharedOff
+		part := NewScope(t)
 		if diffWrites.MatchString(q) {
-			on, off = diffEngine(t, true), diffEngine(t, false)
+			on, off = diffEngine(part, true), diffEngine(part, false)
 		} else {
 			on.cache.clear()
 			off.cache.clear()
 		}
 		got, okOn := diffObserve(on, q)
 		want, okOff := diffObserve(off, q)
+		part.End()
 		if !okOn || !okOff {
 			inconclusive++
 			continue
@@ -138,14 +173,14 @@ func TestLiteralExtraction_DifferentialTCKCorpus(t *testing.T) {
 	}
 	t.Logf("TCK corpus: %d statements compared, %d rewritten by the scanner, %d inconclusive (deadline)",
 		compared, rewritten, inconclusive)
-	if compared < 3000 || rewritten < 200 {
+	if compared < 3000/every || rewritten < 200/every {
 		t.Fatalf("corpus too small to prove anything: %d compared, %d rewritten", compared, rewritten)
 	}
 }
 
 // diffTemplates are statement shapes with literal holes: %[1]s and %[2]s are
 // random integers, %[3]s and %[4]s random string literals (quoted). They cover
-// every admitted position (A1-A3), the suppressed positions the scanner or the
+// every admitted position of a reading statement (A1-A3), the suppressed positions the scanner or the
 // gate must refuse (S3, S5, S6, S8-S10, S13, S14), and the defect-1 statements.
 var diffTemplates = []string{
 	// A1
@@ -180,6 +215,9 @@ var diffTemplates = []string{
 	"MATCH (n) WHERE none(x IN [%[3]s] WHERE x %% 2 = 0) RETURN n",
 	"MATCH (n) WHERE [n.num, n.id][%[1]s] = %[2]s RETURN n.id AS v",
 	"MATCH (n) WHERE n.num = -%[1]s OR n.num %% %[2]s = 0 RETURN n.id AS v",
+	"MATCH (n) WHERE n.num > -%[1]s AND n.num < %[2]s.5 RETURN n.id AS v",
+	"MATCH (n {num: %[2]s.0}) WHERE n.id IN [-%[1]s, %[1]s.0, %[2]s] RETURN n.id AS v",
+	"MATCH (n) WHERE -%[1]s <= n.num AND n.id - %[2]s <> -%[1]s RETURN n.id AS v",
 	"MATCH (n) WHERE n.num + %[1]s = %[2]s RETURN n.id AS v",
 	"MATCH (n) WHERE size(%[3]s) = %[1]s RETURN n.id AS v",
 }
@@ -210,6 +248,7 @@ func diffRandString(r *rand.Rand) string {
 // random literals, many times, on ONE pair of engines: each execution on the
 // extraction engine therefore reuses an entry compiled for other literals.
 func TestLiteralExtraction_DifferentialRandomLiterals(t *testing.T) {
+	t.Parallel()
 	on, off := diffEngine(t, true), diffEngine(t, false)
 	r := rand.New(rand.NewPCG(2399, 2)) //nolint:gosec // G404: a reproducible fixture, not a secret
 	const rounds = 40

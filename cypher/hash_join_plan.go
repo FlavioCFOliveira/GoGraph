@@ -101,6 +101,87 @@ type equiJoinKey struct {
 	innerKey ast.Expression
 }
 
+// hashJoinMaxPresize bounds the rows that a join takes memory for before it reads them, 1.5 MiB. For more it grows.
+const hashJoinMaxPresize = 1 << 16
+
+// nodeKey reads a join key that is one property of a node or a map of the row: that property alone, where the
+// evaluation of the expression makes a row context, and a value of the whole node with its labels and all of its
+// properties, for each row of the join (rmp #4216). The zero value reads nothing. It is immutable.
+type nodeKey struct {
+	ps    exec.PagedSource // nil when the variable holds no node
+	reads *nodeReads
+	prop  string // "" for a key of another form
+	col   int
+}
+
+// nodeKeyOf returns the nodeKey of e over the rows of schema. It is called while the scope facts of
+// bopts are those of the rows.
+func nodeKeyOf(e ast.Expression, schema map[string]int, bopts *buildOpts, g *lpg.ReadView[string, float64]) nodeKey {
+	p, ok := e.(*ast.Property)
+	if !ok {
+		return nodeKey{}
+	}
+	v, ok := p.Receiver.(*ast.Variable)
+	if !ok {
+		return nodeKey{}
+	}
+	col, ok := schema[v.Name]
+	if !ok {
+		return nodeKey{}
+	}
+	k := nodeKey{prop: p.Key, col: col}
+	if ps := pagedOf(g); ps != nil && !isNonNodeVar(v.Name, bopts) {
+		k.ps, k.reads = ps, nodeReadsOf(bopts, g)
+	}
+	return k
+}
+
+// node returns the node of row by its id, when the cell holds one.
+func (k *nodeKey) node(row exec.Row) (id uint64, ok bool) {
+	if k.ps == nil || k.col >= len(row) {
+		return 0, false
+	}
+	v, ok := row[k.col].(expr.IntegerValue)
+	return uint64(v), ok
+}
+
+// read returns the key of row. ok is false for a cell that is no node by its id, for a node without the
+// property and for a map without the key, which the caller evaluates as any other expression.
+func (k *nodeKey) read(row exec.Row) (v expr.Value, ok bool, err error) {
+	if id, ok := k.node(row); ok {
+		return k.reads.reader(k.ps).nodePropertyValue(id, k.prop)
+	}
+	if k.prop != "" && k.col < len(row) {
+		if m, isMap := row[k.col].(expr.MapValue); isMap { // a row of a batch: UNWIND $rows AS r … r.key
+			v, ok = m[k.prop]
+			return v, ok && v != nil, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// readUnboxed returns the key of row as an [exec.BuildKeyFn] does. ok is that of read.
+func (k *nodeKey) readUnboxed(row exec.Row) (i int64, v expr.Value, ok bool, err error) {
+	id, isNode := k.node(row)
+	if !isNode {
+		v, ok, err = k.read(row)
+		return 0, v, ok, err
+	}
+	rd := k.reads.reader(k.ps)
+	sv, found, _, err := rd.nodePropertyScalar(id, k.prop)
+	if err != nil || !found {
+		return 0, nil, false, err
+	}
+	if n, isInt := sv.Int64(); isInt {
+		return n, nil, true, nil
+	}
+	if v, known := scalarToExpr(sv); known {
+		return 0, v, true, nil
+	}
+	v, ok, err = rd.nodePropertyValue(id, k.prop)
+	return 0, v, ok, err
+}
+
 // tryBuildHashJoin attempts to build an [exec.HashJoin] for a Selection over a
 // plain Apply. It returns (op, true, nil) when the structural trigger and all
 // guards hold and the operator was built; (nil, false, nil) when the pattern is
@@ -141,17 +222,20 @@ func tryBuildHashJoin(
 		return nil, false, nil
 	}
 
-	outerVars := collectPlanVars(apply.Outer)
-	innerVars := collectPlanVars(apply.Inner)
-	if len(outerVars) == 0 || len(innerVars) == 0 {
-		return nil, false, nil
-	}
-
 	// Decompose the predicate into top-level AND conjuncts and find an
 	// equi-join conjunct that straddles the two arms.
 	conjuncts := splitConjuncts(sel.PredicateExpr)
-	keyIdx, key := findEquiJoinKey(conjuncts, outerVars, innerVars)
+	keyIdx, key := bopts.joinKey(conjuncts, apply)
 	if keyIdx < 0 {
+		return nil, false, nil
+	}
+	// The inner arm of a plan whose outer arm writes must read only after every
+	// outer write: the translator places an Eager over such an outer arm (rmp
+	// #3732), and the nested loop re-initialises the inner arm per outer row,
+	// after that Eager has drained. The hash join initialises its build (inner)
+	// arm BEFORE its probe (outer) arm, so the build arm could snapshot the
+	// graph before the outer writes ran.
+	if bopts.outerArmWrites(apply) {
 		return nil, false, nil
 	}
 
@@ -175,23 +259,24 @@ func tryBuildHashJoin(
 	if err != nil {
 		return nil, false, err
 	}
-	outerWidth := schemaWidth(schema)
-	// Snapshot the probe-side schema (outer columns only) for the probe key fn.
-	probeSchema := copySchema(schema)
+	outerWidth := bopts.columns(schema)
+	innerKeyExpr := key.innerKey
+	outerKeyExpr := key.outerKey
+	// Each key is evaluated on the rows of its own arm, so its plan is made while
+	// the scope facts are those of that arm: the outer facts before beginArm, the
+	// inner ones before endArm moves them behind the outer columns. Both layouts are
+	// frozen at plan-build time (#2645) and only read afterwards, so both are safe to
+	// share across the join's parallel workers. Only the names each key can read are
+	// bound, each whole (rmp #3326, [nodeRefsUse]).
+	probeKeySchema := newRowSchema(columnsFor(schema, outerKeyExpr))
+	probeKeyPlan := newRefsRowBindPlan(nil, probeKeySchema, bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
+	probeProp := nodeKeyOf(outerKeyExpr, schema, bopts, g)
 
 	// Build the inner (build) arm with a fresh schema, then merge with the
 	// outer offset — identical bookkeeping to the *ir.Apply case in
 	// buildOperator (including the bopts metadata column shifts).
 	innerSchema := map[string]int{}
-	var preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys map[string]struct{}
-	var preTripletLen int
-	if bopts != nil {
-		preEdgeKeys = setSnap(bopts.edgeVarMeta)
-		prePathChainKeys = setSnap(bopts.pathVarChain)
-		prePathMetaKeys = setSnap(bopts.pathVarMeta)
-		preVLEKeys = setSnap(bopts.vleRelMeta)
-		preTripletLen = len(bopts.expandTripletSeq)
-	}
+	outerFacts := bopts.beginArm()
 	// Note: a plain (uncorrelated) Apply's inner ir.Argument leaf is never seeded
 	// with outer data — it emits a single empty row per Init (Cartesian). The
 	// inner build allocates its own fresh exec.Argument for that leaf, so the
@@ -200,34 +285,26 @@ func tryBuildHashJoin(
 	if err != nil {
 		return nil, false, err
 	}
-	// Resolve the arm's plans before the rebase below (see rowbind.go).
-	bopts.flushBindPlans()
+	innerWidth := bopts.columns(innerSchema)
+	buildKeySchema := newRowSchema(columnsFor(innerSchema, innerKeyExpr))
+	buildKeyPlan := newRefsRowBindPlan(nil, buildKeySchema, bopts, g, nodeRefsUseFor(bopts, innerKeyExpr))
+	buildProp := nodeKeyOf(innerKeyExpr, innerSchema, bopts, g)
+	bopts.endArm(outerFacts, outerWidth)
 	for k, v := range innerSchema {
 		schema[k] = v + outerWidth
 	}
-	shiftApplyMetaColumns(bopts, outerWidth, preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys, preTripletLen)
-
-	// The build-side (inner) key function evaluates innerKey against an
-	// inner-only row using the fresh inner schema (0-based, exactly the row
-	// shape the build operator emits before the join combines arms). The
-	// probe-side (outer) key function uses the outer schema.
-	// Freeze both key layouts at plan-build time (#2645): each key fn below runs
-	// once per row, and a rowSchema is written once here and only ever read
-	// afterwards, so both are safe to share across the join's parallel workers.
-	buildKeySchema := newRowSchema(copySchema(innerSchema))
-	probeKeySchema := newRowSchema(probeSchema)
-	innerKeyExpr := key.innerKey
-	outerKeyExpr := key.outerKey
-
-	// Only the names each key can read, each whole (rmp #3326, [nodeRefsUse]).
-	buildKeyPlan := newRefsRowBindPlan(nil, buildKeySchema, bopts, g, nodeRefsUseFor(bopts, innerKeyExpr))
-	probeKeyPlan := newRefsRowBindPlan(nil, probeKeySchema, bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
 
 	buildFn := func(row exec.Row) (expr.Value, error) {
+		if v, ok, err := buildProp.read(row); ok || err != nil {
+			return v, err
+		}
 		rc := buildRowCtx(row, buildKeyPlan)
 		return evalRow(bopts, innerKeyExpr, rc, params, reg)
 	}
 	probeFn := func(row exec.Row) (expr.Value, error) {
+		if v, ok, err := probeProp.read(row); ok || err != nil {
+			return v, err
+		}
 		rc := buildRowCtx(row, probeKeyPlan)
 		return evalRow(bopts, outerKeyExpr, rc, params, reg)
 	}
@@ -254,8 +331,25 @@ func tryBuildHashJoin(
 		op = chj.WithByteBudget(hjMB, hjEst)
 		hashJoinColumnarBuildCount.Add(1)
 	} else {
+		if _, _, bare := scanLeafNodeVar(apply.Inner); !bare {
+			buildRows = 0 // a bound, and the filter or expansion above the scan can keep far fewer or make more
+		}
 		op = exec.NewHashJoin(innerOp, outerOp, buildFn, probeFn, hashJoinBuildOnLeft).
+			WithBuildSide(min(buildRows, hashJoinMaxPresize), func(row exec.Row) (int64, expr.Value, error) {
+				if i, v, ok, err := buildProp.readUnboxed(row); ok || err != nil {
+					return i, v, err
+				}
+				v, err := buildFn(row)
+				if v == nil {
+					v = expr.Null
+				}
+				return 0, v, err
+			}).
 			WithByteBudget(hjMB, hjEst)
+	}
+
+	if op, err = applyRelDisjoint(op, apply, schema, bopts); err != nil {
+		return nil, false, err
 	}
 
 	// Re-apply every residual conjunct (all but the chosen key) as a Filter on
@@ -268,9 +362,9 @@ func tryBuildHashJoin(
 		residual = append(residual, c)
 	}
 	if len(residual) > 0 {
-		combinedSchema := copySchema(schema)
-		op = buildResidualFilter(op, residual, combinedSchema, g, params, reg, bopts)
+		op = buildResidualFilter(op, residual, columnsForAll(schema, residual, nil), g, params, reg, bopts)
 	}
+	bopts.noteWidth(sel, schema, outerWidth+innerWidth)
 	hashJoinBuildCount.Add(1)
 	return op, true, nil
 }
@@ -297,12 +391,69 @@ func buildResidualFilter(
 			}
 			// Three-valued AND: any non-true conjunct drops the row. Mirrors a
 			// chain of Selection operators (each Filter keeps only truthy rows).
-			if !expr.IsTruthy(v) {
-				return expr.BoolValue(false), nil
+			if holds, err := expr.Holds(v); err != nil || !holds {
+				return expr.BoolValue(false), err
 			}
 		}
 		return expr.BoolValue(true), nil
 	})
+}
+
+// joinKey is [findEquiJoinKey] over the variables the two arms of apply bind. Which
+// conjunct is the key depends only on the variables the equalities mention, so only
+// those are looked up in the arms, through the build's [planIndex]; a predicate with
+// no equality reads neither arm.
+func (b *buildOpts) joinKey(conjuncts []ast.Expression, apply *ir.Apply) (int, equiJoinKey) {
+	var outer, inner map[string]struct{}
+	for _, c := range conjuncts {
+		if bin, ok := c.(*ast.BinaryOp); !ok || bin.Operator != "=" {
+			continue
+		}
+		x, span := b.indexOf(apply)
+		for n := range ast.Walk(c) {
+			v, ok := n.(*ast.Variable)
+			if !ok {
+				continue
+			}
+			if spanHas(x.binds[v.Name], span.lo, span.mid) {
+				outer = addFact(outer, v.Name)
+			}
+			if spanHas(x.binds[v.Name], span.mid, span.hi) {
+				inner = addFact(inner, v.Name)
+			}
+		}
+	}
+	if len(outer) == 0 || len(inner) == 0 {
+		return -1, equiJoinKey{}
+	}
+	return findEquiJoinKey(conjuncts, outer, inner)
+}
+
+// outerArmWrites reports whether the outer arm of apply holds an updating operator,
+// as [ir.ContainsWrite] does.
+func (b *buildOpts) outerArmWrites(apply *ir.Apply) bool {
+	x, span := b.indexOf(apply)
+	return spanHas(x.writes, span.lo, span.mid)
+}
+
+// indexOf returns the index that covers apply and the positions of its arms. The
+// build meets a chain of clauses from its last Apply down, so the index made for the
+// first serves the rest; an Apply it does not cover, that of a subquery body or of a
+// rewritten plan, gets an index of its own.
+func (b *buildOpts) indexOf(apply *ir.Apply) (*planIndex, planSpan) {
+	if b.planIndex != nil {
+		if span, ok := b.planIndex.arms[apply]; ok {
+			return b.planIndex, span
+		}
+	}
+	b.planIndex = newPlanIndex(apply)
+	return b.planIndex, b.planIndex.arms[apply]
+}
+
+// spanHas reports whether an ascending list of positions has one in [lo, hi).
+func spanHas(positions []int32, lo, hi int32) bool {
+	i, _ := slices.BinarySearch(positions, lo)
+	return i < len(positions) && positions[i] < hi
 }
 
 // splitConjuncts flattens a top-level AND tree into its conjuncts. A non-AND
@@ -324,20 +475,13 @@ func splitConjuncts(e ast.Expression) []ast.Expression {
 // (outerKey evaluated on the outer arm, innerKey on the inner arm), or
 // (-1, equiJoinKey{}) when no such conjunct exists.
 func findEquiJoinKey(conjuncts []ast.Expression, outerVars, innerVars map[string]struct{}) (int, equiJoinKey) {
-	allVars := make(map[string]struct{}, len(outerVars)+len(innerVars))
-	for v := range outerVars {
-		allVars[v] = struct{}{}
-	}
-	for v := range innerVars {
-		allVars[v] = struct{}{}
-	}
 	for i, c := range conjuncts {
 		bin, ok := c.(*ast.BinaryOp)
 		if !ok || bin.Operator != "=" {
 			continue
 		}
-		lOuter, lInner := classifySide(bin.Left, outerVars, innerVars, allVars)
-		rOuter, rInner := classifySide(bin.Right, outerVars, innerVars, allVars)
+		lOuter, lInner := classifySide(bin.Left, outerVars, innerVars)
+		rOuter, rInner := classifySide(bin.Right, outerVars, innerVars)
 		// Require each operand to reference exactly one arm, and the two
 		// operands to reference different arms. An operand that references both
 		// arms (or neither, or an unknown variable) disqualifies this conjunct.
@@ -351,15 +495,18 @@ func findEquiJoinKey(conjuncts []ast.Expression, outerVars, innerVars map[string
 	return -1, equiJoinKey{}
 }
 
-// classifySide reports whether expression e references any outer variable and
-// whether it references any inner variable. An expression that touches a
-// variable in neither set (e.g. a literal, a parameter, or an unknown name)
-// reports (false, false). It reuses [referencedVars] (the shared AST walker
-// already used for the Cartesian-product connectedness check), passing the
-// union of both arms' variables as the known set so the walk covers property
-// access, function calls, arithmetic, CASE, comprehensions and subscripts.
-func classifySide(e ast.Expression, outerVars, innerVars, allVars map[string]struct{}) (touchesOuter, touchesInner bool) {
-	for _, v := range referencedVars(e, allVars) {
+// classifySide reports whether expression e may read an outer variable and whether
+// it may read an inner variable. An expression that names neither (e.g. a literal
+// or a parameter) reports (false, false). One that holds a pattern or a subquery,
+// or a node the walk does not know, reports (true, true): it names variables that
+// [exprVarRefs] does not see, and a key is evaluated where only the variables of
+// its own arm have a value (rmp #4118).
+func classifySide(e ast.Expression, outerVars, innerVars map[string]struct{}) (touchesOuter, touchesInner bool) {
+	refs := make(map[string]struct{}, 2)
+	if !exprVarRefs(e, refs) {
+		return true, true
+	}
+	for v := range refs {
 		if _, ok := outerVars[v]; ok {
 			touchesOuter = true
 		}
@@ -382,9 +529,11 @@ func collectPlanVars(plan ir.LogicalPlan) map[string]struct{} {
 		if p == nil {
 			return
 		}
-		for _, v := range p.Vars() {
-			if v != "" {
-				out[v] = struct{}{}
+		if !passesVarsOn(p) {
+			for _, v := range p.Vars() {
+				if v != "" {
+					out[v] = struct{}{}
+				}
 			}
 		}
 		for _, c := range p.Children() {
@@ -395,6 +544,18 @@ func collectPlanVars(plan ir.LogicalPlan) map[string]struct{} {
 	return out
 }
 
+// passesVarsOn reports whether every variable p.Vars returns is one a child of p
+// reports. Vars of such an operator descends the plan, so a walk that visits the
+// children anyway must not call it at every level.
+func passesVarsOn(p ir.LogicalPlan) bool {
+	switch p.(type) {
+	case *ir.Apply, *ir.CorrelatedApply, *ir.OptionalApply, *ir.SemiApply, *ir.AntiSemiApply, *ir.Foreach, *ir.MergeActions,
+		*ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct, *ir.Eager, *ir.EntityCheck, *ir.Union, *ir.UnionAll:
+		return true
+	}
+	return false
+}
+
 // estimateLeadingScanRows returns the cardinality of the leading scan of an arm
 // for a decision that only CHOOSES a plan, descending the leftmost child chain
 // to the leaf scan. For a NodeByLabelScan it is [labelCardinalityEstimate]'s
@@ -403,8 +564,7 @@ func collectPlanVars(plan ir.LogicalPlan) map[string]struct{} {
 // leaf shape (index seek, expand-only subtree, …). The leading scan is itself an
 // UPPER bound on the rows the arm builds — subsequent Expands and Selections only
 // reduce the count — so an upper bound on it is equally safe for the hash join's
-// size floor and the index nested-loop join's cost comparison. A decision whose
-// correctness rests on the number uses [exactLeadingScanRows].
+// size floor.
 func estimateLeadingScanRows(arm ir.LogicalPlan, labelSrc labelResolverIface) (int, bool) {
 	p := arm
 	for p != nil {
@@ -432,9 +592,8 @@ func estimateLeadingScanRows(arm ir.LogicalPlan, labelSrc labelResolverIface) (i
 	return 0, false
 }
 
-// exactLeadingScanRows is [estimateLeadingScanRows] with the EXACT label count,
-// for a decision whose correctness rests on it — the index nested-loop join's
-// coverage proof ([numericIndexCoversScan]). The count is resolved through
+// exactLeadingScanRows is [estimateLeadingScanRows] with the EXACT label count, which the
+// index nested-loop join compares its seeks with. The count is resolved through
 // [labelExactRows] under ctx, so a statement cancelled while it is computed gets
 // ctx's error rather than waiting for the MVCC correction (rmp #3010).
 func exactLeadingScanRows(ctx context.Context, arm ir.LogicalPlan, labelSrc labelResolverIface) (int, bool, error) {

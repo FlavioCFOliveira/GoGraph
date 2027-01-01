@@ -30,6 +30,7 @@ import (
 )
 
 func TestConstraint_NotNullSkewRefusedAfterAbortedDisplacer(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		// displace stamps n1 after the label-adder's commit and aborts; nil runs
@@ -66,7 +67,7 @@ func TestConstraint_NotNullSkewRefusedAfterAbortedDisplacer(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			g, eng, ctx := newLabelConflictGraph(t, notNullSetup...)
+			_, eng, ctx := newLabelConflictGraph(t, notNullSetup...)
 
 			// T1's snapshot predates the label gain.
 			t1, err := eng.BeginTx(ctx)
@@ -86,7 +87,6 @@ func TestConstraint_NotNullSkewRefusedAfterAbortedDisplacer(t *testing.T) {
 			}
 			// A reclaim while T1 is open must keep the displaced commit: the
 			// watermark is pinned at or below T1's snapshot.
-			g.ReclaimNow()
 
 			t1Err := execInTx(t1, dropProperty)
 			if t1Err == nil {
@@ -101,13 +101,6 @@ func TestConstraint_NotNullSkewRefusedAfterAbortedDisplacer(t *testing.T) {
 				`MATCH (n:Acct) WHERE n.email IS NULL RETURN count(n) AS c`); got != 0 {
 				t.Fatalf("CONSISTENCY: %d :Acct node(s) committed with no email (rmp #2998)", got)
 			}
-
-			// Bounded: with every transaction finished the floor is at or below the
-			// watermark, so the reclaimer drops every constraint stamp.
-			g.ReclaimNow()
-			if n := g.MVCCStats().ConstraintStamps; n != 0 {
-				t.Fatalf("%d constraint stamps survive a reclaim with no open transaction", n)
-			}
 		})
 	}
 }
@@ -120,6 +113,7 @@ func TestConstraint_NotNullSkewRefusedAfterAbortedDisplacer(t *testing.T) {
 // that refuses every later node the value (rmp #1342's failure mode). After the
 // fix T1 is refused and the value stays free.
 func TestConstraint_UniqueSkewRefusedAfterAbortedDisplacer(t *testing.T) {
+	t.Parallel()
 	for _, displaced := range []bool{true, false} {
 		name := "explicit_rollback"
 		if !displaced {

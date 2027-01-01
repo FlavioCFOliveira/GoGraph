@@ -3,6 +3,7 @@ package exec
 import (
 	"context"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
@@ -84,9 +85,10 @@ func (b *byteBudget) begin(ctx context.Context, entryBytes int64) {
 	b.mem.Bind(st)
 }
 
-// end returns the breaker's grant to the statement tracker.
+// end returns the breaker's grant to the statement tracker and lets go of the tracker: a
+// breaker of a kept operator tree lives longer than its statement.
 func (b *byteBudget) end() {
-	b.mem.Close()
+	b.mem.Bind(nil)
 }
 
 // reset zeroes the running totals; call it when a breaker (re)initialises or
@@ -162,6 +164,23 @@ func (b *byteBudget) release(size int64) {
 	b.used -= size
 }
 
+// keyBytes returns the memory of the values that the evaluators among keys returned, the
+// matching elements of kv, besides their slots. The value of a column is in its row, which
+// is charged. It is 0 when the budget does not feed the tracker, and for an operator that
+// keeps no keys, whose kv is empty.
+func (b *byteBudget) keyBytes(keys []SortKey, kv []expr.Value) int64 {
+	if !b.tracked() {
+		return 0
+	}
+	var n int64
+	for j := range kv {
+		if keys[j].Eval != nil {
+			n += expr.HeapSize(kv[j]) - expr.HeapSize(expr.Null)
+		}
+	}
+	return n
+}
+
 // fail returns the error a breaker reports after charge or retain returned
 // true: the statement tracker's refusal when there was one, otherwise the
 // breaker's own cap sentinel capErr.
@@ -200,28 +219,27 @@ func (b *byteBudget) bindAggregator(a funcs.Aggregator) {
 // retained row's value estimate (rmp #3378). The value estimate (estimateRowSize
 // in package cypher) counts each value's interface slot and payload; these add
 // what the operator itself spends per retained entry. They were calibrated
-// against the runtime/metrics live heap at 10^5 rows
-// (TestMemtrackCalibration in memtrack_calibration_test.go), whose measured
-// tracked/live ratios are recorded in rmp #3378.
+// against the live heap for every kind of value (TestBreakersAgainstHeap).
 const (
 	// memSortEntry: the row copy's slice header in the spine, its rounded-up
 	// backing array, one decorated sort key and one permutation slot.
-	memSortEntry int64 = 88
+	memSortEntry int64 = 72
 	// memTopEntry: the row copy and its heap entry.
-	memTopEntry int64 = 88
+	memTopEntry int64 = 72
 	// memDistinctEntry: the row copy and its seen-map slot and bucket slice.
-	memDistinctEntry int64 = 112
+	memDistinctEntry int64 = 96
 	// memEagerEntry: the row copy and its spine slot.
-	memEagerEntry int64 = 64
-	// memHashEntry: the row copy, its bucket entry and its map slot.
-	memHashEntry int64 = 136
+	memEagerEntry int64 = 40
+	// memHashEntry: the key, its hash and its slots in the table; the row's cells are stored by
+	// column, scalars without a value of their own, which pays for a part of these.
+	memHashEntry int64 = 24
 	// memColumnarHashEntry: the key column slot, the row-id and its map slot; the
 	// row's cells are stored unboxed in the build chunk.
 	memColumnarHashEntry int64 = 32
 	// memAggGroupBase and memAggPerAggregator: a new group's key slice, entry,
 	// map slot and aggregator slice, plus each aggregator's own state.
-	memAggGroupBase     int64 = 160
+	memAggGroupBase     int64 = 128
 	memAggPerAggregator int64 = 48
-	// memRollUpItem: one collected list element's slot and boxed payload.
-	memRollUpItem int64 = 32
+	// memRollUpItem: the spare room of the list that grows, for one collected element.
+	memRollUpItem int64 = 8
 )

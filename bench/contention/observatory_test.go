@@ -307,7 +307,7 @@ func TestObserveNegativeControl(t *testing.T) {
 }
 
 // stabilityWorkload and stabilityLevel are the real module workload and
-// concurrency level the reproducibility criterion and its short-layer
+// concurrency level the reproducibility criterion and its single-observation
 // non-vacuity check observe.
 const (
 	stabilityWorkload = "cypher-write-mem"
@@ -317,13 +317,20 @@ const (
 	minModuleSites = 3
 )
 
-// TestObserveAttributesModuleSites is the short-layer half of the
+// TestObserveAttributesModuleSites is the single-observation half of the
 // reproducibility criterion: ONE fresh-process observation of a real module
-// workload must attribute at least minModuleSites GoGraph lock sites. Without
-// it, an instrument that had stopped attributing module frames at all (a
-// profile that no longer carries them, or a moduleSites that no longer parses
-// pprof's output) would only be caught in the soak layer.
+// workload must attribute at least minModuleSites GoGraph lock sites, so an
+// instrument that had stopped attributing module frames (a profile that no
+// longer carries them, or a moduleSites that no longer parses pprof's output)
+// is caught before the two-observation comparison.
+//
+// Layer: soak (testlayers.RequireSoak). Its one observation window costs 65–72 s
+// under -race (task 3702), more than the short layer's whole 60 s package
+// budget. The short layer still checks the observation pipeline end to end on
+// the control fixtures (TestObserveSeesKnownContention and
+// TestObserveNegativeControl parse a mutex profile from a fresh child).
 func TestObserveAttributesModuleSites(t *testing.T) {
+	testlayers.RequireSoak(t)
 	sites := moduleSites(t, runObservation(t, stabilityWorkload, stabilityLevel))
 	if len(sites) < minModuleSites {
 		t.Fatalf("one observation of %s at level %d attributed %d module lock sites, want >= %d: %v",
@@ -424,10 +431,29 @@ func rankDisagreements(first, second []rankedSite, n int) []string {
 	return out
 }
 
+// quietRaceExit sets GORACE for the rest of t so every child the test spawns
+// (subproc passes the parent's environment) exits without the race runtime's
+// default one-second sleep at exit (atexit_sleep_ms=1000), which a passing
+// -race child otherwise always pays. Race reports are unaffected. An existing
+// GORACE is kept and extended. The caller must not run in parallel.
+func quietRaceExit(t *testing.T) {
+	t.Helper()
+	const opt = "atexit_sleep_ms=0"
+	v := strings.TrimSpace(os.Getenv("GORACE"))
+	if strings.Contains(v, opt) {
+		return
+	}
+	if v != "" {
+		v += " "
+	}
+	t.Setenv("GORACE", v+opt)
+}
+
 // runControl executes one control fixture in a fresh child process and returns
 // the ranking of the mutex profile it produced.
 func runControl(t *testing.T, fixture string, level int) string {
 	t.Helper()
+	quietRaceExit(t)
 	dir := t.TempDir()
 	_, stderr, err := subproc.RunWithTimeout(t, 5*time.Minute, controlMode,
 		fixture, strconv.Itoa(level), dir)
@@ -441,6 +467,7 @@ func runControl(t *testing.T, fixture string, level int) string {
 // fresh child process and returns the ranking of its mutex profile.
 func runObservation(t *testing.T, workload string, level int) string {
 	t.Helper()
+	quietRaceExit(t)
 	dir := t.TempDir()
 	_, stderr, err := subproc.RunWithTimeout(t, 10*time.Minute, childMode,
 		workload, strconv.Itoa(level), string(contention.WindowProbe), dir)

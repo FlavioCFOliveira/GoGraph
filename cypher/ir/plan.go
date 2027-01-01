@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"slices"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -412,12 +413,21 @@ type VarLengthExpand struct {
 	// against the current schema; unresolved names are silently dropped
 	// (the variable is not yet bound).
 	ExcludedRelVars []string
+	// ListVar, when non-empty, is the variable of an earlier clause the pattern names
+	// as this hop's relationships (`WITH [r1, r2] AS rs MATCH (a)-[rs*]->(b)`). The
+	// only path the hop can match is the one its list spells, so the list is walked
+	// and no other path is searched (rmp #3904).
+	ListVar string
 	// MinDepth is the minimum number of hops (inclusive, ≥1).
 	MinDepth int
 	// MaxDepth is the maximum number of hops (inclusive). Zero means unbounded.
 	MaxDepth int
 	// Direction is the traversal direction relative to FromVar.
 	Direction Direction
+	// BindsFrom is set, with ListVar only, when nothing binds FromVar below: the ends
+	// of the list's first relationship are the only nodes the walk can start from, and
+	// this node binds FromVar to them.
+	BindsFrom bool
 }
 
 // NewVarLengthExpand creates a VarLengthExpand operator.
@@ -440,17 +450,20 @@ func NewVarLengthExpand(fromVar, relVar string, relTypes []string, dir Direction
 func (v *VarLengthExpand) Children() []LogicalPlan { return []LogicalPlan{v.Child} }
 
 // Vars implements LogicalPlan.
-func (v *VarLengthExpand) Vars() []string { return []string{v.RelVar, v.ToVar} }
+func (v *VarLengthExpand) Vars() []string {
+	if v.BindsFrom {
+		return []string{v.FromVar, v.RelVar, v.ToVar}
+	}
+	return []string{v.RelVar, v.ToVar}
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 
 // ShortestPath computes the shortest (fewest-hops) path, or — when All is true
 // — every minimum-length path, between two already-bound endpoint node
 // variables. It is the IR node for a named `MATCH p = shortestPath((a)-[*]-(b))`
-// / `allShortestPaths(...)` binding (rmp #1692): the parser's pre-lex normaliser
-// strips the wrapper keyword and stamps the kind onto the inner named
-// [ast.PathPattern] (rmp #1690), and [translator.matchShortestPath] turns the
-// stamped pattern into this node.
+// / `allShortestPaths(...)` binding (rmp #1692), which [translator.matchShortestPath]
+// makes of an [ast.PathPattern] whose Shortest says so.
 //
 // Both endpoints are produced by Child (bound from an outer clause or scanned
 // when unbound). The physical builder lowers this to an
@@ -465,7 +478,7 @@ type ShortestPath struct {
 	FromVar string
 	ToVar   string
 	// PathVar is the named path variable bound to the resulting path. Always
-	// non-empty (the parser only rewrites the named binding form).
+	// non-empty (the semantic analysis refuses one without a name).
 	PathVar string
 	// RelVar is the inner relationship variable name, or empty when the inner
 	// relationship is anonymous. Bound as LIST<RELATIONSHIP> for the path.
@@ -610,6 +623,10 @@ type NamedPath struct {
 	// Chain is the alternating node/rel description of the pattern, in
 	// document order. The first entry has IsLeading=true.
 	Chain []PathChainElement
+	// Reversed says that Child walks the pattern from its last node to its first:
+	// Chain describes that walk, and the path value lists its elements the other
+	// way round, as the pattern is written.
+	Reversed bool
 }
 
 // NewNamedPath constructs a NamedPath operator wrapping child. The chain is
@@ -643,6 +660,14 @@ type Selection struct {
 	Child LogicalPlan
 	// Predicate is the opaque string representation of the filter expression.
 	Predicate string
+	// InSearch says that the predicate is a condition of the search of the
+	// [ShortestPath] directly below, which finds the shortest path that satisfies it.
+	// It is not a filter over the paths found without it (rmp #4104).
+	InSearch bool
+	// BoundNode, when not empty, names a node bound before the clause that an earlier
+	// clause may have deleted. The rows on which it is gone are dropped too; the predicate
+	// says only that it is not null (rmp #4139).
+	BoundNode string
 }
 
 // NewSelection creates a Selection operator with a string-only predicate.
@@ -1031,6 +1056,80 @@ type Apply struct {
 	Outer LogicalPlan
 	// Inner is the correlated (right) subplan.
 	Inner LogicalPlan
+	// Disjoint, when non-nil, names relationship variables of the two arms that
+	// must bind different relationships: the arms are comma-separated paths of
+	// one MATCH, and neither arm sees the other's columns (rmp #3778). Whatever
+	// builds the join must apply it to the combined row.
+	Disjoint *RelDisjoint
+}
+
+// RelDisjoint requires every relationship bound by a variable of Outer to differ
+// from every relationship bound by a variable of Inner. A variable-length
+// variable binds all the relationships of its list; a null binds none.
+//
+// A RelDisjoint is immutable once its plan is built and safe for concurrent
+// reads.
+type RelDisjoint struct {
+	Outer, Inner []string
+}
+
+// unionVars returns the distinct variables of plans, in order. It descends a chain of
+// applies with one set, so that it is linear in the variables: a set for each level of
+// the chain made one call quadratic, and the rendering of a plan cubic (rmp #3985).
+func unionVars(plans ...LogicalPlan) []string {
+	u := varUnion{seen: make(map[string]struct{})}
+	for _, p := range plans {
+		u.addPlan(p)
+	}
+	return u.names
+}
+
+type varUnion struct {
+	seen  map[string]struct{}
+	names []string
+}
+
+func (u *varUnion) add(names ...string) {
+	for _, name := range names {
+		if _, ok := u.seen[name]; !ok {
+			u.seen[name] = struct{}{}
+			u.names = append(u.names, name)
+		}
+	}
+}
+
+// addPlan adds the variables p exposes ([LogicalPlan.Vars]).
+func (u *varUnion) addPlan(p LogicalPlan) {
+	switch n := p.(type) {
+	case *Apply:
+		u.addPlan(n.Outer)
+		u.addPlan(n.Inner)
+	case *CorrelatedApply:
+		u.addPlan(n.Outer)
+		u.addPlan(n.Inner)
+	case *OptionalApply:
+		u.addPlan(n.Outer)
+		u.addPlan(n.Inner)
+	case *RollUpApply:
+		if n.Outer != nil {
+			u.addPlan(n.Outer)
+		}
+		u.add(n.CollectVar)
+	case *Selection:
+		if n.Child != nil {
+			u.addPlan(n.Child)
+		}
+	case *Eager:
+		u.addPlan(n.Child)
+	case *EntityCheck:
+		u.addPlan(n.Child)
+	case *SemiApply:
+		u.addPlan(n.Outer)
+	case *AntiSemiApply:
+		u.addPlan(n.Outer)
+	default:
+		u.add(p.Vars()...)
+	}
 }
 
 // NewApply creates an Apply operator.
@@ -1042,23 +1141,7 @@ func NewApply(outer, inner LogicalPlan) *Apply {
 func (a *Apply) Children() []LogicalPlan { return []LogicalPlan{a.Outer, a.Inner} }
 
 // Vars implements LogicalPlan.
-func (a *Apply) Vars() []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, v := range a.Outer.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	for _, v := range a.Inner.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	return out
-}
+func (a *Apply) Vars() []string { return unionVars(a.Outer, a.Inner) }
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1101,23 +1184,7 @@ func (c *CorrelatedApply) Children() []LogicalPlan { return []LogicalPlan{c.Oute
 
 // Vars implements LogicalPlan. The outer variables come first; inner variables
 // not already present are appended.
-func (c *CorrelatedApply) Vars() []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, v := range c.Outer.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	for _, v := range c.Inner.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	return out
-}
+func (c *CorrelatedApply) Vars() []string { return unionVars(c.Outer, c.Inner) }
 
 // Foreach is the FOREACH updating clause: for each element of a list, bind the
 // loop variable and run the body's updating clauses as side-effects, without
@@ -1196,23 +1263,7 @@ func (o *OptionalApply) Children() []LogicalPlan { return []LogicalPlan{o.Outer,
 
 // Vars implements LogicalPlan. The outer variables come first; inner variables
 // not already present are appended.
-func (o *OptionalApply) Vars() []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for _, v := range o.Outer.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	for _, v := range o.Inner.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	return out
-}
+func (o *OptionalApply) Vars() []string { return unionVars(o.Outer, o.Inner) }
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1423,16 +1474,7 @@ func (r *RollUpApply) Vars() []string {
 	if r.Outer == nil {
 		return []string{r.CollectVar}
 	}
-	seen := make(map[string]struct{})
-	var out []string
-	for _, v := range r.Outer.Vars() {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
-		}
-	}
-	out = append(out, r.CollectVar)
-	return out
+	return append(unionVars(r.Outer), r.CollectVar)
 }
 
 // CallSubquery is the CALL { … } inline subquery clause (rmp #2046): for each
@@ -1557,6 +1599,28 @@ func (e *Eager) Children() []LogicalPlan { return []LogicalPlan{e.Child} }
 
 // Vars implements LogicalPlan. Eager does not introduce new variables.
 func (e *Eager) Vars() []string { return e.Child.Vars() }
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+// EntityCheck passes its child's rows on and fails on the first in which a variable
+// that a pattern names as a node or a relationship holds something else. The
+// translator puts it below a clause whose pattern names a variable of unknown kind,
+// such as an UNWIND element: the compiler refuses the ones it knows (TCK Match1
+// [11], Match2 [13]), and no operator above may read a number as the id of an
+// entity. A null passes: it matches nothing, which the pattern decides.
+type EntityCheck struct {
+	// Child is the subplan whose rows are checked.
+	Child LogicalPlan
+	// Nodes, Rels and RelLists are the variables that must hold a node, a
+	// relationship, and a list of relationships (`[rs*]`).
+	Nodes, Rels, RelLists []string
+}
+
+// Children implements LogicalPlan.
+func (c *EntityCheck) Children() []LogicalPlan { return []LogicalPlan{c.Child} }
+
+// Vars implements LogicalPlan. EntityCheck does not introduce new variables.
+func (c *EntityCheck) Vars() []string { return c.Child.Vars() }
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -2075,9 +2139,12 @@ func (d *DetachDelete) Vars() []string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // Merge implements the MERGE clause: it matches the given pattern or creates it
-// if absent. OnCreate and OnMatch hold the update expressions applied under each
-// branch (opaque strings; a dedicated expression IR is introduced later).
+// if absent.
 type Merge struct {
+	// Labels are the labels of the merged node, exactly as the parser read them.
+	// The physical builder uses them; Pattern is display text, in which a label
+	// holding punctuation is ambiguous (rmp #3780).
+	Labels []string
 	// NodePropsAST carries the property-map AST of the first node pattern in
 	// the MERGE pattern, when present. The physical builder consults it to
 	// decide whether the property map contains row-driven expressions (e.g.
@@ -2090,39 +2157,61 @@ type Merge struct {
 	Child LogicalPlan
 	// Pattern is the opaque string representation of the MERGE pattern.
 	Pattern string
-	// OnCreate is the list of update expression strings applied when the pattern
-	// is created (the ON CREATE SET sub-clause).
+	// OnCreate and OnMatch are the items of ON CREATE SET and ON MATCH SET as display
+	// text. The items themselves are plans of their own ([MergeActions]).
 	OnCreate []string
-	// OnMatch is the list of update expression strings applied when the pattern
-	// is matched (the ON MATCH SET sub-clause).
-	OnMatch []string
+	OnMatch  []string
 	// BoundVars lists the variable names that are bound by the MERGE pattern and
 	// made available downstream.
 	BoundVars []string
-	// OnCreateExprs / OnMatchExprs carry the parsed value-expression ASTs of
-	// the ON CREATE / ON MATCH property-set items whose right-hand side is a
-	// non-literal expression (e.g. `ON MATCH SET n.num = n.num + 1`). The
-	// physical builder installs a per-row evaluator for each so the RHS is
-	// evaluated against the matched/created row instead of being dropped as a
-	// literal-parse failure. Literal RHS items are omitted (they use the
-	// opaque-string fast path in [OnCreate]/[OnMatch]).
-	OnCreateExprs []MergeSetExpr
-	OnMatchExprs  []MergeSetExpr
-	// OnCreateSetAll / OnMatchSetAll carry whole-entity ON CREATE / ON MATCH
-	// SET items (`SET n = <expr>` / `SET n += <expr>`) whose target is a node
-	// variable rather than a property. The per-property opaque-string path
-	// drops such keyless items; the physical builder installs a per-row
-	// expression evaluator for each so the whole map/entity value is written
-	// (#2031).
+	// OnCreateExprs, OnMatchExprs, OnCreateSetAll and OnMatchSetAll once held the items.
+	//
+	// Deprecated: the translator leaves them empty, and the engine refuses a plan that
+	// has them. They cannot express every item; see [MergeActions].
+	OnCreateExprs  []MergeSetExpr
+	OnMatchExprs   []MergeSetExpr
 	OnCreateSetAll []MergeSetAll
 	OnMatchSetAll  []MergeSetAll
 }
+
+// MergeActions runs the items of ON CREATE SET and ON MATCH SET. For each row of the
+// MERGE below it, it runs one of two plans over that row: OnCreate when the MERGE created
+// the pattern for the row, OnMatch when it found it. Both are the plans of a SET clause
+// with the same items, so an item means here what it means there (rmp #4082).
+type MergeActions struct {
+	// Merge is the [Merge], [MergePattern] or [MergeRelationship] that gives the rows, or
+	// the [NamedPath] over it.
+	Merge LogicalPlan
+	// OnCreate and OnMatch are the plans of the two branches, nil for a branch without
+	// items. The leaf of each is an [Argument] with the tag of the branch.
+	OnCreate, OnMatch LogicalPlan
+	CreateTag         uint32
+	MatchTag          uint32
+}
+
+// Children implements LogicalPlan: the MERGE, then the branches that have items.
+func (m *MergeActions) Children() []LogicalPlan {
+	out := []LogicalPlan{m.Merge}
+	if m.OnCreate != nil {
+		out = append(out, m.OnCreate)
+	}
+	if m.OnMatch != nil {
+		out = append(out, m.OnMatch)
+	}
+	return out
+}
+
+// Vars implements LogicalPlan. The items bind nothing.
+func (m *MergeActions) Vars() []string { return m.Merge.Vars() }
 
 // MergeSetAll carries a whole-entity ON CREATE / ON MATCH SET item
 // (`SET <TargetVar> = <Value>` / `SET <TargetVar> += <Value>`) on a MERGE. The
 // physical builder installs a per-row evaluator for Value; the exec operator
 // dispatches on the evaluated value's runtime kind (map / node / relationship /
 // null / other). IsReplace selects `=` (true) vs `+=` (false).
+//
+// Deprecated: the engine no longer uses it. It holds only an item whose target is a
+// variable, and whatever filled it skipped the others; see [MergeActions].
 type MergeSetAll struct {
 	Value     ast.Expression
 	TargetVar string
@@ -2143,6 +2232,9 @@ type MergeSetAll struct {
 // TargetVar and Key identify which entity property the item writes (the
 // pattern node, bound endpoint, or relationship variable); Value is the
 // right-hand-side expression evaluated per row.
+//
+// Deprecated: the engine no longer uses it. It holds only an item whose target is
+// `variable.key`, and whatever filled it skipped the others; see [MergeActions].
 type MergeSetExpr struct {
 	Value     ast.Expression
 	TargetVar string
@@ -2158,13 +2250,9 @@ type MergeSetExpr struct {
 // endpoints are bound by an upstream operator (a preceding MATCH or
 // CREATE). The physical builder emits an exec.MergeRelationship that
 // checks for an existing edge between the bound endpoints with the
-// requested type and creates one when absent. ON CREATE / ON MATCH
-// actions targeting the relationship variable are applied to the
-// matched-or-created edge.
+// requested type and creates one when absent.
 //
-// More elaborate MERGE shapes (multi-hop patterns, inline relationship
-// properties, ON-actions on a different variable, re-asserted endpoint
-// predicates) keep using the node-only [Merge] path.
+// Every other pattern with a relationship is a [MergePattern].
 type MergeRelationship struct {
 	// RelPropsAST carries the inline relationship property-map AST when it
 	// contains a non-literal value (a variable reference, property access,
@@ -2194,17 +2282,13 @@ type MergeRelationship struct {
 	// exec operator filters the search by these properties and writes them on
 	// creation.
 	RelProps ast.Expression
-	// OnCreate is the list of (key, value) pairs to set on the
-	// relationship when a new edge is created.
-	OnCreate []KVAction
-	// OnMatch is the list of (key, value) pairs to set on the
-	// relationship when an existing edge is matched.
-	OnMatch []KVAction
-	// OnCreateExprs / OnMatchExprs carry the value-expression ASTs of the
-	// ON CREATE / ON MATCH property-set items whose right-hand side is a
-	// non-literal expression (e.g. `ON MATCH SET r.n = r.n + 1`). See
-	// [MergeSetExpr]; literal RHS items are omitted (handled via the
-	// [KVAction] opaque-string fast path).
+	// OnCreate, OnMatch, OnCreateExprs and OnMatchExprs once held the items of ON CREATE
+	// SET and ON MATCH SET that write the relationship.
+	//
+	// Deprecated: the translator leaves them empty, and the engine refuses a plan that
+	// has them. They cannot express every item; see [MergeActions].
+	OnCreate      []KVAction
+	OnMatch       []KVAction
 	OnCreateExprs []MergeSetExpr
 	OnMatchExprs  []MergeSetExpr
 	// Undirected reports whether the MERGE relationship pattern declares
@@ -2226,6 +2310,9 @@ type MergeRelationship struct {
 // write actions for the map form, so the exec layer clears the edge's existing
 // properties absent from the RHS before applying the writes. The mutate form
 // (`SET <relVar> += {…}`) carries Replace=false and is purely additive.
+//
+// Deprecated: the engine no longer uses it. It holds only a property or an all-literal map
+// of the relationship, and has no form for another item; see [MergeActions].
 type KVAction struct {
 	Key   string
 	Value string // opaque literal string (parsed at physical-build time)
@@ -2253,6 +2340,8 @@ func NewMergeRelationship(srcVar, dstVar, relVar, relType string, child LogicalP
 
 // NewMergeRelationshipWithActions creates a MergeRelationship that also
 // applies the supplied ON CREATE / ON MATCH actions.
+//
+// Deprecated: the engine no longer uses it, and refuses the plan it makes; see [KVAction].
 func NewMergeRelationshipWithActions(srcVar, dstVar, relVar, relType string, onCreate, onMatch []KVAction, child LogicalPlan) *MergeRelationship {
 	oc := make([]KVAction, len(onCreate))
 	copy(oc, onCreate)
@@ -2360,8 +2449,7 @@ type MergePatternHop struct {
 //
 // MergePattern complements [Merge] (a lone node, no relationship) and
 // [MergeRelationship] (a single relationship hop whose endpoints are BOTH
-// already bound and whose ON CREATE/ON MATCH actions target only the
-// relationship — the narrower, more efficient case). The translator
+// already bound — the narrower, more efficient case). The translator
 // (mergeClause in cypher/ir/writes.go) routes a MERGE pattern with at least
 // one relationship hop to whichever of the two IR nodes matches its exact
 // shape, falling back to MergePattern for everything MergeRelationship's
@@ -2373,23 +2461,43 @@ type MergePattern struct {
 	// Hops holds one entry per relationship; Hops[i] connects Nodes[i] to
 	// Nodes[i+1].
 	Hops []MergePatternHop
-	// OnCreate / OnMatch are opaque SET-item strings (the same representation
-	// [Merge] uses), parsed by the physical builder via the shared
-	// parseMergeActions helper into actions addressable by any pattern
-	// variable — any Nodes[i].Var or Hops[i].RelVar, not just one entity.
+	// OnCreate / OnMatch are the SET items as display text, the representation
+	// [Merge] uses.
 	OnCreate []string
 	OnMatch  []string
-	// OnCreateExprs / OnMatchExprs carry the value-expression ASTs of the
-	// ON CREATE / ON MATCH property-set items whose right-hand side is a
-	// non-literal expression. See [MergeSetExpr]; literal RHS items are
-	// omitted (handled via the opaque-string fast path in [OnCreate]/[OnMatch]).
-	OnCreateExprs []MergeSetExpr
-	OnMatchExprs  []MergeSetExpr
-	// OnCreateSetAll / OnMatchSetAll carry whole-entity ON CREATE / ON MATCH
-	// SET items on a chain node variable, which the per-property opaque-string
-	// path drops. See [MergeSetAll] (#2031).
+	// OnCreateExprs, OnMatchExprs, OnCreateSetAll and OnMatchSetAll once held the items.
+	//
+	// Deprecated: the translator leaves them empty, and the engine refuses a plan that
+	// has them. They cannot express every item; see [MergeActions].
+	OnCreateExprs  []MergeSetExpr
+	OnMatchExprs   []MergeSetExpr
 	OnCreateSetAll []MergeSetAll
 	OnMatchSetAll  []MergeSetAll
+
+	// fresh holds the first position of each fresh node of Nodes, by its variable.
+	// [NewMergePattern] makes it; without it [MergePattern.NodesRead] looks through Nodes.
+	fresh map[string]int
+}
+
+// NodesRead returns the positions of the fresh nodes of m whose variables props reads,
+// the first position of a repeated one.
+func (m *MergePattern) NodesRead(props ast.Expression) []int {
+	if props == nil {
+		return nil
+	}
+	var out []int
+	readsName(props, func(name string) bool {
+		i, ok := m.fresh[name]
+		if m.fresh == nil {
+			i = slices.IndexFunc(m.Nodes, func(n MergePatternEndpoint) bool { return !n.Bound && n.Var == name })
+			ok = i >= 0
+		}
+		if ok && !slices.Contains(out, i) {
+			out = append(out, i)
+		}
+		return false
+	})
+	return out
 }
 
 // NewMergePattern creates a MergePattern operator for the chain described by
@@ -2403,8 +2511,14 @@ func NewMergePattern(nodes []MergePatternEndpoint, hops []MergePatternHop, onCre
 	copy(oc, onCreate)
 	om := make([]string, len(onMatch))
 	copy(om, onMatch)
+	fresh := make(map[string]int, len(ns))
+	for i := range ns {
+		if _, dup := fresh[ns[i].Var]; !dup && !ns[i].Bound {
+			fresh[ns[i].Var] = i
+		}
+	}
 	return &MergePattern{
-		Nodes: ns, Hops: hs,
+		Nodes: ns, Hops: hs, fresh: fresh,
 		OnCreate: oc, OnMatch: om,
 		Child: child,
 	}
@@ -2446,9 +2560,13 @@ type ProcedureCall struct {
 	// Namespace is the optional namespace path of the procedure
 	// (e.g. ["apoc", "algo"] for apoc.algo.dijkstra).
 	Namespace []string
-	// Arguments is the list of opaque string representations of the call
-	// argument expressions.
+	// Arguments holds the text of the argument expressions, which is what a plan
+	// shows.
 	Arguments []string
+	// ArgExprs holds the argument expressions, parallel to Arguments. It is what
+	// the executor evaluates. The translator sets it; it is nil on a node built from
+	// text alone, whose arguments can only be variables and literals.
+	ArgExprs []ast.Expression
 	// YieldVars is the ordered list of variable names produced by the YIELD
 	// clause. An empty slice means YIELD * (all output columns).
 	YieldVars []string

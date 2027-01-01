@@ -1,5 +1,5 @@
-# Durability family (rmp #3252): commits, checkpoint folds, snapshot write and
-# read, and the reopen check after a checkpoint truncated the WAL. CPU and
+# Durability family (rmp #3252, paged engine #3484): commits, fuzzy
+# checkpoints, and the reopen check after a checkpoint truncated the WAL. CPU and
 # allocation script: fsync latency off. RAM-drive medium: no production
 # durability or fsync conclusion.
 seed = 20261207
@@ -12,7 +12,6 @@ fsync.latency = false
   { "Load" TxCommit(ops: 16) } : 200
   Checkpoint
   { "Tail" TxCommit(ops: 16) } : 100
-  { "Snapshot" StoreSnapshotWrite StoreSnapshotRead } : 3
   Checkpoint
   StoreOpen
   DiskUsage

@@ -9,7 +9,7 @@ import (
 // returns for it. ok is false for null and for every kind toString() does not
 // accept (list, map, node, relationship, path, point); the caller decides what
 // that means for it: toString() returns null or a type error, and STRING + v
-// returns null.
+// returns null for null and an error for the rest.
 //
 // It is the single conversion shared by toString() (cypher/funcs) and the
 // STRING + non-STRING concatenation in [evalArith] (rmp #3365), so toString(v)
@@ -50,11 +50,14 @@ func ToStringValue(v Value) (s StringValue, ok bool) {
 // integer-valued finite float keeps an explicit ".0" suffix ("1.0", not "1"),
 // matching openCypher/Neo4j (toString(1.0)='1.0') and the engine's own TCK
 // comparison formatter. Non-integer floats and NaN/±Inf use the shortest
-// fixed-point form (#1764). The 1e21 ceiling avoids emitting an astronomically
-// long fixed-point digit string for huge magnitudes.
+// fixed-point form (#1764), whatever the magnitude (rmp #4110).
 func formatFloat(f float64) string {
-	if !math.IsInf(f, 0) && !math.IsNaN(f) && f == math.Trunc(f) && math.Abs(f) < 1e21 {
-		return strconv.FormatFloat(f, 'f', 1, 64)
+	if !math.IsInf(f, 0) && !math.IsNaN(f) && f == math.Trunc(f) {
+		if math.Abs(f) < 1e21 {
+			return strconv.FormatFloat(f, 'f', 1, 64)
+		}
+		// The shortest digits that name f, filled with zeros, not all of its digits.
+		return strconv.FormatFloat(f, 'f', -1, 64) + ".0"
 	}
 	return strconv.FormatFloat(f, 'f', -1, 64)
 }

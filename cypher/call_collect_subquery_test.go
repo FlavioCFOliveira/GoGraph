@@ -16,8 +16,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // subqueryFixture builds three people and three dogs:
@@ -27,7 +26,7 @@ import (
 // C has no dog.
 func subqueryFixture(t *testing.T) *cypher.Engine {
 	t.Helper()
-	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	runSetup(t, eng, `CREATE (a:Person {name: 'A'}), (b:Person {name: 'B'}), (:Person {name: 'C'}),
 		(a)-[:HAS_DOG]->(:Dog {name: 'Rex'}), (a)-[:HAS_DOG]->(:Dog {name: 'Ace'}),
 		(b)-[:HAS_DOG]->(:Dog)`)

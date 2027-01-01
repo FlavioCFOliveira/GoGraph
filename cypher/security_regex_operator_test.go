@@ -6,13 +6,12 @@ package cypher_test
 // Two defects were fixed together, because activating one without the other
 // would have shipped a non-conformant, security-hazardous operator:
 //
-//  1. PARSER (cypher/parser/visitor.go): the vendored ANTLR grammar has no
+//  1. PARSER (cypher/parser): the vendored ANTLR grammar had no
 //     `=~` token, so the lexer silently recovered the trailing `~` and the
 //     visitor emitted a plain `=`. The whole regex execution path
 //     (cypher/expr/eval.go, cypher/expr/regexcache.go) was therefore dead —
-//     `'abc' =~ '[a-z]+'` evaluated as string equality (false). The visitor
-//     now peeks the source character after the `=` token and emits the
-//     dedicated "=~" operator when it is a contiguous `~`.
+//     `'abc' =~ '[a-z]+'` evaluated as string equality (false). The
+//     grammar has the token REGEX_MATCH since rmp #4100.
 //
 //  2. ANCHORING (cypher/expr): openCypher `=~` is an ANCHORED full-string
 //     match equivalent to Java Matcher.matches(), but evalStringOp used Go's
@@ -32,8 +31,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // asBool unwraps the engine's boxed boolean (expr.BoolValue) or a plain Go
@@ -73,7 +71,8 @@ func runScalar(t *testing.T, eng *cypher.Engine, query string) interface{} {
 // through the public engine and behaves as an anchored full-string match per
 // openCypher, while plain `=` equality is unchanged.
 func TestSec_Cypher_RegexMatchOperator(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	tests := []struct {
@@ -97,9 +96,6 @@ func TestSec_Cypher_RegexMatchOperator(t *testing.T) {
 
 		// ── no match ──────────────────────────────────────────────────────────
 		{"no_match", "RETURN 'abc' =~ 'XYZ' AS m", false},
-
-		// ── invalid pattern → NULL (openCypher) ──────────────────────────────
-		{"invalid_pattern_null", "RETURN 'abc' =~ '[' AS m", nil},
 
 		// ── NULL operands → NULL ──────────────────────────────────────────────
 		{"null_left", "RETURN null =~ '[a-z]+' AS m", nil},

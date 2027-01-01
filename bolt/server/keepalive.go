@@ -55,9 +55,8 @@ func (s *Server) configureKeepAlive(conn net.Conn) {
 	}); err != nil {
 		// RemoteAddr().String() allocates, so it is formatted only on this
 		// branch rather than on every accepted connection.
-		s.log.Warn("bolt: could not enable TCP keep-alive on accepted connection; a peer that vanishes will be detected only by the platform default, or not at all",
+		s.events.write(recordKeepAlive, slog.LevelWarn, "bolt: could not enable TCP keep-alive on accepted connection; a peer that vanishes will be detected only by the platform default, or not at all", err,
 			slog.String("remote", conn.RemoteAddr().String()),
-			slog.String("err", err.Error()),
 			slog.Duration("idle", DefaultKeepAliveIdle),
 			slog.Duration("interval", DefaultKeepAliveInterval),
 			slog.Int("count", DefaultKeepAliveCount))

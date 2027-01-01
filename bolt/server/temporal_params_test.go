@@ -16,6 +16,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // temporalSamples covers every temporal kind, a fixed and a named zone, years
@@ -99,11 +100,32 @@ func TestTemporalFromStruct_RefusesMalformed(t *testing.T) {
 		{"local date-time: nano out of range", packstream.Struct{Tag: tagLocalDateTime, Fields: []packstream.Value{int64(0), int64(1_000_000_000)}}},
 		{"date-time: two fields", packstream.Struct{Tag: tagDateTimeUTC, Fields: []packstream.Value{int64(0), int64(0)}}},
 		{"date-time: unknown zone", packstream.Struct{Tag: tagDateTimeZoneIDUTC, Fields: []packstream.Value{int64(0), int64(0), "Nowhere/Atlantis"}}},
+		{"date-time: EST, no name of Neo4j", packstream.Struct{Tag: tagDateTimeZoneIDUTC, Fields: []packstream.Value{int64(0), int64(0), "EST"}}},
+		{"date-time: the zone of the host", packstream.Struct{Tag: tagDateTimeZoneIDLeg, Fields: []packstream.Value{int64(0), int64(0), "Local"}}},
 		{"date-time: zone not a string", packstream.Struct{Tag: tagDateTimeZoneIDLeg, Fields: []packstream.Value{int64(0), int64(0), int64(1)}}},
 		{"duration: nanos out of range", packstream.Struct{Tag: tagDuration, Fields: []packstream.Value{int64(0), int64(0), int64(0), int64(1_000_000_000)}}},
 	} {
 		if got, ok := temporalFromStruct(tc.s); ok {
 			t.Errorf("%s: decoded to %v, want it left undecoded", tc.name, got)
+		}
+	}
+}
+
+// TestTemporalFromStruct_ClockChange decodes a legacy wall clock that the zone skips or
+// repeats: it moves past the gap, and takes the first offset (rmp #3921).
+func TestTemporalFromStruct_ClockChange(t *testing.T) {
+	testfw.Begin(t)
+	for _, tc := range []struct{ wall, want string }{
+		{"2020-03-08T02:30:00", "2020-03-08T03:30-04:00[America/New_York]"},
+		{"2020-11-01T01:30:00", "2020-11-01T01:30-04:00[America/New_York]"},
+	} {
+		w, err := time.Parse("2006-01-02T15:04:05", tc.wall)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := temporalFromStruct(packstream.Struct{Tag: tagDateTimeZoneIDLeg, Fields: []packstream.Value{w.Unix(), int64(0), "America/New_York"}})
+		if !ok || got.String() != tc.want {
+			t.Errorf("%s: decoded to %v, %v, want %s", tc.wall, got, ok, tc.want)
 		}
 	}
 }

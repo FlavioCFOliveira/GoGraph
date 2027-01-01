@@ -141,10 +141,6 @@ func TestEquivalentHash_ConsistencyInvariant(t *testing.T) {
 		{"-1 / -1.0", expr.IntegerValue(-1), expr.FloatValue(-1.0)},
 		{"2^53 / 2^53.0", expr.IntegerValue(twoPow53), expr.FloatValue(twoPow53f)},
 		{"MinInt64 / -2^63.0", expr.IntegerValue(math.MinInt64), expr.FloatValue(math.MinInt64)},
-		// Node/relationship identity against an Integer carrying the raw ID also
-		// routes through the shared float64-image bucket.
-		{"node#7 / int 7", expr.NodeValue{ID: 7}, expr.IntegerValue(7)},
-		{"rel#7 / int 7", expr.RelationshipValue{ID: 7}, expr.IntegerValue(7)},
 	}
 	for _, p := range equalPairs {
 		// Precondition: the pair really is equivalent.

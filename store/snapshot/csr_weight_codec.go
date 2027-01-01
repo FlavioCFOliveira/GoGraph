@@ -60,7 +60,7 @@ package snapshot
 //	[payload]   offsets[nEdges] bytes
 //
 // offsets[k]..offsets[k+1] is the encoded payload of edge k, so weights are
-// randomly addressable by slot. That matters: [ApplyCSRToGraph] SKIPS edge
+// randomly addressable by slot. That matters: the deleted ApplyCSRToGraph SKIPS edge
 // slots whose endpoints the mapper cannot resolve, so it does not visit every k
 // in order and a purely sequential, self-delimiting concatenation would
 // desynchronise against it.
@@ -79,7 +79,7 @@ package snapshot
 // An OLD reader meeting a NEW file fails LOUDLY, and does so deterministically
 // rather than by luck. [weightSizeCodec] is 0xFF; [csrWeightSize] only ever
 // returned 0, 1, 2, 4 or 8, so no legitimate historical file carries it. An old
-// binary reaches ApplyCSRToGraph's width guard, finds 0xFF != csrWeightSize[W]()
+// binary reaches the deleted ApplyCSRToGraph's width guard, finds 0xFF != csrWeightSize[W]()
 // for every possible W, and returns ErrCorrupted. A second, independent guard
 // catches it earlier on most files: an old readCSRLimited computes the dense
 // extent as nEdges*255 and rejects it against the manifest-recorded file size.
@@ -141,11 +141,8 @@ func validCSRWeightSize(w uint8) bool {
 // weightless snapshot instead — what this code did before rmp #2526 — let the
 // checkpoint go on to discard that prefix and made the loss permanent.
 //
-// The remedy is to supply the store's weight codec to the checkpointer:
-//
-//	checkpoint.New(cfg, g, wlog, &mu,
-//		checkpoint.WithMapperCodec[N, W](st.Codec()),
-//		checkpoint.WithWeightCodec[N, W](st.WeightCodec()))
+// The remedy was to supply the store's weight codec to the previous engine's
+// checkpointer (checkpoint.WithWeightCodec, deleted with that engine).
 var ErrWeightNotPersistable = errors.New(
 	"snapshot: edge weights cannot be persisted: weight type is not a fixed-width primitive and no WeightCodec was supplied")
 
@@ -166,14 +163,6 @@ var ErrWeightCodecRequired = errors.New(
 type weightEncoder[W any] interface {
 	// Encode appends the wire form of w to buf and returns the extended slice.
 	Encode(buf []byte, w W) ([]byte, error)
-}
-
-// weightDecoder is the read-side dual of [weightEncoder], the minimal slice of
-// [txn.WeightCodec] that [ApplyCSRToGraphWithWeightCodec] needs.
-type weightDecoder[W any] interface {
-	// Decode reads a value from the head of buf, returning the decoded value,
-	// the unread tail, and any error.
-	Decode(buf []byte) (value W, rest []byte, err error)
 }
 
 // encodedWeights is the serialised form of a codec-encoded weights section:
@@ -320,23 +309,4 @@ func readCodecWeights(br io.Reader, nE, byteBudget uint64) (offsets []uint64, pa
 		return nil, nil, err
 	}
 	return offsets, payload, nil
-}
-
-// decodeCSRWeightCodec decodes one edge slot's weight through dec.
-//
-// The whole slot payload must be consumed. A decoder that leaves a tail has
-// disagreed with the writer about the value's extent, which means the column is
-// misframed — reported rather than tolerated, because tolerating it would let a
-// drifted codec silently return a wrong weight for every subsequent edge.
-func decodeCSRWeightCodec[W any](buf []byte, dec weightDecoder[W], slot uint64) (W, error) {
-	var zero W
-	v, rest, err := dec.Decode(buf)
-	if err != nil {
-		return zero, fmt.Errorf("snapshot: decode weight for edge slot %d: %w", slot, err)
-	}
-	if len(rest) != 0 {
-		return zero, fmt.Errorf("%w: weight decoder left %d of %d bytes unread at edge slot %d",
-			ErrCSRCorrupted, len(rest), len(buf), slot)
-	}
-	return v, nil
 }

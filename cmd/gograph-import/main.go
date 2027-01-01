@@ -8,27 +8,30 @@
 //
 // # Why a command and not a Cypher clause
 //
-// The import needs exclusive ownership of the store directory: it publishes a
-// whole snapshot, which under a live server would race the checkpointer and
-// invalidate open readers' view. It is also not a transaction (see the durability
-// contract below), so dressing it as a Cypher statement inside a session would
-// promise semantics it does not have. Neo4j draws the same line — neo4j-admin
-// database import is a separate offline tool from LOAD CSV.
+// The import needs exclusive ownership of the store directory: it creates the
+// whole store, so it cannot run under a live server. It is also not a
+// transaction (see the durability contract below), so dressing it as a Cypher
+// statement inside a session would promise semantics it does not have. Neo4j
+// draws the same line — neo4j-admin database import is a separate offline tool
+// from LOAD CSV.
 //
 // # Usage
 //
 //	gograph-import -store DIR -nodes nodes.csv -edges edges.csv [flags]
 //
 // The store directory must not exist, or must exist and be empty. Importing into
-// a directory that already holds data is refused, not merged.
+// a directory that already holds data is refused, not merged. Its parent must
+// exist.
 //
 // # CSV format
 //
 // The nodes file has a header row. One column is the node key; every other column
 // becomes a property, except columns named in -node-labels, whose values become
-// labels. The edges file likewise has a header row with a source column, a target
-// column, an optional type column and an optional weight column; every other
-// column becomes an edge property.
+// labels. A key may repeat: its rows merge into one node (labels add up, a later
+// property value replaces an earlier one). The edges file likewise has a header
+// row with a source column, a target column, an optional type column and an
+// optional weight column; every other column becomes an edge property. Both
+// endpoints of an edge must be keys of the nodes file.
 //
 //	nodes.csv:  id,name,age
 //	            n1,Alice,30
@@ -36,42 +39,77 @@
 //	edges.csv:  src,dst,type,since
 //	            n1,n2,KNOWS,2020
 //
-// Property values are typed by inspection: an integer parses as an integer, a
-// decimal as a float, true/false as a boolean, anything else as a string. Pass
-// -string-props to disable inference and store every property as a string, which
-// is the safe choice when a column holds identifiers that merely look numeric.
+// Property values are typed by inspection: an integer that fits 64 bits parses as
+// an integer, a decimal with a point or an exponent as a float (the nearest
+// float64), true/false as a boolean, anything else as a string: a longer integer,
+// and words such as Nan and Infinity, keep their text. Spaces around a number or a
+// boolean and leading zeros are not part of the value, so 007 is 7. An empty cell
+// sets no property, quoted or not. Pass -string-props to disable inference and
+// store every property as a string, which is the safe choice when a column holds
+// identifiers that merely look numeric. A UTF-8 byte order mark at the start of a
+// file is skipped, and a line break inside a quoted cell is read as LF.
+//
+// # Store format
+//
+// The command writes a paged store (store/bulk.Build) with string node keys
+// (txn.NewStringCodec) and int64 weights (txn.NewInt64WeightCodec); open it
+// with those codecs. The build chooses the node ids: 1, 2, 3, … in ascending
+// key order, except that the nodes of a frequent first label (in the order of
+// their label list) are stored together. Relationship ids follow the edges
+// file's row order.
+//
+// # Resources
+//
+// The CSV files are streamed, never loaded whole. Edge endpoints are resolved
+// to node ids by external sorts and merge-joins over scratch files, so the
+// memory of the import is bounded independently of the graph's size: at most
+// two 64 MiB sort buffers plus the bulk builder's own budget
+// (bulk.DefaultBuildMemoryBytes). One CSV record is held in memory, with about
+// four times its size: a record of more than 16 MiB (-max-record) or 262,144
+// cells is refused, so a quote that is never closed ends the import early, with
+// an error that names its line. The scratch files live in a private (0700)
+// directory created beside the store directory and are removed when the
+// command ends.
 //
 // # Durability contract
 //
-// The whole import is atomic and nothing else about it is. The snapshot is
-// assembled under <store>/snapshot.tmp and renamed into place, and a rename within
-// a directory is atomic, so the store either has no snapshot or a complete one —
-// no reader can ever observe a partial import. A crash before the rename leaves
-// the store exactly as it was; the partial assembly is invisible to recovery and
-// removed by it.
+// The whole import is atomic and nothing else about it is. The store is
+// committed by the durable rename of its WAL control file, the last step of
+// the build; until then the directory holds data files without a control file,
+// which every open refuses as an uncommitted creation. A failed import removes
+// everything it wrote, and so does one interrupted by SIGINT (Ctrl-C) or
+// SIGTERM, which cancels it, also within a long row; a crash or SIGKILL leaves a directory to delete
+// before importing again. No reader can ever observe a partial import.
 //
-// What this is NOT: a transaction. There is no transaction id, no write-ahead log
-// record, no isolation level and no rollback once published — undoing an import
-// means deleting the directory. There is no per-record durability acknowledgement
-// and no resumption point, so a crash partway through means re-running the whole
-// import. And it is concurrent with nothing: no reader, writer or checkpointer may
-// touch the directory while it runs.
+// What this is NOT: a transaction. There is no transaction id, no isolation level
+// and no rollback once committed — undoing an import means deleting the
+// directory. There is no resumption point, so a crash partway through means
+// re-running the whole import. And it is concurrent with nothing: no reader,
+// writer or checkpointer may touch the directory while it runs.
 package main
 
 import (
 	"context"
-	"encoding/csv"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
+	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
+	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 func main() {
@@ -93,48 +131,129 @@ type config struct {
 	weightCol   string
 	labelCols   []string
 	stringProps bool
+	maxRecord   int64 // bytes of one CSV record; 0 for no limit
 }
 
 // run is main's testable body: it writes progress to out and returns an error
 // rather than exiting, so the whole command can be exercised in a test.
-func run(args []string, out io.Writer) error {
+func run(args []string, out io.Writer) (err error) {
 	cfg, err := parseFlags(args)
 	if err != nil {
 		return err
 	}
-
-	nodes, err := readNodes(&cfg)
-	if err != nil {
+	// SIGINT (Ctrl-C) and SIGTERM cancel the import: the sorts and the build
+	// stop at their next ctx check, bulk.Build removes the half-built target
+	// and the deferred cleanup below removes the scratch directory, instead
+	// of the default signal action killing the process with both left behind.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// Refuse a bad target before doing any work, as the build would only
+	// after the CSV files were sorted.
+	if err := requireEmptyTarget(cfg.store); err != nil {
 		return err
 	}
-	edges, err := readEdges(&cfg)
-	if err != nil {
+	if err := requireParent(cfg.store); err != nil {
 		return err
 	}
+	scratch, err := os.MkdirTemp(filepath.Dir(filepath.Clean(cfg.store)), ".gograph-import-*")
+	if err != nil {
+		return fmt.Errorf("scratch directory: %w", err)
+	}
+	p := newPipeline(&cfg, scratch)
+	defer func() {
+		err = errors.Join(err, p.close())
+		if rerr := os.RemoveAll(scratch); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("remove scratch directory: %w", rerr))
+		}
+	}()
 
 	start := time.Now()
-	res, err := bulkimport.ImportInto[int64](context.Background(), cfg.store, bulkimport.Options{
-		ExpectNodes: len(nodes),
-	}, nodes, edges)
+	nodes, err := p.sortNodes(ctx)
+	if err != nil {
+		return err
+	}
+	edges, err := p.sortEdges(ctx)
+	if err != nil {
+		return err
+	}
+	weight, err := record.DetectWeightEncoding[int64](p.weightEnc, record.WeightCopyDefault)
+	if err != nil {
+		return err
+	}
+	in := &bulk.Input{Nodes: p.nodeSeq(ctx, nodes)}
+	if edges != nil {
+		in.Rels = p.relSeq(ctx, edges)
+	}
+	stats, err := bulk.Build(ctx, cfg.store, in, bulk.BuildOptions{Weight: weight, Codecs: pagefile.CodecNames{Key: codec.Name(txn.NewStringCodec()), Weight: codec.Name(p.weightEnc)}})
 	if err != nil {
 		return err
 	}
 	elapsed := time.Since(start)
 
 	if _, werr := fmt.Fprintf(out, "imported %d nodes and %d edges in %v (%.2f M edges/s)\n",
-		res.Stats.Nodes, res.Stats.Edges, elapsed.Round(time.Millisecond),
-		float64(res.Stats.Edges)/elapsed.Seconds()/1e6); werr != nil {
+		stats.Nodes, stats.Rels, elapsed.Round(time.Millisecond),
+		float64(stats.Rels)/elapsed.Seconds()/1e6); werr != nil {
 		return werr
 	}
-	_, werr := fmt.Fprintf(out, "published %s\n", res.SnapshotDir)
+	_, werr := fmt.Fprintf(out, "published %s\n", cfg.store)
 	return werr
+}
+
+// requireEmptyTarget refuses a store directory that exists and is not an
+// empty directory, or a symbolic link to one, with an error wrapping
+// bulk.ErrTargetNotEmpty.
+func requireEmptyTarget(dir string) error {
+	dir, err := claimdir.Follow(dir)
+	if err != nil {
+		return fmt.Errorf("%w: %w", bulk.ErrTargetNotEmpty, err)
+	}
+	fi, err := os.Lstat(dir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("inspect target directory %q: %w", dir, err)
+	case !fi.IsDir():
+		return fmt.Errorf("%w: %q is not a directory", bulk.ErrTargetNotEmpty, dir)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("inspect target directory %q: %w", dir, err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		return fmt.Errorf("%w: %q holds %d entries%s; import into a fresh directory",
+			bulk.ErrTargetNotEmpty, dir, len(entries), claimdir.RootHint(names))
+	}
+	return nil
+}
+
+// requireParent refuses a store directory whose parent does not exist. The import does not create
+// it: when the fsync that makes such a directory durable fails, or the process is killed in it, a
+// rerun finds the directory and cannot know that a power failure takes it away, with the store in
+// it (rmp #4095).
+func requireParent(dir string) error {
+	parent := filepath.Dir(filepath.Clean(dir))
+	fi, err := os.Stat(parent)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("the parent %q of the store directory: %w; create it first", parent, err)
+	case err != nil:
+		return fmt.Errorf("inspect the parent of the store directory: %w", err)
+	case !fi.IsDir():
+		return fmt.Errorf("the parent %q of the store directory is not a directory", parent)
+	}
+	return nil
 }
 
 func parseFlags(args []string) (config, error) {
 	var cfg config
 	var labels string
 	fs := flag.NewFlagSet("gograph-import", flag.ContinueOnError)
-	fs.StringVar(&cfg.store, "store", "", "store directory to create (must be absent or empty)")
+	fs.StringVar(&cfg.store, "store", "", "store directory to create (must be absent or empty; its parent must exist)")
 	fs.StringVar(&cfg.nodesPath, "nodes", "", "CSV file of node records")
 	fs.StringVar(&cfg.edgesPath, "edges", "", "CSV file of edge records (optional)")
 	fs.StringVar(&cfg.keyCol, "key", "id", "nodes column holding the node key")
@@ -144,6 +263,7 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.typeCol, "type", "type", "edges column holding the relationship type")
 	fs.StringVar(&cfg.weightCol, "weight", "weight", "edges column holding an integer weight")
 	fs.BoolVar(&cfg.stringProps, "string-props", false, "store every property as a string, with no type inference")
+	fs.Int64Var(&cfg.maxRecord, "max-record", csvguard.DefaultRecordBytes, "largest CSV record accepted, in bytes; 0 for no limit")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
@@ -153,31 +273,15 @@ func parseFlags(args []string) (config, error) {
 	if cfg.nodesPath == "" {
 		return cfg, errors.New("-nodes is required")
 	}
+	if cfg.maxRecord < 0 {
+		return cfg, fmt.Errorf("-max-record is %d; it must not be negative", cfg.maxRecord)
+	}
 	for _, l := range strings.Split(labels, ",") {
 		if l = strings.TrimSpace(l); l != "" {
 			cfg.labelCols = append(cfg.labelCols, l)
 		}
 	}
 	return cfg, nil
-}
-
-// readCSV opens path and returns its header and rows.
-func readCSV(path string) (header []string, rows [][]string, err error) {
-	f, err := os.Open(path) //nolint:gosec // path is an operator-supplied CLI argument
-	if err != nil {
-		return nil, nil, fmt.Errorf("open %q: %w", path, err)
-	}
-	defer f.Close() //nolint:errcheck // read-only file; close error is not actionable
-	r := csv.NewReader(f)
-	r.FieldsPerRecord = -1 // tolerate ragged rows; missing cells are treated as absent
-	recs, err := r.ReadAll()
-	if err != nil {
-		return nil, nil, fmt.Errorf("read %q: %w", path, err)
-	}
-	if len(recs) == 0 {
-		return nil, nil, fmt.Errorf("%q is empty; a header row is required", path)
-	}
-	return recs[0], recs[1:], nil
 }
 
 // columnIndex returns the position of name in header, or -1.
@@ -190,95 +294,32 @@ func columnIndex(header []string, name string) int {
 	return -1
 }
 
-func readNodes(cfg *config) ([]bulkimport.Node, error) {
-	header, rows, err := readCSV(cfg.nodesPath)
-	if err != nil {
-		return nil, err
-	}
-	keyIdx := columnIndex(header, cfg.keyCol)
-	if keyIdx < 0 {
-		return nil, fmt.Errorf("nodes file %q has no column %q (columns: %v)",
-			cfg.nodesPath, cfg.keyCol, header)
-	}
-	labelIdx := map[int]bool{}
-	for _, name := range cfg.labelCols {
-		i := columnIndex(header, name)
-		if i < 0 {
-			return nil, fmt.Errorf("nodes file %q has no label column %q (columns: %v)",
-				cfg.nodesPath, name, header)
+// columnList describes header for an error: up to ten names, each cut to 40 bytes, and
+// how many there are when that is not all.
+func columnList(header []string) string {
+	const names, bytes = 10, 40
+	var b strings.Builder
+	for i, h := range header[:min(len(header), names)] {
+		if i > 0 {
+			b.WriteString(", ")
 		}
-		labelIdx[i] = true
-	}
-
-	out := make([]bulkimport.Node, 0, len(rows))
-	for lineNo, row := range rows {
-		if keyIdx >= len(row) || strings.TrimSpace(row[keyIdx]) == "" {
-			return nil, fmt.Errorf("nodes file %q line %d: empty key", cfg.nodesPath, lineNo+2)
+		if len(h) > bytes {
+			h = strings.ToValidUTF8(h[:bytes], "") + "…"
 		}
-		n := bulkimport.Node{Key: row[keyIdx]}
-		for i, cell := range row {
-			if i == keyIdx || cell == "" {
-				continue
-			}
-			switch {
-			case labelIdx[i]:
-				n.Labels = append(n.Labels, cell)
-			default:
-				if n.Properties == nil {
-					n.Properties = make(map[string]lpg.PropertyValue, len(row)-1)
-				}
-				n.Properties[header[i]] = propertyValue(cell, cfg.stringProps)
-			}
-		}
-		out = append(out, n)
+		b.WriteString(strconv.Quote(h))
 	}
-	return out, nil
+	if len(header) > names {
+		fmt.Fprintf(&b, ", … %d in all", len(header))
+	}
+	return b.String()
 }
 
-func readEdges(cfg *config) ([]bulkimport.Edge[int64], error) {
-	if cfg.edgesPath == "" {
-		return nil, nil
-	}
-	header, rows, err := readCSV(cfg.edgesPath)
-	if err != nil {
-		return nil, err
-	}
-	srcIdx, dstIdx := columnIndex(header, cfg.srcCol), columnIndex(header, cfg.dstCol)
-	if srcIdx < 0 || dstIdx < 0 {
-		return nil, fmt.Errorf("edges file %q needs columns %q and %q (columns: %v)",
-			cfg.edgesPath, cfg.srcCol, cfg.dstCol, header)
-	}
-	typeIdx, weightIdx := columnIndex(header, cfg.typeCol), columnIndex(header, cfg.weightCol)
-
-	out := make([]bulkimport.Edge[int64], 0, len(rows))
-	for lineNo, row := range rows {
-		if srcIdx >= len(row) || dstIdx >= len(row) {
-			return nil, fmt.Errorf("edges file %q line %d: missing endpoint", cfg.edgesPath, lineNo+2)
-		}
-		e := bulkimport.Edge[int64]{Src: row[srcIdx], Dst: row[dstIdx]}
-		if typeIdx >= 0 && typeIdx < len(row) {
-			e.Type = row[typeIdx]
-		}
-		if weightIdx >= 0 && weightIdx < len(row) && row[weightIdx] != "" {
-			w, perr := strconv.ParseInt(strings.TrimSpace(row[weightIdx]), 10, 64)
-			if perr != nil {
-				return nil, fmt.Errorf("edges file %q line %d: weight %q is not an integer: %w",
-					cfg.edgesPath, lineNo+2, row[weightIdx], perr)
-			}
-			e.Weight = w
-		}
-		for i, cell := range row {
-			if i == srcIdx || i == dstIdx || i == typeIdx || i == weightIdx || cell == "" {
-				continue
-			}
-			if e.Properties == nil {
-				e.Properties = make(map[string]lpg.PropertyValue, len(row)-2)
-			}
-			e.Properties[header[i]] = propertyValue(cell, cfg.stringProps)
-		}
-		out = append(out, e)
-	}
-	return out, nil
+// isDecimal reports whether s is a decimal number with a point or an exponent.
+// strconv.ParseFloat accepts more, all of it text here: an integer too large for
+// an int64, whose digits a float would drop, the words Nan, Inf and Infinity, and
+// hexadecimal floats (rmp #4000).
+func isDecimal(s string) bool {
+	return strings.ContainsAny(s, ".eE") && strings.Trim(s, "+-0123456789.eE") == ""
 }
 
 // propertyValue types a CSV cell.
@@ -295,8 +336,10 @@ func propertyValue(cell string, asString bool) lpg.PropertyValue {
 	if i, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
 		return lpg.Int64Value(i)
 	}
-	if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
-		return lpg.Float64Value(f)
+	if isDecimal(trimmed) {
+		if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
+			return lpg.Float64Value(f)
+		}
 	}
 	switch strings.ToLower(trimmed) {
 	case "true":

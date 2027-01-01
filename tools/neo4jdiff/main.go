@@ -33,6 +33,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/FlavioCFOliveira/GoGraph/tools/neo4jdiff/internal/diffrun"
+	"github.com/FlavioCFOliveira/GoGraph/tools/neo4jdiff/internal/scopediff"
 	"github.com/FlavioCFOliveira/GoGraph/tools/neo4jdiff/internal/target"
 )
 
@@ -84,7 +85,7 @@ type journalEntry struct {
 type flags struct {
 	uri, user, pwFile, out, rev, journal string
 	seed, astNodes                       int64
-	seqs, perSeq, child                  int
+	seqs, perSeq, child, scope           int
 	budget, stmtTO                       time.Duration
 }
 
@@ -109,6 +110,7 @@ func parse(args []string) (flags, error) {
 	fs.DurationVar(&f.stmtTO, "statement-timeout", 10*time.Second, "per-statement timeout on each engine")
 	fs.StringVar(&f.out, "out", "", "report path (JSON); empty writes to stdout")
 	fs.StringVar(&f.rev, "gograph-rev", "", "GoGraph revision under test, recorded in the report")
+	fs.IntVar(&f.scope, "scope", 0, "compare this many statements of internal/testfw/cyphergen's scope profile instead; touches only nodes of its own label")
 	fs.IntVar(&f.child, "child-sequence", -1, "internal: run this one sequence and print its report")
 	fs.StringVar(&f.journal, "journal", "", "internal: the child's journal path")
 	return f, fs.Parse(args)
@@ -146,6 +148,16 @@ func run(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if f.scope > 0 {
+		rep, err := scopediff.Run(&scopediff.Config{
+			URI: f.uri, User: f.user, Password: pw, Seed: uint64(f.seed), //nolint:gosec // G115: any 64 bits seed the workload
+			Statements: f.scope, Budget: f.budget, ShrinkLimit: 300,
+		}, stdout)
+		if err == nil && rep.Defects > 0 {
+			err = fmt.Errorf("%d defects", rep.Defects)
+		}
+		return err
+	}
 	ctx := context.Background()
 	if f.child >= 0 {
 		return runChild(ctx, &f, pw, stdout)
@@ -160,7 +172,10 @@ func runChild(ctx context.Context, f *flags, pw string, stdout io.Writer) error 
 		return err
 	}
 	defer func() { _ = ref.Close(ctx) }() // closing the driver carries no result
-	gg := target.NewGoGraph()
+	gg, err := target.NewGoGraph()
+	if err != nil {
+		return err
+	}
 	defer func() { _ = gg.Close() }() // in-memory engine; nothing to report
 	cfg := f.config()
 	cfg.BeforeGoGraph = func(seq, index int, prefix []string, stmt string, ro target.Outcome) {
@@ -230,8 +245,8 @@ func runParent(ctx context.Context, f *flags, pw string, args []string, stdout i
 	if err := os.WriteFile(f.out, append(b, '\n'), 0o600); err != nil { //nolint:gosec // the operator names the report path on the command line
 		return err
 	}
-	_, err = fmt.Fprintf(stdout, "sequences=%d statements=%d agreements=%d bothErrors=%d timeouts=%d genAborts=%d divergences=%d elapsed=%s\n",
-		rep.Sequences, rep.Statements, rep.Agreements, rep.BothErrors, rep.Timeouts, rep.GenerationAborts,
+	_, err = fmt.Fprintf(stdout, "sequences=%d statements=%d agreements=%d bothErrors=%d sumOverflows=%d timeouts=%d genAborts=%d divergences=%d elapsed=%s\n",
+		rep.Sequences, rep.Statements, rep.Agreements, rep.BothErrors, rep.SumOverflows, rep.Timeouts, rep.GenerationAborts,
 		len(rep.Divergences), rep.Elapsed.Round(time.Millisecond))
 	return err
 }

@@ -7,9 +7,9 @@ import (
 	"math"
 	"math/rand/v2"
 	"path/filepath"
-	"sync"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
@@ -17,14 +17,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/btree"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
-	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
-	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 	"github.com/FlavioCFOliveira/GoGraph/search/centrality"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // maxWorkers bounds the per-worker resource tables the surface workloads use.
@@ -34,16 +30,15 @@ import (
 // connection between two workers and quietly measuring the wrong thing.
 const maxWorkers = 4096
 
-// newSharedSimServer is the in-memory Bolt server every workload shares among
-// its workers: the module's sim engine, a discarded log, and a connection cap
-// of [maxWorkers]. The server default (1024) equals the ladder's top rung, so
+// newSharedBoltServer is the in-memory Bolt server every workload shares among
+// its workers: a fresh engine, a discarded log, and a connection cap of
+// [maxWorkers]. The server default (1024) equals the ladder's top rung, so
 // at 1024 workers that close a connection and dial the next, a handshake that
 // arrives before the server has released the previous slot is refused (the
 // client reads EOF) and the run fails; maxWorkers leaves every rung at least a
 // fourfold margin for slots awaiting release.
-func newSharedSimServer() (*sim.SimServer, error) {
-	return sim.NewSimServer(sim.SimEngineForServer(), clock.Real(),
-		sim.WithLogger(sim.DiscardLogger()), sim.WithMaxConnections(maxWorkers))
+func newSharedBoltServer() (*pipeServer, error) {
+	return newPipeServer(pipeServerOptions{log: discardLogger(), maxConnections: maxWorkers})
 }
 
 // errTooManyWorkers is returned by an Op whose worker index exceeds
@@ -102,45 +97,17 @@ func seedCSR(n int) *csr.CSR[float64] {
 	return csr.BuildFromAdjList(a)
 }
 
-// walEngine wires the durable stack a write workload needs: graph, WAL,
-// transactional store and Cypher engine, plus the store.DB that owns shutdown.
-func walEngine(dir string, cpCfg *checkpoint.Config) (*cypher.Engine, func() error, error) {
-	g, err := seedGraph(0)
+// walEngine opens the durable stack a write workload needs: a paged store in
+// dir/db (store.OpenPagedCtx) whose every commit is forced to its WAL, and the
+// Cypher engine over its graph. popts tunes the store's own checkpointer (nil:
+// the defaults). The teardown closes the store, which runs its final
+// checkpoint.
+func walEngine(dir string, popts *paged.Options) (*cypher.Engine, func() error, error) {
+	o, err := store.OpenPagedCtx(context.Background(), filepath.Join(dir, "db"), fixture.StoreOptions(nil), popts)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("store.OpenPagedCtx: %w", err)
 	}
-	wr, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		return nil, nil, fmt.Errorf("wal.Open: %w", err)
-	}
-	st := txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	eng := cypher.NewEngineWithStore(st)
-
-	opts := []store.Option{store.WithQuiesce(st.RunUnderCommitLock)}
-	stop := func() {}
-	if cpCfg != nil {
-		// The unused mutex is the constructor's legacy parameter; the real
-		// exclusion is the commit serialiser, exactly as store/example_test.go
-		// and internal/sim/durable_scenarios.go wire it.
-		var unusedMu sync.Mutex
-		cp := checkpoint.New(*cpCfg, g, wr, &unusedMu,
-			checkpoint.WithCommitSerialiser[string, float64](st.RunUnderCommitLock),
-			checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()),
-			checkpoint.WithWeightCodec[string, float64](txn.NewFloat64WeightCodec()))
-		ctx, cancel := context.WithCancel(context.Background())
-		cp.Start(ctx)
-		stop = cancel
-		opts = append(opts, store.WithCheckpointer(cp))
-	}
-	db := store.New(wr, opts...)
-	return eng, func() error {
-		err := db.Close()
-		stop()
-		return err
-	}, nil
+	return cypher.NewEngine(o.Graph()), o.Close, nil
 }
 
 // surfaceWorkloads are the workloads added for rmp #2679 to reach the module
@@ -420,11 +387,6 @@ func indexWorkloads() []Workload {
 }
 
 // mvccWorkloads drive the MVCC session and explicit-transaction APIs directly.
-//
-// internal/sim.RunMVCCSessions is NOT used: its own godoc states it "runs
-// entirely on the calling goroutine and spawns none", so it interleaves
-// transactions deterministically rather than running them in parallel. It is a
-// determinism instrument, not a contention one.
 func mvccWorkloads() []Workload {
 	return []Workload{
 		{
@@ -446,7 +408,7 @@ func mvccWorkloads() []Workload {
 				prep := func(worker, iter int) error {
 					return sessionPrepare(eng, sessions, ps, worker, iter)
 				}
-				return Fixture{Prepare: prep, Op: op, Check: checkCreate, Teardown: noTeardown}, nil
+				return Fixture{Prepare: prep, Op: op, Check: checkCreate, Teardown: g.Close}, nil
 			},
 		},
 		{
@@ -499,7 +461,7 @@ func mvccWorkloads() []Workload {
 				check := func(worker, iter int, out Out) (uint64, error) {
 					return checkCreateID(worker, iter, out, uint64(explicitTxID(worker, iter, 0)), createEffects(explicitTxStatements)) //nolint:gosec // G115: non-negative
 				}
-				return Fixture{Prepare: prep, Op: op, Check: check, Teardown: noTeardown}, nil
+				return Fixture{Prepare: prep, Op: op, Check: check, Teardown: g.Close}, nil
 			},
 		},
 	}
@@ -516,11 +478,11 @@ func serviceWorkloads() []Workload {
 			// Output: [boltRead]; the server's engine starts empty and this
 			// workload writes nothing, so count(n) is 0 on every call.
 			Setup: func(_ string) (Fixture, error) {
-				srv, err := newSharedSimServer()
+				srv, err := newSharedBoltServer()
 				if err != nil {
-					return Fixture{}, fmt.Errorf("new sim server: %w", err)
+					return Fixture{}, fmt.Errorf("new bolt server: %w", err)
 				}
-				clients := newPerWorker[*sim.WireClient]()
+				clients := newPerWorker[*wireClient]()
 				recs := newBoltRecs()
 				op := func(ctx context.Context, worker, _ int) (Out, error) {
 					c, err := boltClient(ctx, clients, srv, worker)
@@ -534,7 +496,7 @@ func serviceWorkloads() []Workload {
 					return boltRead(c, "MATCH (n) RETURN count(n)", slot)
 				}
 				teardown := func() error {
-					clients.each(func(c **sim.WireClient) {
+					clients.each(func(c **wireClient) {
 						if *c != nil {
 							_ = (*c).Close()
 						}
@@ -550,9 +512,9 @@ func serviceWorkloads() []Workload {
 			Ops:     30000,
 			// Output: [boltRead] of RETURN 1: one record holding 1.
 			Setup: func(_ string) (Fixture, error) {
-				srv, err := newSharedSimServer()
+				srv, err := newSharedBoltServer()
 				if err != nil {
-					return Fixture{}, fmt.Errorf("new sim server: %w", err)
+					return Fixture{}, fmt.Errorf("new bolt server: %w", err)
 				}
 				recs := newBoltRecs()
 				op := func(ctx context.Context, worker, _ int) (Out, error) {
@@ -563,20 +525,20 @@ func serviceWorkloads() []Workload {
 		},
 		{
 			Name:    "store-checkpoint-write",
-			Surface: "store/checkpoint, store/wal, store/txn under concurrent writers",
+			Surface: "store/checkpoint (paged fuzzy checkpoint), store/wal, store/pagecache under concurrent writers",
 			Ops:     1000,
 			// Output: Out{Key: id written, Val: packed write counters}.
 			Setup: func(dir string) (Fixture, error) {
-				// MaxAge and Interval are deliberately tiny so the checkpointer
-				// fires repeatedly DURING the measured window: a checkpointer
-				// that never runs would make this workload a duplicate of
-				// cypher-write-wal.
-				cfg := checkpoint.Config{
-					Dir:      dir,
-					MaxAge:   20 * time.Millisecond,
-					Interval: 5 * time.Millisecond,
-				}
-				eng, teardown, err := walEngine(dir, &cfg)
+				// The WAL-size trigger (one page of WAL growth) and the age
+				// trigger are deliberately tiny and the pacing is off, so the
+				// store's fuzzy checkpointer fires repeatedly DURING the
+				// measured window: a checkpointer that never runs would make
+				// this workload a duplicate of cypher-write-wal.
+				eng, teardown, err := walEngine(dir, &paged.Options{
+					CheckpointWALBytes:        16 << 10,
+					CheckpointInterval:        5 * time.Millisecond,
+					CheckpointRateBytesPerSec: -1,
+				})
 				if err != nil {
 					return Fixture{}, err
 				}
@@ -630,7 +592,7 @@ func sessionCreate(ctx context.Context, sessions *perWorker[*cypher.Session], ps
 
 // connectChurnOp is one connect-churn operation: dial, handshake, one RETURN 1,
 // close.
-func connectChurnOp(ctx context.Context, srv *sim.SimServer, recs *boltRecs, worker int) (Out, error) {
+func connectChurnOp(ctx context.Context, srv *pipeServer, recs *boltRecs, worker int) (Out, error) {
 	slot, err := recs.get(worker)
 	if err != nil {
 		return Out{}, err

@@ -28,14 +28,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newBenchGraph builds a fresh store-less directed graph for the benchmarks,
 // mirroring storelessEngineWithGraph without a *testing.T.
-func newBenchGraph() *lpg.Graph[string, float64] {
-	return lpg.New[string, float64](adjlist.Config{})
+func newBenchGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	return lpgtest.StringFloat64(tb)
 }
 
 // benchSeedNodes seeds n nodes via autocommit writes so the read workload has
@@ -76,7 +76,7 @@ const benchReadQuery = "MATCH (n:Bench) RETURN count(n) AS c"
 // the writer-serialised path (Engine.BeginTx) — the legacy behaviour for an
 // explicit Bolt transaction regardless of mode.
 func BenchmarkReadTx_WriterLock(b *testing.B) {
-	g := newBenchGraph()
+	g := newBenchGraph(b)
 	eng := cypher.NewEngine(g)
 	benchSeedNodes(b, eng, 200)
 	b.ResetTimer()
@@ -101,7 +101,7 @@ func BenchmarkReadTx_WriterLock(b *testing.B) {
 // read-only path (Engine.BeginReadTx, mode="r"): no writer lock, no exclusive
 // barrier, so concurrent read transactions run in parallel.
 func BenchmarkReadTx_LockFree(b *testing.B) {
-	g := newBenchGraph()
+	g := newBenchGraph(b)
 	eng := cypher.NewEngine(g)
 	benchSeedNodes(b, eng, 200)
 	b.ResetTimer()

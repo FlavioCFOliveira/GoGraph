@@ -14,6 +14,7 @@ package cypher_ldbc_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -21,9 +22,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -35,7 +36,10 @@ var benchGraph *lpg.Graph[string, float64]
 
 // TestMain seeds the benchmark graph and runs all tests/benchmarks.
 func TestMain(m *testing.M) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g, err := fixture.NewStringGraph(context.Background())
+	if err != nil {
+		log.Fatalf("open paged graph: %v", err)
+	}
 	for i := 0; i < seedSize; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -54,11 +58,12 @@ func TestMain(m *testing.M) {
 			log.Fatalf("seed SetNodeLabel: %v", err)
 		}
 	}
-	// Pre-install an index.Manager so that concurrent NewEngine calls in
-	// parallel sub-tests do not race on the first-time SetIndexManager write.
-	g.SetIndexManager(index.NewManager())
 	benchGraph = g
-	os.Exit(m.Run())
+	code := m.Run()
+	if err := errors.Join(g.Close(), fixture.CloseShared()); err != nil {
+		log.Fatalf("close paged graph: %v", err)
+	}
+	os.Exit(code)
 }
 
 // curatedEngine builds the engine used by the curated benchmarks. By default it
@@ -107,7 +112,7 @@ func benchmarkQuery(b *testing.B, queryFile string) {
 	// starts from the same cardinality base.
 	var g *lpg.Graph[string, float64]
 	if write {
-		g = lpg.New[string, float64](adjlist.Config{})
+		g = fixture.TestStringGraph(b)
 	} else {
 		g = benchGraph
 	}
@@ -182,7 +187,7 @@ func TestCypherLDBC_AllQueriesRun(t *testing.T) {
 			// mutation across parallel tests.
 			var g *lpg.Graph[string, float64]
 			if q.write {
-				g = lpg.New[string, float64](adjlist.Config{})
+				g = fixture.TestStringGraph(t)
 			} else {
 				g = benchGraph
 			}

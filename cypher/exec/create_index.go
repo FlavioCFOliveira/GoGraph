@@ -17,21 +17,22 @@ package exec
 // and registers it with no barrier. The indexes it builds are UNBOUND — empty
 // until populated by explicit Insert calls.
 //
-// [NewCreateIndexPairOp] is the form the Cypher engine uses for CREATE INDEX on
-// a btree (Engine.createBTreeIndexLocked, rmp #2703). The caller supplies
-// subscribers it has already built and backfilled, plus the barrier to register
-// them under, and the operator registers BOTH inside ONE barrier invocation.
-// That constructor documents why splitting the pair across two barriers is a
-// consistency defect, not merely an inelegance.
+// [NewCreateIndexPairOp] is the paired form. The caller supplies subscribers it
+// has already built and backfilled, plus the barrier — a caller-supplied
+// exclusion function — to register them under, and the operator registers BOTH
+// inside ONE barrier invocation. That constructor documents why splitting the
+// pair across two barriers is a consistency defect, not merely an inelegance.
+// The Cypher engine used it for CREATE INDEX on a btree of the former in-memory
+// engine (rmp #2703); on the paged engine the store creates every index inside
+// its storage transaction, and only this package's tests call it.
 //
-// The registered subscribers are included in the next snapshot via
-// store/snapshot.WriteIndexes.
+// A registered subscriber that implements index.Serializer is included in a
+// snapshot written by package store/snapshot.
 //
-// Note: the Cypher engine routes hash CREATE INDEX through its own path
-// (Engine.runCreateHashIndex, task #1340) rather than through this operator; it
-// builds a BOUND hash index — backfilled from pre-existing data and
-// self-maintaining via the change fan-out — and registers its own pair without
-// a barrier, for the reason recorded on Engine.createHashIndexLocked.
+// History: the former in-memory engine routed hash CREATE INDEX through its own
+// path (task #1340), which built a BOUND hash index — backfilled from
+// pre-existing data and self-maintaining via the change fan-out — and
+// registered it without this operator.
 
 import (
 	"context"
@@ -94,8 +95,7 @@ type CreateIndexOp struct {
 // operator successfully creates a new index in mgr — i.e. NOT when the
 // IF NOT EXISTS branch silently absorbs a duplicate.
 //
-// For the paired, barrier-wrapped form the Cypher engine uses, see
-// [NewCreateIndexPairOp].
+// For the paired, barrier-wrapped form, see [NewCreateIndexPairOp].
 func NewCreateIndexOp(
 	name string,
 	kind IndexKindExec,
@@ -119,10 +119,9 @@ func NewCreateIndexOp(
 //
 // # Why the pair must not be split across two barriers
 //
-// The barrier the Cypher engine passes is [lpg.Graph.ApplyAtomically], which
-// holds the graph's visibility gate EXCLUSIVELY, while a write transaction's
-// index-change fan-out ([IndexBuffer.Commit] → index.Manager.ApplyBatch) runs
-// under a SHARED hold of that same gate. One barrier therefore excludes the
+// barrier must exclude a write transaction's index-change fan-out
+// ([IndexBuffer.Commit] → index.Manager.ApplyBatch) for its whole duration; only
+// the package's tests call this constructor. One barrier therefore excludes the
 // fan-out from the whole registration: a concurrent batch lands entirely before
 // both registrations or entirely after them, and both indexes converge.
 //
@@ -183,9 +182,9 @@ func NewCreateIndexOp(
 // a real registration. The barrier does not exclude a cache refill running
 // concurrently, so a cache it invalidates must itself refuse an entry computed
 // from the pre-change catalog, as the plan cache does (rmp #2854). It is NOT
-// invoked when IF NOT EXISTS absorbed the primary. The Engine's CREATE INDEX (btree) path
-// wires e.ClearPlanCache as onSchemaChange, so cached plans are invalidated
-// after a real schema mutation.
+// invoked when IF NOT EXISTS absorbed the primary. A caller with a plan cache
+// wires its invalidation as onSchemaChange, as the former in-memory engine's
+// CREATE INDEX (btree) path wired Engine.ClearPlanCache.
 //
 // After Next has run, [CreateIndexOp.Registered] and
 // [CreateIndexOp.CompanionRegistered] report which registrations THIS operator

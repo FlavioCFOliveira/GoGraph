@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestAllShortestPaths_HonoursContextDeadline(t *testing.T) {
@@ -26,7 +26,7 @@ func TestAllShortestPaths_HonoursContextDeadline(t *testing.T) {
 	// far more than can be enumerated within the deadline — so a correct
 	// implementation must abort on the deadline, not run to completion.
 	const width, layers = 10, 7
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.SetNodeProperty("a", "k", lpg.StringValue("src")); err != nil {
 		t.Fatalf("seed a: %v", err)
 	}

@@ -15,7 +15,7 @@ package exec
 // pattern labels and whose properties equal every (key, value) parsed from
 // the pattern's property map. Matches are returned as single-column rows
 // carrying the matched node's [graph.NodeID] as an [expr.IntegerValue], the
-// same shape produced by the ON CREATE branch — so [Merge.applyAction] can
+// same shape produced by the ON CREATE branch — so [Merge.applyItems] can
 // resolve the bound node via either the schema lookup or the row[0]
 // fallback.
 //
@@ -31,7 +31,6 @@ package exec
 // uniqueness-constraint remedy.
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -42,6 +41,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/propeq"
 )
 
 // NewMergeSearchFnFromPattern returns a [MergeSearchFn] that finds every
@@ -55,7 +55,8 @@ import (
 // parameters; when empty, parameter values are left to the per-row evaluator.
 //
 // The function returned by [NewMergeSearchFnFromPattern] enumerates candidate
-// nodes, resolves the label and property bag, and admits the node iff every
+// nodes, resolves the label and property bag (over the paged engine from the one version
+// that enumerated the node, [searchMergeNodesPaged]), and admits the node iff every
 // label and every property matches. When the pattern carries at least one label
 // and labelSrc is non-nil the candidates come from the smallest matching
 // label's posting list, so cost tracks that label's population rather than the
@@ -96,7 +97,7 @@ func NewMergeSearchFnWithProbe(
 		props, err = propMapWithParams(properties, params, true)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("exec: NewMergeSearchFnFromPattern: parse properties %q: %w", propMapText(properties), err)
+		return nil, fmt.Errorf("exec: NewMergeSearchFnFromPattern: parse properties %q: %w", propMapTextAsWritten(properties, params), err)
 	}
 
 	wantLabels := make([]string, len(labels))
@@ -104,33 +105,7 @@ func NewMergeSearchFnWithProbe(
 	probe := newMergeProbeSlot(prober)
 
 	return func(ctx context.Context) ([]Row, error) {
-		if cerr := ctx.Err(); cerr != nil {
-			return nil, cerr
-		}
-		var matches []Row
-		var walkErr error
-		walkMergeCandidates(mutator, labelSrc, wantLabels, props, probe, func(id graph.NodeID) bool {
-			if cerr := ctx.Err(); cerr != nil {
-				walkErr = cerr
-				return false
-			}
-			nodeKey, ok := mutator.ResolveNodeLabel(id)
-			if !ok {
-				return true
-			}
-			if !nodeMatchesAllLabels(wantLabels, labelsInTx(mutator, nodeKey)) {
-				return true
-			}
-			if !nodeMatchesAllPropertiesInTx(mutator, nodeKey, props) {
-				return true
-			}
-			matches = append(matches, Row{expr.IntegerValue(int64(id))})
-			return true
-		})
-		if walkErr != nil {
-			return nil, walkErr
-		}
-		return matches, nil
+		return searchMergeNodes(ctx, mutator, labelSrc, probe, wantLabels, props)
 	}, nil
 }
 
@@ -284,8 +259,29 @@ func newMergeProbeSlot(prober MergeIndexProber) *mergeProbeSlot {
 // (a map literal's keys are static), so resolving once per operator is exact; a
 // row whose property set lacks the chosen key walks.
 func (s *mergeProbeSlot) candidates(labels []string, props []propLiteral) ([]uint64, bool) {
-	if s == nil || s.prober == nil || len(labels) == 0 || len(props) == 0 {
+	probe, v, ok := s.probeFor(labels, props)
+	if !ok {
 		return nil, false
+	}
+	ids, ok := probe.Candidates(v, s.ids[:0])
+	s.ids = ids
+	if !ok {
+		return nil, false
+	}
+	// The walk iterates a roaring bitmap, so it visits ascending ids and emits
+	// its matches in that order. Sorting the candidates keeps the ON MATCH row
+	// order identical, not merely the match set.
+	if !slices.IsSorted(ids) {
+		slices.Sort(ids)
+	}
+	return ids, true
+}
+
+// probeFor returns the probe of the pattern and the value that it is asked for, or false when
+// there is none.
+func (s *mergeProbeSlot) probeFor(labels []string, props []propLiteral) (probe MergeIndexProbe, v lpg.PropertyValue, ok bool) {
+	if s == nil || s.prober == nil || len(labels) == 0 || len(props) == 0 {
+		return nil, v, false
 	}
 	if !s.resolved {
 		s.resolved = true
@@ -300,31 +296,19 @@ func (s *mergeProbeSlot) candidates(labels []string, props []propLiteral) ([]uin
 		}
 	}
 	if s.probe == nil {
-		return nil, false
+		return nil, v, false
 	}
 	for _, p := range props {
-		if p.key != s.key {
-			continue
+		if p.key == s.key {
+			return s.probe, p.value, true
 		}
-		ids, ok := s.probe.Candidates(p.value, s.ids[:0])
-		s.ids = ids
-		if !ok {
-			return nil, false
-		}
-		// The walk iterates a roaring bitmap, so it visits ascending ids and emits
-		// its matches in that order. Sorting the candidates keeps the ON MATCH row
-		// order identical, not merely the match set.
-		if !slices.IsSorted(ids) {
-			slices.Sort(ids)
-		}
-		return ids, true
 	}
-	return nil, false
+	return nil, v, false
 }
 
-// searchMergeNodes runs the same scan as the closure returned by
-// [NewMergeSearchFnFromPattern] but with explicit (labels, props) inputs.
-// Used by row-aware MERGE: the property map's expressions are evaluated
+// searchMergeNodes is the scan of the closure returned by
+// [NewMergeSearchFnFromPattern] with explicit (labels, props) inputs.
+// Used by row-aware MERGE too: the property map's expressions are evaluated
 // against the driving child row and the resulting propLiterals drive the
 // search predicate. Returns one Row per matching node carrying the node id
 // as a single IntegerValue, identical in shape to the closure-returned rows.
@@ -334,12 +318,22 @@ func (s *mergeProbeSlot) candidates(labels []string, props []propLiteral) ([]uin
 // the one where the whole-graph walk cost B×N.
 //
 // probe is the optional index access path, as in the closure; nil walks.
+//
+// With a mutator over the paged engine the search reads each candidate once and
+// does not use labelSrc ([searchMergeNodesPaged]). What follows here serves any other
+// implementation of the interfaces.
 func searchMergeNodes(ctx context.Context, mutator GraphMutator, labelSrc MergeLabelSource, probe *mergeProbeSlot, labels []string, props []propLiteral) ([]Row, error) {
 	if cerr := ctx.Err(); cerr != nil {
 		return nil, cerr
 	}
 	var matches []Row
 	var walkErr error
+	var mem rowMemory // for the search; the caller charges what it keeps
+	mem.begin(ctx)
+	defer mem.end()
+	if paged, ok := mutator.(mergeReadSource); ok {
+		return searchMergeNodesPaged(ctx, paged.MergeReadSource(), probe, labels, props, &mem)
+	}
 	walkMergeCandidates(mutator, labelSrc, labels, props, probe, func(id graph.NodeID) bool {
 		if cerr := ctx.Err(); cerr != nil {
 			walkErr = cerr
@@ -355,7 +349,11 @@ func searchMergeNodes(ctx context.Context, mutator GraphMutator, labelSrc MergeL
 		if !nodeMatchesAllPropertiesInTx(mutator, nodeKey, props) {
 			return true
 		}
-		matches = append(matches, Row{expr.IntegerValue(int64(id))})
+		row := Row{expr.IntegerValue(int64(id))}
+		if walkErr = mem.keep(row); walkErr != nil {
+			return false
+		}
+		matches = append(matches, row)
 		return true
 	})
 	if walkErr != nil {
@@ -418,7 +416,7 @@ func nodeMatchesAllPropertiesInTx(mut GraphMutator, n string, want []propLiteral
 		if !ok {
 			return false
 		}
-		if !mergePropValueEquals(w.value, gv) {
+		if !propeq.Equal(w.value, gv) {
 			return false
 		}
 	}
@@ -431,97 +429,9 @@ func nodeMatchesAllProperties(want []propLiteral, got map[string]lpg.PropertyVal
 		if !ok {
 			return false
 		}
-		if !mergePropValueEquals(w.value, gv) {
+		if !propeq.Equal(w.value, gv) {
 			return false
 		}
 	}
 	return true
-}
-
-// mergePropValueEquals reports whether two [lpg.PropertyValue]s are equal for
-// the purposes of MERGE's match phase. The comparison mirrors the openCypher
-// `=` operator (and therefore MATCH and WHERE): two values match when they are
-// equal under that operator, including cross-type numeric equality such as
-// `1 = 1.0`. Without this, a node stored as integer `(:N {x:1})` would fail to
-// match `MERGE (n:N {x:1.0})` and MERGE would wrongly create a duplicate
-// (openCypher conformance bug, rmp #1240).
-//
-// The helper is shared by both node MERGE ([nodeMatchesAllProperties]) and
-// relationship MERGE ([MergeRelationship.matchesRelProps]). It is symmetric in
-// its arguments, so call-site ordering of want/got is irrelevant.
-//
-// Same-kind comparisons keep the historical strict semantics verbatim:
-// PropString/PropInt64/PropFloat64/PropBool use the language's == operator;
-// PropTime uses [time.Time.Equal] (which normalises monotonic clock readings
-// and timezone offsets); PropBytes uses [bytes.Equal]; PropList compares
-// element-wise, recursing through this helper so cross-type list elements such
-// as `[1]` versus `[1.0]` match while temporal/byte elements stay on the
-// strict same-kind path.
-//
-// Cross-kind comparisons are the only new behaviour: both operands are
-// converted via [lpgPropToExprBinding] and compared with the canonical
-// [expr.Value.Equal]. A match requires both conversions to succeed AND the
-// result to be exactly true. PropTime and PropBytes do not convert, so a
-// cross-kind comparison involving them yields false rather than a spurious
-// match.
-func mergePropValueEquals(a, b lpg.PropertyValue) bool {
-	if a.Kind() == b.Kind() {
-		switch a.Kind() {
-		case lpg.PropString:
-			av, _ := a.String()
-			bv, _ := b.String()
-			return av == bv
-		case lpg.PropInt64:
-			av, _ := a.Int64()
-			bv, _ := b.Int64()
-			return av == bv
-		case lpg.PropFloat64:
-			av, _ := a.Float64()
-			bv, _ := b.Float64()
-			return av == bv
-		case lpg.PropBool:
-			av, _ := a.Bool()
-			bv, _ := b.Bool()
-			return av == bv
-		case lpg.PropTime:
-			av, _ := a.Time()
-			bv, _ := b.Time()
-			return av.Equal(bv)
-		case lpg.PropBytes:
-			av, _ := a.Bytes()
-			bv, _ := b.Bytes()
-			return bytes.Equal(av, bv)
-		case lpg.PropTemporal:
-			// Same value in the same representation, as the tagged strings that
-			// stored temporals before rmp #3186 compared.
-			av, _ := a.Temporal()
-			bv, _ := b.Temporal()
-			return av == bv
-		case lpg.PropPoint:
-			av, _ := a.Point()
-			bv, _ := b.Point()
-			return av == bv
-		case lpg.PropList:
-			ae, _ := a.List()
-			be, _ := b.List()
-			if len(ae) != len(be) {
-				return false
-			}
-			for i := range ae {
-				if !mergePropValueEquals(ae[i], be[i]) {
-					return false
-				}
-			}
-			return true
-		}
-		return false
-	}
-	// Kinds differ: fall back to the canonical `=` operator semantics so that
-	// cross-type numeric equality (1 == 1.0) matches exactly as MATCH/WHERE do.
-	av, aok := lpgPropToExprBinding(a)
-	bv, bok := lpgPropToExprBinding(b)
-	if !aok || !bok {
-		return false
-	}
-	return av.Equal(bv) == expr.BoolValue(true)
 }

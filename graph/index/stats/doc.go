@@ -38,6 +38,21 @@
 // (the unsafe direction) and are tracked separately ([Stats.RecordDelete]) to
 // force a rebuild once they exceed a small tolerance of N.
 //
+// # Persistence (paged engine)
+//
+// [AppendBundle] and [DecodeBundle] are the bundle v1 codec of
+// docs/storage-format-v1.md §12.8. [Store] bridges a [Collector] and the
+// persisted set of the paged store (record.StatsStore, which owns the on-disk
+// generation swap of sprint DECISION 545): [Store.ReplaceStats] persists a
+// refreshed set as one new generation, all-or-nothing, before publishing it,
+// and [Store.EnsureLoaded] reads the current generation lazily, on first use,
+// bounded by a bundle count and a bundle size and charged to a memtrack
+// account; statistics are never read at open. [Stats.Sampled] marks a bundle
+// built from a page sample, whose MCV counts are estimates.
+// [Stats.PopulationDrift] is the drift term a staleness check adds for a
+// loaded bundle, whose write-path counters missed the writes made before the
+// store reopened.
+//
 // # Value-domain neutrality
 //
 // The package is generic over the value type T and never imports the Cypher

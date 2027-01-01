@@ -22,6 +22,8 @@ import (
 	"math"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/bench/expandinto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -67,6 +69,7 @@ func TestSeedRing_HasTheClaimedShape(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SeedRing(%d, %d, %v): %v", n, degree, mutual, err)
 		}
+		fixture.CloseAtCleanup(t, g)
 		if got := scalar(t, g, `MATCH (p:P) RETURN count(p) AS n`); got != n {
 			t.Fatalf("mutual=%v: node count = %d, want %d", mutual, got, n)
 		}
@@ -99,6 +102,7 @@ func TestSeedRing_MutualDecidesWhetherCyclesExist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SeedRing plain: %v", err)
 	}
+	fixture.CloseAtCleanup(t, plain)
 	if got := scalar(t, plain, expandinto.ClosingQuery); got != 0 {
 		t.Fatalf("a plain ring of degree %d over %d nodes closed %d 2-cycles; it must close "+
 			"none, since d1+d2 <= %d < %d cannot be 0 mod n", degree, n, got, 2*degree, n)
@@ -108,6 +112,7 @@ func TestSeedRing_MutualDecidesWhetherCyclesExist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SeedRing mutual: %v", err)
 	}
+	fixture.CloseAtCleanup(t, mutual)
 	// Each node's back-edge to k−1 pairs with that node's forward edge to k, so every
 	// node contributes one 2-cycle in each direction: 2n ordered (a,b) pairs.
 	if want := int64(2 * n); scalar(t, mutual, expandinto.ClosingQuery) != want {
@@ -141,6 +146,7 @@ func TestSeedReverseHub_IsLopsidedInTheDirectionThatMatters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SeedReverseHub(%d, %d): %v", hubOut, nLeaf, err)
 	}
+	fixture.CloseAtCleanup(t, g)
 	if got := scalar(t, g, `MATCH (:Hub)-[r:R]->() RETURN count(r) AS n`); got != hubOut {
 		t.Fatalf("hub out-degree = %d, want %d", got, hubOut)
 	}

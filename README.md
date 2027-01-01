@@ -1,37 +1,39 @@
 # GoGraph
 
-A Go module for graph persistence, manipulation, and fast search,
-designed to scale from in-memory graphs to graphs that exceed RAM.
+A Go module for graph persistence, manipulation, and fast search. Its paged
+storage engine — opened by `store.OpenCtx`, and run by `lpg.New` in a
+temporary directory — keeps nodes, relationships, labels, properties and
+indexes in 16 KiB pages on disk, behind a page cache whose size is fixed at
+open, so a store can be larger than RAM. Single-source and
+point-to-point searches can read the store through its cursors; whole-graph
+algorithms run over a CSR projection of the store held in RAM, or, for the
+semi-external BFS and PageRank of `search/extern`, over a memory-mapped
+csrfile export.
 
 ## Status
 
-**Current release: `v0.19.0`.** This is the project's **twenty-sixth
+**Current release: `v0.20.0`.** This is the project's **twenty-seventh
 release**, published at a pre-1.0 baseline: under Semantic Versioning a
 `0.y.z` version signals that the public API is **not yet stable** and may
 change without a major bump while the module matures toward `1.0.0`.
-`v0.19.0` is a pre-1.0 **MINOR** release of **147 commits** — 134 changes
-and 13 merges — from **five sprints**: 377 (*Lucene Inspired Benchmark
-Framework*), 378 (*Cypher CSR pair cache miss dedup and temporal map key
-validation*), 379 (*Exact warmup and compare values from recorded
-integers*), 380 (*Benchmark with Portal Base*) and 381 (*Bug Fixing
-261210*).
+`v0.20.0` is a pre-1.0 **MINOR** release of **638 commits** from **five
+sprints**: 382 (*Disk-primary storage architecture with RAM as cache*), 383
+(*Performance optimization 261216*), 384 (*Testing framework*), 386
+(*Prepare for production*) and 388 (*Performance hunting*).
 
-**No exported identifier changed incompatibly, but one on-disk format
-did.** `edgehandles.bin` is written at format 5, which **`v0.18.0` and
-earlier refuse**: back up a store before its first checkpoint under
-`v0.19.0` if a rollback must remain possible. `go.mod` and `go.sum` are
-unchanged.
+**It replaces the storage engine, and it breaks the API and the format on
+disk.** A store of `v0.19.0` needs an offline conversion with
+`cmd/gograph-migrate`, and a program needs changes: see
+[docs/migration-v1.md](docs/migration-v1.md) and the changelog. **`v0.19.0`
+can have damaged data without an error**, for example with `DETACH DELETE`
+of a relationship; the release notes say what to look for.
 
-**What it adds:** the GQL `||` concatenation operator, `STRING + scalar`
-concatenation through `toString()`, a statement memory budget
-(`EngineOptions.MemoryBudget`, `MaxStatementMemory`,
-`MemoryAdmissionWait`), cancellable `ExplainCtx` variants, synchronous
-(Graphalytics CDLP) label propagation, and the `gograph-bench` benchmark
-framework with the 100-question Portal BASE benchmark. On that benchmark
-the single-worker latency sum fell from **98.64 s to 33.34 s**. It also
-fixes an abort that could undo a concurrent acknowledged node write, and
-stricter temporal, duration and list rules now raise errors where
-`v0.18.0` returned `null` or a silent default.
+**What it brings:** graphs larger than memory, an open of a large store in
+milliseconds, backup of a store in use, a check and repair tool, limits on
+the memory and time of a statement, and a Bolt server that the official
+Neo4j drivers accept. **What it costs:** a larger store on disk, and most
+reads were slower than in `v0.19.0` when the two were last compared
+([Performance](#performance)).
 
 The two compliance invariants remain in force: the module is **100 %
 openCypher TCK-compliant at the execution level** (**3 897/3 897
@@ -40,9 +42,9 @@ ACID-compliant**.
 
 The module uses the conventional Go path
 `github.com/FlavioCFOliveira/GoGraph` and is fetchable with
-`go get github.com/FlavioCFOliveira/GoGraph@v0.19.0`. See
+`go get github.com/FlavioCFOliveira/GoGraph@v0.20.0`. See
 [CHANGELOG.md](CHANGELOG.md) and
-[release-notes/v0.19.0.md](release-notes/v0.19.0.md) for the full release
+[release-notes/v0.20.0.md](release-notes/v0.20.0.md) for the full release
 narrative, the behaviour changes a caller must know about, and what the
 release does **not** establish.
 
@@ -53,9 +55,8 @@ release does **not** establish.
 - `github.com/FlavioCFOliveira/GoGraph/graph/adjlist` — mutable, sharded adjacency-list backend
   with copy-on-write snapshots and lock-free reads. It stores a directed
   multigraph: every edge is one directed relationship, and parallel edges and
-  self-loops are kept. Every edge slot carries a stable identity, and adjacency
-  is versioned inside the immutable entry so a snapshot resolves it at one
-  instant.
+  self-loops are kept. Every edge slot carries a stable identity. It has
+  no persistence, no transactions and no version history.
 - `github.com/FlavioCFOliveira/GoGraph/graph/mvcc` — the concurrency-control substrate: a
   transaction clock and shared commit records, a contiguous commit frontier,
   the reclamation horizon and watermark, `Gate` (a weak/strong admission gate),
@@ -80,8 +81,8 @@ release does **not** establish.
 - `github.com/FlavioCFOliveira/GoGraph/graph/index/bsi` — bit-sliced index over one integer
   node property: range predicates and `sum`, `min`, `max` and `count` answered by bitmap
   arithmetic (backs `OPTIONS {indexType: 'bsi'}`).
-- `github.com/FlavioCFOliveira/GoGraph/graph/index/relprop` — relationship-property index over
-  one (relationship type, property) pair, and the relationship-type (LOOKUP) index.
+- `github.com/FlavioCFOliveira/GoGraph/graph/index/relprop` — catalogue entries of the
+  relationship-property and relationship-type (LOOKUP) indexes, which the store keeps.
 - `github.com/FlavioCFOliveira/GoGraph/graph/query` — fluent `MATCH`-style pattern engine.
 - `github.com/FlavioCFOliveira/GoGraph/graph/io/csv` · `graph/io/graphml` · `graph/io/dot` ·
   `graph/io/jsonl` — interchange formats for CSV, GraphML, DOT,
@@ -111,35 +112,29 @@ release does **not** establish.
 ### Storage and persistence (`store/`)
 
 - `github.com/FlavioCFOliveira/GoGraph/store/wal` — Write-Ahead Log with CRC32C framing.
-- `github.com/FlavioCFOliveira/GoGraph/store/snapshot` — atomic on-disk snapshot directories.
+- `github.com/FlavioCFOliveira/GoGraph/store/snapshot` — atomic on-disk snapshot directories of
+  the legacy format; the storage engine does not use them, the migration
+  (`cmd/gograph-migrate`) reads them.
 - `github.com/FlavioCFOliveira/GoGraph/store/txn` — transactional API
   (Begin/Commit/Rollback). **Independent write transactions run concurrently**:
   the single-writer semaphore was retired in `v0.11.0`, so a write-write
   collision is *detected* by MVCC first-updater-wins and returned as a retriable
   error wrapping `mvcc.ErrSerializationConflict`, rather than prevented by
   exclusion.
-- `github.com/FlavioCFOliveira/GoGraph/store/checkpoint` — background WAL → snapshot folder.
-- `github.com/FlavioCFOliveira/GoGraph/store/recovery` — snapshot + WAL replay on open.
+- `github.com/FlavioCFOliveira/GoGraph/store/checkpoint` — fuzzy checkpoints: writes back the dirty
+  pages the WAL describes and moves the redo position forward.
+- `github.com/FlavioCFOliveira/GoGraph/store/recovery` — on open, redoes the WAL from the last
+  checkpoint into the data pages and queues unfinished transactions for rollback
+  through their undo records.
 - `github.com/FlavioCFOliveira/GoGraph/store/csrfile` — mmap-backed Tier 2 CSR file format,
   writer, reader, `Reinterpret` zero-copy helper, deterministic
   fixture generator.
-- `github.com/FlavioCFOliveira/GoGraph/store/bulk` — high-throughput bulk loader bypassing
-  the WAL. Adjacency only: no labels, no properties, and its output is a Tier 2
-  csrfile rather than a store.
-- `github.com/FlavioCFOliveira/GoGraph/store/bulkimport` — offline bulk **import**: builds a
-  labelled property graph and publishes it as a store snapshot, so
-  `recovery.Open` reads it back with no WAL. Loads 20 000 nodes and 200 000 edges
-  in **0.28 s** of process wall clock (a 233 ms import phase, 0.86 M edges/s) —
-  see
-  [docs/benchmarks/bulk-import-2026-07-26.md](docs/benchmarks/bulk-import-2026-07-26.md)
-  and [docs/design-bulk-import.md](docs/design-bulk-import.md). For scale, the
-  Cypher write path loads comparable data (20 000 nodes / 199 941 edges in
-  `UNWIND` batches of 5 000) in **2.056 s**, measured in
-  [docs/benchmarks/threeway-durability-2026-07-27.md](docs/benchmarks/threeway-durability-2026-07-27.md)
-  — down from 35 m 10 s before `#2228` admitted the hash join for writing
-  statements. Those are two different harnesses, so treat them as two figures
-  rather than one ratio. The whole import is atomic; it is not a transaction, it
-  cannot be rolled back, and it requires an empty target directory.
+- `github.com/FlavioCFOliveira/GoGraph/store/bulk` — high-throughput bulk loading that
+  bypasses the transactional write path, in two forms: `bulk.Build` creates a
+  paged store in an empty directory from streams of nodes (keys, labels,
+  properties) and relationships (types, weights, properties), with indexes and
+  constraints, and is what `cmd/gograph-import` runs; `bulk.Loader` takes
+  adjacency only (no labels, no properties) and produces a Tier 2 csrfile.
 
 ### Cypher engine (`cypher/`)
 
@@ -148,8 +143,8 @@ release does **not** establish.
   transaction (`BeginReadTx`) is **snapshot isolated across all of its
   statements**; an explicit write transaction (`BeginTx`) holds no lock, so two
   clients can hold open write transactions and both make progress.
-  `Engine.NewSession` returns a `Session` giving **read-your-own-writes** across
-  transactions.
+  Every statement sees **every commit acknowledged before it began**, to whatever
+  caller.
 - `github.com/FlavioCFOliveira/GoGraph/cypher/parser` · `cypher/ast` · `cypher/sema` ·
   `cypher/ir` · `cypher/exec` — parser-to-execution
   pipeline with plan-cache, `EXPLAIN` of the **physical** plan, `PROFILE` with
@@ -170,98 +165,38 @@ release does **not** establish.
   `neo4j-go-driver` v5 and `cypher-shell`, with TLS certificate
   hot-reload and graceful shutdown. Nodes, relationships and paths are sent as
   Bolt **structures** (so the official driver materialises them as
-  `dbtype.Node`/`Relationship`/`Path`), each connection owns a `cypher.Session`
-  for read-your-own-writes, and open transactions are **operable** — bounded by
+  `dbtype.Node`/`Relationship`/`Path`), a statement sees every commit acknowledged
+  before it over any connection, and open transactions are **operable** — bounded by
   idle time and per-principal count, and listable and terminable through an
   operator API. Engine-wide memory ceilings are bounded by default and derived
   from a container's cap where one exists.
 
+**To run GoGraph in production, start with [docs/production.md](docs/production.md)**: configuration, limits,
+monitoring, backup, upgrade and the known limits.
+
 Subsystem references: [docs/persistence.md](docs/persistence.md)
-(WAL, snapshots, recovery) · [docs/tier2.md](docs/tier2.md) (csrfile)
+(opening a store, durability, recovery, backup and restore, stopped stores, upgrade) · [docs/tier2.md](docs/tier2.md) (csrfile)
 · [docs/io.md](docs/io.md) (interchange formats)
 · [docs/algorithms.md](docs/algorithms.md) (algorithms catalogue)
 · [docs/cypher.md](docs/cypher.md) (Cypher engine)
-· [docs/bolt.md](docs/bolt.md) (Bolt server).
+· [docs/bolt.md](docs/bolt.md) (Bolt server)
+· [docs/migration-v1.md](docs/migration-v1.md) (migrating a previous-engine store)
+· [docs/operations-larger-than-ram.md](docs/operations-larger-than-ram.md) (operating a store larger than RAM)
+· [docs/semver.md](docs/semver.md) (versioning, format versions,
+[supported platforms](docs/semver.md#supported-platforms)).
 
 ## Examples
 
-The `examples/` directory contains **37 runnable demonstrations**, numbered
-`01`–`37`. They are not part of the module — nothing in GoGraph imports them —
-they are exercise harnesses and usage simulators: each drives real features
-under realistic conditions and emits telemetry, and **every one can produce a
-pprof profile**. See [examples/README.md](examples/README.md) for the full
-categorized index with per-example links and run commands.
-
-### Basics
-
-- **01_basic** — Dijkstra on a small European routing graph.
-- **02_property_graph** — labels + typed properties + indexed query.
-- **03_advanced_algorithms** — BFS, Dijkstra, Brandes betweenness, and PageRank composed over one CSR snapshot.
-
-### Persistence and out-of-core
-
-- **04_persistence** — WAL transactions + recovery.
-- **05_out_of_core** — Tier 2 csrfile + mmap + semi-external PageRank.
-- **17_transactional_log** — WAL + background checkpointer + crash-recovery walk-through.
-- **18_oocore_pipeline** — CSV → CSR → csrfile → mmap → semi-external BFS + PageRank.
-- **21_typed_recovery** — generic `recovery.Open[N, W]` over an `(int64, float64)` graph with typed properties; round-trips through a v2 snapshot.
-
-### Cypher and Bolt
-
-- **22_cypher** — Cypher execution engine social-graph demo: label scan with `ORDER BY`, `WHERE` filter, relationship pattern, and `CREATE` — values printed in human-readable form.
-- **23_bolt_server** — Bolt v5 server round-trip: a real `neo4j-go-driver` v5 client runs a Cypher query over the wire, then the server shuts down cleanly with no goroutine leak.
-- **24_social_network_cli** — interactive CLI over a persistent LPG social network (WAL + recovery + Cypher queries).
-- **25_software_house_api** — multi-layer LPG REST API over a software-house domain (Code/Work/People entities).
-
-### Interchange
-
-- **06_csv_import** — CSV read / write + JSON Lines.
-- **07_graphml_roundtrip** — GraphML read / write + DOT.
-
-### Algorithms
-
-- **08_pagerank** — PageRank on a directed authority web, ranking pages from most to least important with distinct ranks.
-- **09_leiden** — community detection on two cliques + bridge.
-- **10_dimacs9_routing** — DIMACS 9 synthetic road network + a concrete Dijkstra SSSP query with a reconstructed shortest path.
-- **14_routing_alternatives** — Dijkstra, Yen k-shortest, and A\* with a coordinate-based Euclidean heuristic that expands fewer nodes for the same optimal cost.
-- **15_task_assignment** — Hungarian (cost-minimising) + Hopcroft-Karp (cardinality).
-- **16_centrality_analytics** — Brandes betweenness + label propagation.
-
-### Real-world recipes
-
-- **11_social_network** — labels + PageRank + Leiden + friend-of-friend recommendations.
-- **12_build_dependency** — topological sort + Tarjan SCC for circular-dependency detection.
-- **13_network_reliability** — Hopcroft-Tarjan SPOF analysis + max-flow with the limiting min-cut bottleneck, both over the same network.
-- **19_pattern_query** — multi-hop MATCH-style queries combining labels and property predicates.
-- **20_concurrent_reads** — multiple algorithms run concurrently over a shared immutable CSR.
-- **28_negative_weights** — negative-weight routing.
-- **29_all_pairs** — all-pairs shortest paths.
-- **30_min_spanning_tree** — minimum spanning tree as a least-cost backbone.
-- **32_euler** — Eulerian circuits for route inspection.
-
-### Concurrency, MVCC and isolation
-
-- **27_concurrent_txn** — concurrent transaction isolation, with a conserved-total oracle.
-- **33_generation_swap** — generation snapshot-swap on a read-mostly workload.
-- **35_mvcc_mixed_workload** — reader latency under a mixed OLTP-and-analytics workload.
-- **36_mvcc_snapshot_topology** — snapshot isolation on the topology dimension.
-- **37_mvcc_write_contention** — MVCC under concurrent **writers**.
-
-### Scale, observability and operations
-
-- **26_social_scale_bench** — social-network scale benchmark; the reference harness for planner and execution work.
-- **31_metrics_observability** — the `metrics` seam exported in Prometheus format.
-- **34_bolt_transactions** — Bolt transactions, writes, auth and TLS.
-
-Run any example with `go run ./examples/<NAME>/`, and `-h` to see its flags.
-Every example binds one identical profiling contract from
-`examples/internal/exprof`: **`-profile-dir`** writes `cpu.pprof` and
-`heap.pprof`, and **`-trace`** writes a `runtime/trace`. Both are **inert by
-default** — with neither flag set no profiler runs and not one byte reaches the
-example's output, which is what lets each example's regression test pin its
-deterministic output unedited. Flags beyond those two vary per example.
+The `examples/` directory and its example programs were removed in `678ffd0e`,
+during the switch to the paged storage engine; the module currently ships no
+example programs. The runnable `Example` functions in the packages' test files
+remain, for example in [`cypher/example_test.go`](cypher/example_test.go).
 
 ## Getting Started
+
+The programs below hold their data in memory. For a store on disk, see
+[docs/persistence.md](docs/persistence.md#3-opening-a-store); for Cypher,
+[docs/cypher.md](docs/cypher.md#quick-start).
 
 ```go
 package main
@@ -319,8 +254,7 @@ The pipeline runs, in this order, `go mod tidy`, `gofmt`, `go vet`,
 `go build`, `govulncheck`,
 `golangci-lint run`, and then the three test phases — the
 uninstrumented phase, the serial timing phase, and the short test
-layer under the race detector (`go test -race` over every package except
-`./examples/...`, which `make test-examples` runs deliberately). The order is
+layer under the race detector (`go test -race` over every package). The order is
 deliberate: every check that concludes in seconds runs before any test
 phase, so a lint or vet failure costs seconds rather than the whole
 suite, and the module suite runs **exactly once**. It must be green
@@ -335,177 +269,37 @@ correctness, never on a quality metric.
 
 ## Performance
 
-**The authoritative, per-release record for this release is
-[docs/benchmarks/v0.14.1.md](docs/benchmarks/v0.14.1.md)** — the arms, the two noise floors,
-the adjudication rule, the load conditions, every rejected row, and reproduce commands. This
-section is a summary, not a second source.
+The record of this release is [docs/benchmarks/v0.20.0.md](docs/benchmarks/v0.20.0.md), with the commits, hosts and sources of
+every figure. No benchmark campaign was run for the tag.
 
-**`v0.14.1` was measured against `v0.14.0` first-hand, on three arms.** `A` is tag `v0.14.0`
-(`7c59a02c`), `B` is the release tree (`efd32fb9`), and **`B2` is a second, independent
-compilation of that same `v0.14.1` tree** — byte-identical to `B` by sha256 on all eighteen
-packages, so `B` vs `B2` is one binary measured against itself in the same rounds, at the same
-concurrency levels, under the same load as the signal it calibrates. All three were compiled
-once each by the same `go1.27.1`, then run **interleaved with the arm order rotated every
-round**, `-race` off, `n=6`, load-gated per round: **192 invocations, 192 exiting 0**, across
-150.9 minutes on 2026-09-08/09. `go.mod` and `go.sum` are byte-identical between the trees.
+**Against `v0.19.0`**, measured before the last performance sprint and not repeated (new divided by old, for stores of 10,000 and of
+1,000,000 nodes and relationships, on a Raspberry Pi):
 
-**The noise floor is scale- and kind-dependent, and that governs every verdict below.** A
-byte-identical binary measured against itself drifted **0.49 % at the median and 1.95 % at the
-p95** over 243 comparisons — but produced a **statistically significant −26.13 %** on one
-1024-goroutine cell. Serial millisecond-scale benchmarks are where this host is trustworthy
-(same-code maximum **1.68 %** over 84 comparisons); oversubscribed cells below 10 µs are where
-it is not. A delta is a finding only when it is significant **and** exceeds its own
-population's same-code envelope. **25 rows reached `p<0.05`; 11 are findings, 5 inconclusive,
-9 rejected as noise.** `allocs/op` behaves oppositely — **0.00 % at the median and the p95** —
-so every allocation delta below is real.
+| | Factor |
+|---|---|
+| Point lookup by index | 1.7 and 1.8 |
+| Scan with a filter | 5.3 and 2.6 |
+| Durable single commits | about 1 |
+| Store on disk | 5.0 and 3.5 |
+| Open of the larger store | 5.84 s to 21 ms |
+| Peak memory of reads, larger store | 0.50 |
 
-**What a consumer actually feels: the Cypher read path is unchanged, and that is the result.**
-
-| Goroutines | 1 | 8 | 64 | 256 | 1024 |
-|---|---:|---:|---:|---:|---:|
-| `ReadTx_LockFree` `v0.14.0` → `v0.14.1` | 3.053 → 3.040 µs | 1.653 → 1.653 µs | 2.149 → 2.236 µs | 2.719 → 2.823 µs | 4.619 → 4.798 µs |
-| `ReadTx_WriterLock` `v0.14.0` → `v0.14.1` | 101.0 → 101.6 µs | 24.78 → 24.75 µs | 23.75 → 23.99 µs | 24.84 → 25.10 µs | 28.35 → 29.49 µs |
-
-**Not one cell is significant** (smallest `p` = 0.066), and the block's same-binary floor
-geomean of **−4.57 %** is larger than its effect geomean of +1.78 % — the floor exceeds the
-signal. The 64/256/1024 cells carry a same-code drift of up to −26.13 % in this very
-campaign, so the apparent +3.8 % there is **not** reported as a result. Note `ns/op` under
-`RunParallel` is inverse *aggregate* throughput, not per-goroutine latency.
-
-**The `ORDER BY` key hoist is the release's clearest gain, and the whole family moves
-together.** #2662 hoists a non-projected sort key into its own hidden column so the projection
-stops materialising the whole node per row:
-
-| Benchmark | `v0.14.0` | `v0.14.1` | Δ | p |
-|---|---:|---:|---:|---:|
-| `BoundedOrder/n=000110/Top` | 1.442 ms | **1.402 ms** | **−2.75 %** | 0.020 |
-| `BoundedOrder/n=000010/Top` | 1.410 ms | **1.374 ms** | **−2.56 %** | 0.005 |
-| `BoundedOrder/n=010010/Top` | 4.858 ms | **4.756 ms** | **−2.10 %** | 0.005 |
-| `BoundedOrder/n=000110/Sort` | 8.487 ms | **8.373 ms** | **−1.34 %** | 0.045 |
-
-Nine of the ten `BoundedOrder` rows move the same way; the four above clear their band's
-1.28 % bar. A coherent family is stronger evidence than any single row.
-
-**`v0.14.1` gives back the largest regression `v0.14.0` published.**
-`AllNodesScan_PerNodeAllocCost` — named in `v0.14.0`'s own report as **that release's biggest
-cost at +7.11 %**, when per-node db-hits counting was added to exactly this path — measures
-**11.60 µs → 10.98 µs (−5.39 %, `p=0.005`)**. Across six rounds `B` and `B2` agree to 0.4 %
-while `A` sits 5.4 % above both, every time. Separately,
-`ExpandDir_InVsOut_Baseline/OUT_deg1_sources`, `v0.14.0`'s **+3.46 %** regression, is back to
-parity at **+0.10 %**.
-
-**And the costs, because a README that lists only wins is not a faithful one.**
-
-| Benchmark | `v0.14.0` → `v0.14.1` | Δ | p |
-|---|---:|---:|---:|
-| `cypher/exec` `ExpandOut_PerEdge_SingleSource/K=4096` | 78.10 → 83.21 µs | **+6.54 %** | 0.005 |
-| `cypher/exec` `ExpandDir_InVsOut_Baseline/IN_deg1_sources` | 93.27 → 98.69 µs | **+5.81 %** | 0.005 |
-| `cypher/exec` `ExpandOut_PerEdge_SingleSource/K=65536` | 1.271 → 1.327 ms | **+4.37 %** | 0.005 |
-| `bolt/server` `MsgObserve_RealBackend` | 68.17 → 69.63 ns | **+2.13 %** | 0.031 |
-
-**They are not systemic.** Eleven of the fourteen `Expand*` rows are flat, including all four
-`ExpandIn_PerEdge_*` (−0.53 % to +0.42 %) and all four `ExpandIn_TypeFiltered_*` (−0.57 % to
-+0.30 %). The cost is confined to the OUT single-source per-edge path and the IN deg1-sources
-baseline. `cypher/exec/expand.go` changed in this window, which is the obvious candidate —
-but **attribution is a hypothesis, not established**: no arm was built with the destination-
-label admission disabled.
-
-**Allocations moved, and every figure here is real because the floor is exactly zero.**
-`CountAllNodes` goes **27 → 28 `allocs/op`** and **3 296 → 3 488 `B/op`** with *every sample
-equal in both arms* — #2777's "one integer add per `Init`" showing up exactly where it should
-— and the count-pushdown paths take **+16 `B/op`**. `ReadTx_WriterLock` takes **+2
-`allocs/op` and +352 `B/op`** identically at all five concurrency levels, plausibly #2814's
-plan footprint. **No allocation count fell, and none rose by more than two.**
-
-**Durable write throughput, at the concurrency levels the module publishes**
-(`store/txn` `BenchmarkCommitConcurrent`, median of 6, re-measured at both trees):
-
-| Writers | 1 | 8 | 64 | 256 | 1024 |
-|---|---:|---:|---:|---:|---:|
-| `v0.14.0` | 3.732 ms | 866.4 µs | 121.5 µs | 31.31 µs | *not measured* |
-| `v0.14.1` | 3.713 ms | 897.2 µs | 120.3 µs | 31.22 µs | *not measured* |
-| scaling vs own level 1 (`v0.14.1`) | 1.00× | 4.14× | 30.87× | **118.93×** | — |
-
-**The durable commit path scales 119× from 1 to 256 concurrent writers and is unchanged.**
-Three of four cells are non-significant; `goroutines=8` at +3.56 % is reported
-**inconclusive** rather than as a result. **This instrument stops at 256**, so the published
-1024 level remains unmeasured for durable commits.
-
-**The controls confirm the harness rather than the code.** No file under `search/` changed in
-this window, and all five headline benchmarks are non-significant:
-
-| Operation | `v0.14.1` | vs `v0.14.0` |
-|---|---|---|
-| `search.Dijkstra` (post-warmup, reusable state) | 8.081 ms, **0 B, 0 allocs** | `~` (p=0.471) |
-| `search.Dijkstra` (large) | 8.123 ms | `~` (p=0.471) |
-| `search.BFS` direction-optimising (power law) | 28.50 ms, **0 B, 0 allocs** | `~` (p=0.066), the largest — **unresolved, not flat** |
-| `search.Yen` k=100 | 14.49 ms | `~` (p=0.471) |
-| `centrality.Brandes` (random graph) | 7.776 ms | `~` (p=0.173) |
-
-**The zero-allocation hot-path mandate holds, verified rather than asserted:** `allocs/op` is
-identical on `Dijkstra_PostWarmup` and `BFSDirectionOpt_PowerLaw` with **every sample equal**
-in both arms.
-
-**The durability fix is priced, and it has no baseline because it is new.** The five
-`store/checkpoint` benchmarks do not exist at `v0.14.0`, so nothing is compared and nothing is
-carried over. Measured within this release: reading the snapshot back costs **14.73 ms against
-a 150.3 ms checkpoint — 9.8 %** — and #2780's decode pass adds **0.46 ms** on top, 0.31 % of a
-checkpoint, with `MapperDecodeOnly` at 235.6 µs carrying no filesystem call at all.
-
-**`bolt/server` closes a gap `v0.14.0` named as its own.** That report recorded the whole
-`TxBookkeeping_*` family as unmeasured; all 24 `bolt/server` benchmarks were run here,
-including its eleven, and **none is significant**.
-
-**What this release does not establish.** **`cypher` is sampled, not covered — 60 of 149
-benchmark functions**, the full sweep costing 454 s per arm against 204 s for the targeted
-set, which is disproportionate for a patch release. `graph/index{,/btree,/hash}`,
-`graph/lpg`, `store/snapshot`, `store/wal` and six further concurrency ladders were sized and
-**dropped**, each with its reason recorded. **Latency percentiles at the published
-concurrency levels are unmeasured for an eighth consecutive cycle**; 1 024 concurrent writers
-on the durable path is unmeasured; on-disk footprint growth is unmeasured; `bench/mtaudit`'s
-engine-under-writer ladder remains the highest-value measurement not made, now for three
-releases. The soak and nightly layers were not run, no `-race` figures and no profiles were
-captured, **attribution is established for nothing**, and everything here is **one host, one
-architecture**: Apple M4, 10 cores, `darwin/arm64`, macOS 26.6.2. The floors above are
-properties of that host and the adjudication bars derived from them do not transfer.
-
-> **Reproduce:** the exact commands — the three-arm interleaved harness, the load gate, the
-> whole-campaign load sampler and the noise-floor procedure — are in
-> [docs/benchmarks/v0.14.1.md](docs/benchmarks/v0.14.1.md) §7 and were used verbatim from
-> [docs/benchmarks/v0.14.1-raw/](docs/benchmarks/v0.14.1-raw/); the general workflow is
-> `make bench BENCH_PATTERN=. BENCH_COUNT=5` and [docs/profiling.md](docs/profiling.md).
-> Hardware deltas should be reported in CHANGELOG.md alongside any number that regresses
-> beyond the local `benchstat` regression gate (`scripts/bench_gate.sh`), which is run
-> locally to compare a candidate against its baseline before the change lands.
-
-**Figures from earlier releases, kept and labelled rather than relabelled.** The following are
-**not** `v0.14.1` measurements and were not re-measured by this campaign: the conditional
-join-reorder result (`ZZReorderSkewed/reorder=on`, **267.155 ms → 2.723 ms, −98.98 %**) is a
-**`v0.13.0` → `v0.14.0`** figure from the `v0.14.0` campaign, and fires only when
-`RefreshStatistics` has run on a qualifying disjoint two-component shape; `Mapper.Intern`
-(hot key, uncontended) at **8.67 ns/op, 0 B, 0 allocs** is carried forward from **`v0.11.0`**;
-and the 1 024-level durable write rate of **111,483 ops/s** (store API) / **115,301 ops/s**
-(Cypher engine) at 422.05 commits per fsync is **`v0.11.0`**'s and has not been re-measured
-since.
-
+**The last performance sprint** then cut the time of 14 LDBC reads to 0.21 to 0.36, and that of 93 Portal BASE questions to 0.59 on
+average, against the commit before it (Apple M4, data on a RAM drive). A statement whose plan is not in the cache became 12 %
+slower: use parameters.
 
 Per-release reports live in [docs/benchmarks/](docs/benchmarks/), one per tag;
 per-change tracking is in [docs/benchmarks/history/](docs/benchmarks/history/)
 with the narrative ledger at
-[history/LEDGER.md](docs/benchmarks/history/LEDGER.md). The allocation-only
-comparison of these same two trees, taken on a host that was **not** quiet and
-which therefore makes no timing claim, is
-[v0130-vs-v0140-2026-09-06.md](docs/benchmarks/v0130-vs-v0140-2026-09-06.md).
-The end-to-end comparison of `v0.10.0` against the tree as it stood on
-2026-08-10 — five sprints before the `v0.11.0` tag, and including the
-regressions — is
-[release-delta-v0.10.0-to-head-2026-08-10.md](docs/benchmarks/release-delta-v0.10.0-to-head-2026-08-10.md).
+[history/LEDGER.md](docs/benchmarks/history/LEDGER.md). To measure a change:
+`make bench BENCH_PATTERN=. BENCH_COUNT=5`, [docs/profiling.md](docs/profiling.md) and
+[docs/benchmark-framework.md](docs/benchmark-framework.md).
 
 ## Module Layout
 
 ```
 graph/                    — core types: NodeID, Graph[N,W] contract, sharded Mapper
-graph/adjlist             — mutable copy-on-write adjacency list, version-chained per slot
+graph/adjlist             — mutable copy-on-write adjacency list
 graph/csr                 — immutable Compressed Sparse Row snapshot (reader-side)
 graph/generation          — refcount-protected Publisher for atomic snapshot rotation
 graph/mvcc                — transaction clock, commit records, commit frontier, reclamation
@@ -517,7 +311,7 @@ graph/index/label         — Roaring-bitmap inverted label index
 graph/index/hash          — sharded hash exact-match property index
 graph/index/btree         — order-preserving range property index
 graph/index/bsi           — bit-sliced integer property index (ranges and aggregates)
-graph/index/relprop       — relationship-property and relationship-type (LOOKUP) indexes
+graph/index/relprop       — catalogue entries of the relationship indexes
 graph/query               — fluent MATCH-style pattern engine
 graph/io/csv              — edge-list CSV reader and writer
 graph/io/graphml          — GraphML XML reader and writer
@@ -532,14 +326,14 @@ search/extern             — semi-external BFS/PageRank over a Tier 2 reader
 search/flow               — Dinic, Edmonds-Karp, push-relabel, Stoer-Wagner, MCMF
 
 store/wal                 — versioned, CRC32C-checksummed Write-Ahead Log
-store/snapshot            — atomic snapshot directories with manifest and per-file CRC
+store/snapshot            — legacy-format snapshot directories, read by the migration only
 store/txn                 — transactions (Begin/Commit/Rollback); writers run CONCURRENTLY,
                             collisions detected by MVCC rather than prevented
-store/checkpoint          — background WAL → snapshot folder goroutine
-store/recovery            — snapshot + WAL replay on open
+store/checkpoint          — fuzzy checkpoints: dirty-page write-back, redo position advance
+store/recovery            — WAL redo from the last checkpoint on open; unfinished
+                            transactions rolled back through their undo records
 store/csrfile             — mmap'd Tier 2 CSR file format (versioned, 64-byte aligned)
-store/bulk                — high-throughput bulk ingestion bypassing the WAL (adjacency only)
-store/bulkimport          — offline import: labelled property graph → published store snapshot
+store/bulk                — bulk loading: bulk.Build → paged store; bulk.Loader → Tier 2 csrfile
 
 cypher/                   — openCypher parser, planner and execution engine; snapshot-isolated
                             read transactions, lock-free write transactions, Session (RYOW)
@@ -557,7 +351,7 @@ bolt/server               — TCP server for neo4j-go-driver v5 / cypher-shell; 
 ds/                       — supporting data structures (Union-Find, ...)
 metrics/                  — public observability seam (SetBackend, counters, gauges, latency)
 
-cmd/gograph-import        — offline CSV → store importer (see store/bulkimport)
+cmd/gograph-import        — offline CSV → paged store importer (store/bulk.Build)
 
 bench/ldbc                — LDBC SNB SF1 / SF10 benchmark harness
 bench/dimacs9             — DIMACS 9 USA-road SSSP benchmark
@@ -580,26 +374,63 @@ internal/goldens          — golden-file assertion helper with -update and atom
 See [docs/test-battery.md](docs/test-battery.md) for the production-readiness
 test battery guide and the add-new-shape recipe.
 
-examples/                 — 37 runnable example programs, each pprof-able (see "Examples")
 ```
 
 ## Labelled Property Graph + Query Example
 
+The same code runs as `Example_labelledPropertyGraph` in
+[`cypher/example_test.go`](cypher/example_test.go), so `go test ./cypher`
+compiles it and checks its output.
+
 ```go
-g := lpg.New[string, int64](adjlist.Config{})
-g.SetNodeLabel("alice", "Person")
-g.SetNodeLabel("alice", "Admin")
-g.SetNodeProperty("alice", "age", lpg.Int64Value(30))
-g.AddEdge("alice", "bob", 1)
+package main
 
-c := csr.BuildFromAdjList(g.AdjList())
-e := query.New(g, c)
+import (
+	"context"
+	"fmt"
 
-for _, n := range e.Match().Vertex(
-    query.WithLabel[string, int64]("Admin"),
-    query.WithProperty[string, int64]("age", lpg.Int64Value(30)),
-).Collect() {
-    fmt.Println(n)
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+)
+
+func main() {
+	g, err := lpg.New[string, float64](lpg.Config{}, codec.String(), codec.Float64Weight())
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer func() { _ = g.Close() }()
+
+	for _, err := range []error{
+		g.SetNodeLabel("alice", "Person"),
+		g.SetNodeLabel("alice", "Admin"),
+		g.SetNodeProperty("alice", "age", lpg.Int64Value(30)),
+		g.SetNodeLabel("bob", "Person"),
+		g.AddEdgeLabeled("alice", "bob", 1, "KNOWS"),
+	} {
+		if err != nil {
+			fmt.Println("error:", err)
+			return
+		}
+	}
+
+	eng := cypher.NewEngine(g)
+	res, err := eng.Run(context.Background(),
+		"MATCH (a:Admin {age: 30})-[:KNOWS]->(b:Person) RETURN a.age AS age, count(b) AS friends", nil)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	defer res.Close()
+	for res.Next() {
+		rec := res.Record()
+		fmt.Println("age:", rec["age"], "friends:", rec["friends"])
+	}
+	if err := res.Err(); err != nil {
+		fmt.Println("error:", err)
+	}
+	// Output: age: 30 friends: 1
 }
 ```
 

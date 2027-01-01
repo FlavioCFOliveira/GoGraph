@@ -29,8 +29,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // pvFixture is one graph over (:N {k:<name>}) nodes. Every node named by an
@@ -69,7 +68,7 @@ var pvFixtures = []pvFixture{
 
 func pvEngine(t *testing.T, fx pvFixture) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	names := []string{"a", "b", "c"}
 	for _, e := range fx.edges {

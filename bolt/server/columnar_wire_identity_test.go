@@ -20,8 +20,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // encodeAllRecords drains res and returns the concatenated Bolt RECORD wire bytes
@@ -34,7 +34,9 @@ func encodeAllRecords(t *testing.T, res *cypher.Result, boltMajor uint8) []byte 
 	width := len(res.Columns())
 	dst := make([]packstream.Value, width)
 	for res.Next() {
-		fillRowRawScalar(dst, res, boltMajor)
+		if err := fillRowRawScalar(dst, res, boltMajor); err != nil {
+			t.Fatalf("fillRowRawScalar: %v", err)
+		}
 		if err := encodeRecordFast(enc, dst); err != nil {
 			t.Fatalf("encodeRecordFast: %v", err)
 		}
@@ -50,7 +52,7 @@ func encodeAllRecords(t *testing.T, res *cypher.Result, boltMajor uint8) []byte 
 
 func TestColumnarProjection_BoltWireByteIdentity(t *testing.T) {
 	build := func() *lpg.Graph[string, float64] {
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := lpgtest.StringFloat64(t)
 		add := func(key string, v lpg.PropertyValue, set bool) {
 			if err := g.AddNode(key); err != nil {
 				t.Fatalf("AddNode(%s): %v", key, err)
@@ -72,8 +74,12 @@ func TestColumnarProjection_BoltWireByteIdentity(t *testing.T) {
 		return g
 	}
 
+	// One graph serves both engines: the paged engine's node ids (and so the
+	// scan order) depend on its allocator stripes, so two separately built
+	// graphs need not scan in the same order.
 	for _, boltMajor := range []uint8{4, 5} {
-		eng := cypher.NewEngine(build())
+		g := build()
+		eng := cypher.NewEngine(g)
 		colRes, err := eng.Run(context.Background(), "MATCH (n) RETURN n.val AS v", nil)
 		if err != nil {
 			t.Fatalf("columnar Run: %v", err)
@@ -81,7 +87,7 @@ func TestColumnarProjection_BoltWireByteIdentity(t *testing.T) {
 		colBytes := encodeAllRecords(t, colRes, boltMajor)
 		_ = colRes.Close()
 
-		engRow := cypher.NewEngine(build())
+		engRow := cypher.NewEngine(g)
 		rowRes, err := engRow.Run(context.Background(), "MATCH (n) RETURN coalesce(n.val) AS v", nil)
 		if err != nil {
 			t.Fatalf("row Run: %v", err)

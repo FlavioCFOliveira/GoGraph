@@ -6,8 +6,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // Relationship-isomorphism (cyphermorphism, the "no repeated relationship"
@@ -23,7 +22,7 @@ import (
 
 func relUniqEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	return cypher.NewEngine(g)
 }
 
@@ -48,6 +47,7 @@ func relUniqCount(t *testing.T, eng *cypher.Engine, query string) int64 {
 // patterns over a graph with a single a->b edge must NOT both bind that edge.
 // The result must be 0 rows, not 1.
 func TestRelUniqueness_CommaOneEdge(t *testing.T) {
+	t.Parallel()
 	eng := relUniqEngine(t)
 	runSetup(t, eng, "CREATE (a:N{k:0})-[:R]->(b:N{k:1})")
 
@@ -62,6 +62,7 @@ func TestRelUniqueness_CommaOneEdge(t *testing.T) {
 // TestRelUniqueness_CommaConnectedControl is the connected-path control. A
 // single connected pattern was always enforced correctly; it must STAY 0.
 func TestRelUniqueness_CommaConnectedControl(t *testing.T) {
+	t.Parallel()
 	eng := relUniqEngine(t)
 	runSetup(t, eng, "CREATE (a:N{k:0})-[:R]->(b:N{k:1})")
 
@@ -77,6 +78,7 @@ func TestRelUniqueness_CommaConnectedControl(t *testing.T) {
 // SEPARATE MATCH clauses: two distinct rel variables in different clauses may
 // bind the same edge. This must remain 1 (no regression / not over-restricted).
 func TestRelUniqueness_CrossClauseControl(t *testing.T) {
+	t.Parallel()
 	eng := relUniqEngine(t)
 	runSetup(t, eng, "CREATE (a:N{k:0})-[:R]->(b:N{k:1})")
 
@@ -92,6 +94,7 @@ func TestRelUniqueness_CrossClauseControl(t *testing.T) {
 // the IR builds via the CorrelatedApply branch (the leading node `a` is shared
 // between the two comma patterns). The single edge may not bind both r1 and r2.
 func TestRelUniqueness_CommaSharedVar(t *testing.T) {
+	t.Parallel()
 	eng := relUniqEngine(t)
 	runSetup(t, eng, "CREATE (a:N{k:0})-[:R]->(b:N{k:1})")
 
@@ -109,6 +112,7 @@ func TestRelUniqueness_CommaSharedVar(t *testing.T) {
 // distinct out-edges of `a` number 2; the two pairs where r1==r2 are excluded
 // by uniqueness, leaving exactly 2 rows.
 func TestRelUniqueness_CommaDistinctEdgesKept(t *testing.T) {
+	t.Parallel()
 	eng := relUniqEngine(t)
 	runSetup(t, eng,
 		"CREATE (a:N{k:0}), (b:N{k:1}), (c:N{k:2}), (a)-[:R]->(b), (a)-[:R]->(c)")
@@ -128,6 +132,7 @@ func TestRelUniqueness_CommaDistinctEdgesKept(t *testing.T) {
 // Graph: one a->b edge. `(a)-[r]->(b),(a)-[*1]->(b)` must yield 0 rows because
 // the only length-1 path from a to b uses the edge already bound to r.
 func TestRelUniqueness_CommaVLEExcludesPriorEdge(t *testing.T) {
+	t.Parallel()
 	eng := relUniqEngine(t)
 	runSetup(t, eng, "CREATE (a:N{k:0})-[:R]->(b:N{k:1})")
 

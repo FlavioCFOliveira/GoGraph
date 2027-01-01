@@ -13,41 +13,21 @@ package cypher_test
 
 import (
 	"context"
-	"errors"
-	"path/filepath"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
-// deleteWALRecOpts returns recovery options for the delete durability tests.
-func deleteWALRecOpts() recovery.Options[string, float64] {
-	return recovery.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	}
-}
-
-// deleteWALEngineRun opens a fresh WAL-backed engine over g+w, runs each
-// query to full completion (drain + Close), then closes the WAL writer so
-// the caller can reopen for recovery. It does NOT checkpoint — this exercises
-// the pure WAL replay path so a missing OpRemoveNode frame is immediately
-// observable on reopen.
-func deleteWALEngineRun(t *testing.T, g *lpg.Graph[string, float64], w *wal.Writer, queries ...string) {
+// deleteWALEngineRun runs each query to full completion (drain + Close) on
+// the engine over st, then reopens st so the caller reads what recovery
+// returned. The store's clean close checkpoints, and recovery replays what the
+// checkpoint did not cover; either way a missing removal record shows as a
+// resurrected node.
+func deleteWALEngineRun(t *testing.T, st *portIStore, queries ...string) {
 	t.Helper()
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	eng := cypher.NewEngineWithStore(store)
 	ctx := context.Background()
 	for _, q := range queries {
-		res, err := eng.RunAny(ctx, q, nil)
+		res, err := st.eng.RunAny(ctx, q, nil)
 		if err != nil {
 			t.Fatalf("RunAny(%q): %v", q, err)
 		}
@@ -61,9 +41,7 @@ func deleteWALEngineRun(t *testing.T, g *lpg.Graph[string, float64], w *wal.Writ
 			t.Fatalf("Close(%q): %v", q, cerr)
 		}
 	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("wal.Close: %v", err)
-	}
+	st.Reopen()
 }
 
 // TestCypher_DeleteWALDurability_DELETE verifies that a Cypher DELETE
@@ -72,51 +50,23 @@ func deleteWALEngineRun(t *testing.T, g *lpg.Graph[string, float64], w *wal.Writ
 // Sequence:
 //
 //  1. Open1: CREATE 2 nodes — (:A {name:'keep'}), (:B {name:'gone'})
-//  2. Open2 (WAL replay): MATCH (n:B) DELETE n
-//  3. Open3 (WAL replay): assert count(n)==1, MATCH (n:B) returns 0 rows.
+//  2. Open2 (recovery): MATCH (n:B) DELETE n
+//  3. Open3 (recovery): assert count(n)==1, MATCH (n:B) returns 0 rows.
 func TestCypher_DeleteWALDurability_DELETE(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	walPath := filepath.Join(dir, "wal")
+	st := portINewStore(t, store.Options[string, float64]{})
 	ctx := context.Background()
 
 	// open 1: create both nodes.
-	w1, err := wal.Open(walPath)
-	if err != nil {
-		t.Fatalf("open1 wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w1.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	g1 := lpg.New[string, float64](adjlist.Config{})
-	deleteWALEngineRun(t, g1, w1,
+	deleteWALEngineRun(t, st,
 		`CREATE (:A {name:'keep'}), (:B {name:'gone'})`,
 	)
 
-	// open 2 (WAL replay): delete the :B node.
-	res2, err := recovery.Open[string, float64](dir, deleteWALRecOpts())
-	if err != nil {
-		t.Fatalf("open2 recovery.Open: %v", err)
-	}
-	w2, err := wal.Open(walPath)
-	if err != nil {
-		t.Fatalf("open2 wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w2.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	deleteWALEngineRun(t, res2.Graph, w2, `MATCH (n:B) DELETE n`)
+	// open 2 (recovery): delete the :B node.
+	deleteWALEngineRun(t, st, `MATCH (n:B) DELETE n`)
 
-	// open 3 (WAL replay): assert the deleted node is gone.
-	res3, err := recovery.Open[string, float64](dir, deleteWALRecOpts())
-	if err != nil {
-		t.Fatalf("open3 recovery.Open: %v", err)
-	}
-	eng3 := cypher.NewEngine(res3.Graph)
+	// open 3 (recovery): assert the deleted node is gone.
+	eng3 := st.eng
 
 	// MATCH (n) RETURN count(n) must equal 1.
 	cntRes, err := eng3.RunAny(ctx, `MATCH (n) RETURN count(n) AS c`, nil)
@@ -143,47 +93,19 @@ func TestCypher_DeleteWALDurability_DELETE(t *testing.T) {
 // DETACH DELETE: the node (and any edges) must not reappear on WAL replay.
 func TestCypher_DeleteWALDurability_DETACHDELETE(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	walPath := filepath.Join(dir, "wal")
+	st := portINewStore(t, store.Options[string, float64]{})
 	ctx := context.Background()
 
 	// open 1: create both nodes and an edge from A to B.
-	w1, err := wal.Open(walPath)
-	if err != nil {
-		t.Fatalf("open1 wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w1.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	g1 := lpg.New[string, float64](adjlist.Config{})
-	deleteWALEngineRun(t, g1, w1,
+	deleteWALEngineRun(t, st,
 		`CREATE (a:A {name:'keep'})-[:REL]->(b:B {name:'gone'})`,
 	)
 
-	// open 2 (WAL replay): detach delete the :B node.
-	res2, err := recovery.Open[string, float64](dir, deleteWALRecOpts())
-	if err != nil {
-		t.Fatalf("open2 recovery.Open: %v", err)
-	}
-	w2, err := wal.Open(walPath)
-	if err != nil {
-		t.Fatalf("open2 wal.Open: %v", err)
-	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w2.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	deleteWALEngineRun(t, res2.Graph, w2, `MATCH (n:B) DETACH DELETE n`)
+	// open 2 (recovery): detach delete the :B node.
+	deleteWALEngineRun(t, st, `MATCH (n:B) DETACH DELETE n`)
 
-	// open 3 (WAL replay): assert only :A survives and B is gone.
-	res3, err := recovery.Open[string, float64](dir, deleteWALRecOpts())
-	if err != nil {
-		t.Fatalf("open3 recovery.Open: %v", err)
-	}
-	eng3 := cypher.NewEngine(res3.Graph)
+	// open 3 (recovery): assert only :A survives and B is gone.
+	eng3 := st.eng
 
 	// MATCH (n) RETURN count(n) must equal 1 (only :A remains).
 	cntRes, err := eng3.RunAny(ctx, `MATCH (n) RETURN count(n) AS c`, nil)

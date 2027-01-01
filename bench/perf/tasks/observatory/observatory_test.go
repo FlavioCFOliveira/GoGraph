@@ -33,7 +33,6 @@ var familyWorkloads = []string{
 	"store-checkpoint-write",  // store
 	"search-bfs-csr",          // search
 	"metrics-emit",            // metrics
-	"dst-disk-wal",            // dst
 }
 
 const opsPerWorker = 10
@@ -134,7 +133,7 @@ func TestAllScriptCoversEveryWorkload(t *testing.T) {
 func TestSurfacePackages(t *testing.T) {
 	t.Parallel()
 	pkgs := observatory.SurfacePackages(observatory.All())
-	for _, want := range []string{"cypher", "bolt/server", "graph/lpg", "graph/index/hash", "store/wal", "search", "internal/metrics", "internal/sim"} {
+	for _, want := range []string{"cypher", "bolt/server", "graph/lpg", "graph/index/hash", "store/wal", "search", "internal/metrics"} {
 		if !slices.Contains(pkgs, want) {
 			t.Fatalf("%v lacks %q", pkgs, want)
 		}

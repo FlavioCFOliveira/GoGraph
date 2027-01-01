@@ -74,7 +74,7 @@ import (
 // carry the exact same semantics across families.
 type dagsBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(recordConstructor[int, int64], adjlist.Config) (*recorder[int, int64], error)
 	knobs []Knob
 }
 
@@ -87,7 +87,18 @@ func (s dagsBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s dagsBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return materialise(s.build, nil, cfg)
+}
+
+// buildWith is [dagsBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s dagsBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return materialise(s.build, newGraph, cfg)
+}
+
+// record returns the recorded shape, unmaterialised: the generator's output
+// for tests that read only its topology over many seeds.
+func (s dagsBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
+	return s.build(newRecorder[int, int64], cfg)
 }
 
 // TransitiveTournament returns a Shape that builds the transitive
@@ -122,8 +133,11 @@ func TransitiveTournament(n int) Shape[int, int64] {
 	return dagsBase{
 		name:  "dags.transitive-tournament",
 		knobs: []Knob{{Name: "n", Min: 0, Max: 200, Default: 5}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildTransitiveTournament(g, n)
 		},
 	}
@@ -132,7 +146,7 @@ func TransitiveTournament(n int) Shape[int, int64] {
 // buildTransitiveTournament interns nodes 0..n-1 in g and inserts
 // every edge (i, j) with i < j in ascending (i, j) lexicographic
 // order. The first AddEdge error short-circuits the loop.
-func buildTransitiveTournament(g *lpg.Graph[int, int64], n int) error {
+func buildTransitiveTournament(g *recorder[int, int64], n int) error {
 	err := addNodesRange(g, n)
 	for i := 0; i < n && err == nil; i++ {
 		for j := i + 1; j < n && err == nil; j++ {
@@ -192,8 +206,11 @@ func Diamond(k int) Shape[int, int64] {
 	return dagsBase{
 		name:  "dags.diamond",
 		knobs: []Knob{{Name: "k", Min: 0, Max: 1000, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildDiamond(g, k)
 		},
 	}
@@ -210,7 +227,7 @@ func Diamond(k int) Shape[int, int64] {
 //
 // The schedule is constructed deterministically so the goldens stay
 // reproducible; see [Diamond] for the per-k edge insertion order.
-func buildDiamond(g *lpg.Graph[int, int64], k int) error {
+func buildDiamond(g *recorder[int, int64], k int) error {
 	if k == 0 {
 		err := addNodesRange(g, 2)
 		edges := [...][2]int{{0, 1}}
@@ -317,8 +334,11 @@ func Layered(L, w, density int, seed uint64) Shape[int, int64] {
 			{Name: "w", Min: 1, Max: 100, Default: 3},
 			{Name: "density", Min: 0, Max: 100, Default: 50},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildLayered(g, L, w, density, seed)
 		},
 	}
@@ -332,7 +352,7 @@ func Layered(L, w, density int, seed uint64) Shape[int, int64] {
 // error short-circuits every loop.
 //
 //nolint:gosec,gocritic // G404: math/rand/v2 is the pinned PRNG; captLocal: L matches the public Layered API parameter name pinned by the brief.
-func buildLayered(g *lpg.Graph[int, int64], L, w, density int, seed uint64) error {
+func buildLayered(g *recorder[int, int64], L, w, density int, seed uint64) error {
 	total := L * w
 	err := addNodesRange(g, total)
 	r := rand.New(rand.NewPCG(seed, seed))
@@ -434,8 +454,11 @@ var lengauerTarjanLabels = [...]string{
 func LengauerTarjanExample() Shape[int, int64] {
 	return dagsBase{
 		name: "dags.lengauer-tarjan",
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildLengauerTarjan(g)
 		},
 	}
@@ -445,7 +468,7 @@ func LengauerTarjanExample() Shape[int, int64] {
 // the corresponding literature label via SetNodeLabel, and inserts
 // every edge from [lengauerTarjanEdges] in declaration order. The
 // first SetNodeLabel / AddEdge error short-circuits the loop.
-func buildLengauerTarjan(g *lpg.Graph[int, int64]) error {
+func buildLengauerTarjan(g *recorder[int, int64]) error {
 	var err error
 	for i := 0; i < len(lengauerTarjanLabels) && err == nil; i++ {
 		// User-key is 1-based: user-key (i+1) carries the label at
@@ -517,8 +540,11 @@ func BuildDepDAG(depth, fanIn, fanOut int, seed uint64) Shape[int, int64] {
 			{Name: "fanIn", Min: 1, Max: 10, Default: 2},
 			{Name: "fanOut", Min: 1, Max: 10, Default: 2},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildDepDAG(g, depth, fanIn, fanOut, seed)
 		},
 	}
@@ -537,7 +563,7 @@ const buildDepDAGMaxWidth = 1024
 // seeded [math/rand/v2.PCG] consumed once per parent draw.
 //
 //nolint:gosec // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see BuildDepDAG godoc.
-func buildDepDAG(g *lpg.Graph[int, int64], depth, fanIn, fanOut int, seed uint64) error {
+func buildDepDAG(g *recorder[int, int64], depth, fanIn, fanOut int, seed uint64) error {
 	// Layer 0 always has the single root. AddNode is infallible under
 	// the current adjlist contract; the err thread carried below
 	// nevertheless short-circuits every subsequent AddNode and
@@ -643,8 +669,11 @@ func NegativeWeightAcyclic(n, signMix int, seed uint64) Shape[int, int64] {
 			{Name: "n", Min: 0, Max: 100, Default: 5},
 			{Name: "signMix", Min: 0, Max: 100, Default: 50},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph recordConstructor[int, int64], cfg adjlist.Config) (*recorder[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildNegativeWeightAcyclic(g, n, signMix, seed)
 		},
 	}
@@ -657,7 +686,7 @@ func NegativeWeightAcyclic(n, signMix int, seed uint64) Shape[int, int64] {
 // the loop.
 //
 //nolint:gosec // G404: math/rand/v2 is the pinned PRNG for catalogue determinism; see NegativeWeightAcyclic godoc.
-func buildNegativeWeightAcyclic(g *lpg.Graph[int, int64], n, signMix int, seed uint64) error {
+func buildNegativeWeightAcyclic(g *recorder[int, int64], n, signMix int, seed uint64) error {
 	err := addNodesRange(g, n)
 	r := rand.New(rand.NewPCG(seed, seed))
 	for i := 0; i < n && err == nil; i++ {

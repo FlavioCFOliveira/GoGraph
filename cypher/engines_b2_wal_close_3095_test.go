@@ -9,10 +9,9 @@ package cypher_test
 // test was still inside createSegment when t.TempDir's RemoveAll emptied
 // wal.d, so RemoveAll failed with "wal.d: directory not empty".
 //
-// The gate is deterministic: once a subtest that built the WAL-backed engine
-// has returned (its cleanups have run), its writer must already be closed, so
-// a further Close reports wal.ErrWriterClosed. On the old harness that Close
-// succeeded, because nothing had closed the writer.
+// The gate is deterministic: once a subtest that built the durable engine has
+// returned (its cleanups have run), its store must already be closed, so a
+// further write to its graph is refused with lpg.ErrClosed.
 //
 // Layer: short. goleak-clean (the writer is closed by the harness cleanup).
 
@@ -21,27 +20,27 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 func TestEnginesB2WALClosedWhenTestEnds_3095(t *testing.T) {
 	t.Parallel()
-	var w *wal.Writer
+	var o *store.Opened[string, float64]
 	t.Run("wal", func(t *testing.T) {
 		e := enginesB2()["wal"](t)
-		if e.wlog == nil {
-			t.Fatal("WAL-backed engine exposes no writer")
+		if e.opened == nil {
+			t.Fatal("durable engine exposes no store")
 		}
-		w = e.wlog
+		o = e.opened
 		if _, err := e.eng.RunAny(context.Background(), "CREATE (:N {v: 1})", nil); err != nil {
 			t.Fatalf("CREATE: %v", err)
 		}
 	})
-	if w == nil {
-		t.Fatal("subtest did not build the WAL-backed engine")
+	if o == nil {
+		t.Fatal("subtest did not build the durable engine")
 	}
-	err := w.Close()
-	if !errors.Is(err, wal.ErrWriterClosed) {
-		t.Fatalf("writer still open after its test ended: Close = %v, want %v", err, wal.ErrWriterClosed)
+	if err := o.Graph().AddNode("late"); !errors.Is(err, lpg.ErrClosed) {
+		t.Fatalf("store still open after its test ended: AddNode = %v, want %v", err, lpg.ErrClosed)
 	}
 }

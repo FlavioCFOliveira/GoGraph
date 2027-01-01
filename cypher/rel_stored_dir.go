@@ -6,7 +6,7 @@ package cypher
 // # The cost this removes
 //
 // [exec.Expand] emits (src, edge, dst) in TRAVERSAL order and keeps no
-// direction flag, so [relStoredInverted] had to recover the stored orientation
+// direction flag, so the engine had to recover the stored orientation
 // from the graph itself, once per row, for every bound relationship. On
 // examples/26_social_scale_bench at its default 50 000 users that recovery was
 // 20.11s of a 118.05s CPU profile (17.04%), and 19.59s of it was two
@@ -29,8 +29,8 @@ package cypher
 //     pair too, and is strictly stronger than what the topology ladder could
 //     conclude there: the reverse adjacency cannot contain the forward member
 //     of the pair, so no probe is needed to tell the two apart.
-//   - DirBoth walks BOTH, so the orientation is genuinely per row and stays on
-//     [relStoredInverted]. That is rmp #2504's reciprocal-pair surface.
+//   - DirBoth walks BOTH, so the orientation is genuinely per row and stays with
+//     the per-row recovery. That is rmp #2504's reciprocal-pair surface.
 //
 // The direction is read from the [ir.Expand] node at the registration site, NOT
 // from the query text: [mirrorAnchorSite] re-roots a written-forward hop onto
@@ -60,22 +60,19 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // relDirUnresolved is the [edgeVarInfo.dir] sentinel meaning "the plan did not
 // resolve this relationship variable's stored orientation" — the zero value, so
 // an edgeVarInfo built without setting dir (a hand-built test row, a future
-// producer that forgets) falls through to [relStoredInverted] and is SLOW rather
+// producer that forgets) falls through to the per-row recovery and is SLOW rather
 // than WRONG. That is the whole reason the sentinel is the zero value and the
 // resolved directions are not.
 const relDirUnresolved = exec.Direction(0)
 
 // relDirPlanDisabled turns the plan-time orientation off for the plans built
-// while it is set, leaving every bound relationship on the [relStoredInverted]
-// ladder.
+// while it is set, leaving every bound relationship on the per-row
+// recovery.
 //
 // It exists for MEASUREMENT and FALSIFICATION, not for tuning, and mirrors
 // [projFusionDisabled]: it is what lets one process run both arms of an
@@ -90,60 +87,6 @@ const relDirUnresolved = exec.Direction(0)
 // cache: a caller that flips it must use a fresh [Engine] or call
 // [Engine.ClearPlanCache].
 var relDirPlanDisabled atomic.Bool
-
-// relDirCountersOn gates the two counters below.
-//
-// They are gated rather than unconditional for the same reason
-// [projFusionCountersOn] is: both sites sit on a per-ROW path that the
-// morsel-parallel tier drives from several worker goroutines at once, so an
-// unconditional atomic add would put a contended cache line in the hot loop this
-// task exists to speed up — and would then be measured as part of the result.
-// Off, each site costs one relaxed load and a branch that predicts perfectly.
-//
-// Counting is a whole-process property, so a test that enables it must not run
-// in parallel with one that reads it.
-var relDirCountersOn atomic.Bool
-
-// relDirPlanCount counts the orientation decisions answered by the PLAN — the
-// resolved-direction arms of [relStoredInvertedForHop]. It is the white-box
-// oracle for "the new path ran", which a result-comparing test cannot supply:
-// the change is result-identical by construction, so nothing about the answers
-// distinguishes the two arms.
-var relDirPlanCount atomic.Uint64
-
-// relDirLadderCount counts the orientation decisions that still reached
-// [relStoredInverted]. Together with [relDirPlanCount] it partitions every
-// decision, so a shape's two counters must sum to its relationship-resolution
-// count and a fallback can never hide as a plan answer.
-var relDirLadderCount atomic.Uint64
-
-// countRelDirPlan records one orientation answered from the plan.
-func countRelDirPlan() {
-	if relDirCountersOn.Load() {
-		relDirPlanCount.Add(1)
-	}
-}
-
-// relDirColumnCount counts the orientation decisions answered by an undirected
-// hop's per-row COLUMN. It is a third bucket rather than part of
-// [relDirPlanCount] because the two halves of rmp #2864 are separate claims and
-// each is measured on its own: a shape's three counters partition every
-// decision it takes.
-var relDirColumnCount atomic.Uint64
-
-// countRelDirColumn records one orientation answered from the emitted column.
-func countRelDirColumn() {
-	if relDirCountersOn.Load() {
-		relDirColumnCount.Add(1)
-	}
-}
-
-// countRelDirLadder records one orientation answered by [relStoredInverted].
-func countRelDirLadder() {
-	if relDirCountersOn.Load() {
-		relDirLadderCount.Add(1)
-	}
-}
 
 // resolveHopStoredDir maps a hop's traversal direction to the value recorded in
 // [edgeVarInfo.dir]: the direction itself when it decides the stored orientation
@@ -204,7 +147,7 @@ func demoteRelDirOnDisagreement(info, prev *edgeVarInfo) edgeVarInfo {
 
 // relDirColDisabled turns the undirected hop's fourth stored-direction COLUMN
 // off for the plans built while it is set, leaving an undirected hop on the
-// [relStoredInverted] ladder. It is the second measurement seam, independent of
+// per-row recovery. It is the second measurement seam, independent of
 // [relDirPlanDisabled] so the two halves of rmp #2864 can be measured apart:
 // the plan-time half answers a DIRECTED hop, and this column answers an
 // UNDIRECTED one, and each has to justify itself on its own numbers.
@@ -217,66 +160,4 @@ var relDirColDisabled atomic.Bool
 // whose stored orientation is not a property of the hop.
 func relDirColumnAdmits(d exec.Direction) bool {
 	return d == exec.DirBoth && !relDirColDisabled.Load()
-}
-
-// relStoredDirFromRow reads the stored orientation an undirected hop recorded
-// in its fourth column, or (false, false) when this row carries none it can
-// trust.
-//
-// The type assertion is the SENTINEL, and it is the reason the cell is a
-// BoolValue. edgeVarMeta's coordinates describe the Expand-emitted row shape
-// only; after a projection the same slot belongs to another variable, and every
-// other column of that row holds a node id or an edge handle — an
-// [expr.IntegerValue]. A stale coordinate therefore fails the assertion and
-// falls back to the ladder, rather than reading a node id's low bit as a
-// direction. Slow, never wrong.
-func relStoredDirFromRow(row exec.Row, dirCol int) (inverted, ok bool) {
-	if dirCol < 0 || dirCol >= len(row) {
-		return false, false
-	}
-	bv, isBool := row[dirCol].(expr.BoolValue)
-	if !isBool {
-		return false, false
-	}
-	return bool(bv), true
-}
-
-// relStoredInvertedForHop reports whether the bound relationship is stored as
-// (dstID -> srcID) rather than in the row's traversal orientation, answering
-// from [edgeVarInfo.dir] when the plan resolved it and deferring to
-// [relStoredInverted] when it did not.
-//
-// The two arms are ANSWER-IDENTICAL, not merely usually-equal; that is what
-// TestRelStoredDir_DifferentialAgainstLadder pins over a corpus, and what the
-// full openCypher TCK pins over 3897 scenarios, since a wrong answer here moves
-// a rendered StartID/EndID.
-//
-// meta is taken by pointer, and is READ-ONLY: the struct is 80 bytes and this is
-// a PER-ROW call, so the by-value form copied it once per bound relationship.
-// Nothing in this function assigns through the pointer, and nothing may: the
-// entry it points at is shared by every row of the hop (bopts.edgeVarMeta is
-// keyed by name and read per row), so an in-place write here would change the
-// orientation every LATER row resolves. Must be non-nil.
-func relStoredInvertedForHop(
-	row exec.Row,
-	meta *edgeVarInfo,
-	g *lpg.ReadView[string, float64],
-	srcID, dstID graph.NodeID,
-	srcKey, dstKey string,
-	handle uint64,
-) bool {
-	switch meta.dir {
-	case exec.DirOut:
-		countRelDirPlan()
-		return false
-	case exec.DirIn:
-		countRelDirPlan()
-		return true
-	}
-	if inverted, ok := relStoredDirFromRow(row, meta.dirCol); ok {
-		countRelDirColumn()
-		return inverted
-	}
-	countRelDirLadder()
-	return relStoredInverted(g, srcID, dstID, srcKey, dstKey, handle)
 }

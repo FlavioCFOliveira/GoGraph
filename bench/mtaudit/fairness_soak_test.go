@@ -82,15 +82,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // fairnessNodes is the fixture size. It is chosen so the calibration query
@@ -107,24 +105,23 @@ const maxToleratedCollapse = 4.0
 
 // durableEngine wires a Cypher engine to a real WAL-backed store, so writes
 // take the exclusive barrier and pay a genuine fsync.
-func durableEngine(t *testing.T, g *lpg.Graph[string, float64]) (*cypher.Engine, func()) {
+func durableEngine(t *testing.T) (*lpg.Graph[string, float64], *cypher.Engine, func()) {
 	t.Helper()
-	w, err := wal.Open(filepath.Join(t.TempDir(), "wal"))
+	// A durable paged store (sprint 382): every commit is forced to its WAL.
+	o, err := store.OpenPagedCtx(context.Background(), filepath.Join(t.TempDir(), "db"), fixture.StoreOptions(nil), nil)
 	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
+		t.Fatalf("store.OpenPagedCtx: %v", err)
 	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	g.SetIndexManager(index.NewManager())
-	st := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	db := store.New(w, store.WithQuiesce(st.RunUnderCommitLock))
-	return cypher.NewEngineWithStore(st), func() { _ = db.Close() }
+	var once sync.Once
+	closeFn := func() {
+		once.Do(func() {
+			if err := o.Close(); err != nil {
+				t.Errorf("store close: %v", err)
+			}
+		})
+	}
+	t.Cleanup(closeFn) // close before the directory is removed (rmp #3095)
+	return o.Graph(), cypher.NewEngine(o.Graph()), closeFn
 }
 
 // fairnessCell is one measured combination.
@@ -138,7 +135,8 @@ type fairnessCell struct {
 func TestFairScheduling_LongReadPlusWriterDoesNotStarveReaders(t *testing.T) {
 	testlayers.RequireSoak(t)
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g, eng, closeFn := durableEngine(t)
+	defer closeFn()
 	for i := 0; i < fairnessNodes; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -151,8 +149,6 @@ func TestFairScheduling_LongReadPlusWriterDoesNotStarveReaders(t *testing.T) {
 			t.Fatalf("SetNodeProperty: %v", err)
 		}
 	}
-	eng, closeFn := durableEngine(t, g)
-	defer closeFn()
 
 	// The short read must be a genuine point SEEK. Without the index it is an
 	// unindexed filter over the whole fixture at 0.68 ms per call, long enough
@@ -163,30 +159,32 @@ func TestFairScheduling_LongReadPlusWriterDoesNotStarveReaders(t *testing.T) {
 	const shortQ = `MATCH (n:P {w: $w}) RETURN n.w AS x`
 	// A deliberately expensive analytical read: a bounded Cartesian product,
 	// which is the shape a reporting query takes and which holds the read
-	// barrier for tens of seconds.
-	const longQ = `MATCH (a:P), (b:P) WHERE a.w < 60 AND b.w < 20000 RETURN count(*) AS c`
+	// barrier for seconds.
+	const longQ = `MATCH (a:P), (b:P) WHERE a.w < $outer AND b.w < 20000 RETURN count(*) AS c`
 	params := map[string]expr.Value{"w": expr.IntegerValue(7)}
 
-	// Calibrate. A "long read" that is not long makes every number below
-	// meaningless, so this is asserted rather than assumed.
-	probeStart := time.Now()
-	res, err := eng.Run(context.Background(), longQ, nil)
-	if err != nil {
-		t.Fatalf("calibration run: %v", err)
+	// Calibrate. A "long read" that is not long makes every number below meaningless: the
+	// stall lasts exactly as long as the long read. So it grows until it is long on this host.
+	const longEnough = 5 * time.Second
+	outer, probe := int64(60), time.Duration(0)
+	for {
+		probeStart := time.Now()
+		res, err := eng.Run(context.Background(), longQ, map[string]expr.Value{"outer": expr.IntegerValue(outer)})
+		if err != nil {
+			t.Fatalf("calibration run: %v", err)
+		}
+		for res.Next() { // full drain
+		}
+		if err := errors.Join(res.Err(), res.Close()); err != nil {
+			t.Fatalf("calibration drain: %v", err)
+		}
+		if probe = time.Since(probeStart); probe >= longEnough {
+			break
+		}
+		outer = 1 + outer*int64(2*longEnough)/int64(probe)
 	}
-	for res.Next() { //nolint:revive // full drain
-	}
-	if err := res.Err(); err != nil {
-		t.Fatalf("calibration drain: %v", err)
-	}
-	_ = res.Close()
-	probe := time.Since(probeStart)
-	t.Logf("calibration: the long read takes %s", probe.Round(time.Millisecond))
-	if probe < 5*time.Second {
-		t.Fatalf("the long read completes in %s, which is too short to expose reader starvation: "+
-			"the stall lasts exactly as long as the long read, so this measurement would report "+
-			"no problem whether or not one exists", probe.Round(time.Millisecond))
-	}
+	t.Logf("calibration: the long read takes %s with %d outer nodes", probe.Round(time.Millisecond), outer)
+	longParams := map[string]expr.Value{"outer": expr.IntegerValue(outer)}
 
 	measure := func(name string, readers int, withLongRead, withWriter bool) fairnessCell {
 		stop := make(chan struct{})
@@ -207,11 +205,11 @@ func TestFairScheduling_LongReadPlusWriterDoesNotStarveReaders(t *testing.T) {
 						return
 					default:
 					}
-					r, err := eng.Run(bgCtx, longQ, nil)
+					r, err := eng.Run(bgCtx, longQ, longParams)
 					if err != nil {
 						return
 					}
-					for r.Next() { //nolint:revive // full drain
+					for r.Next() { // full drain
 					}
 					_ = r.Close()
 				}
@@ -249,7 +247,7 @@ func TestFairScheduling_LongReadPlusWriterDoesNotStarveReaders(t *testing.T) {
 					if err != nil {
 						return
 					}
-					for r.Next() { //nolint:revive // full drain
+					for r.Next() { // full drain
 					}
 					_ = r.Close()
 					d := time.Since(s).Nanoseconds()

@@ -44,10 +44,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // degreeFixture seeds a graph whose degrees vary, whose relationship types are
@@ -56,8 +54,7 @@ import (
 // direction would produce visibly wrong counts rather than merely slow ones.
 func degreeFixture(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -83,15 +80,12 @@ func degreeFixture(t *testing.T, n int) *lpg.Graph[string, float64] {
 		deg := i % 4
 		for j := 1; j <= deg; j++ {
 			src, dst := fmt.Sprintf("n%d", i), fmt.Sprintf("n%d", (i+j)%n)
-			if err := g.AddEdge(src, dst, 1); err != nil {
-				t.Fatalf("AddEdge: %v", err)
-			}
 			typ := "K"
 			if j%2 == 0 {
 				typ = "M"
 			}
-			if err := g.SetEdgeLabel(src, dst, typ); err != nil {
-				t.Fatal(err)
+			if err := g.AddEdgeLabeled(src, dst, 1, typ); err != nil {
+				t.Fatalf("AddEdgeLabeled: %v", err)
 			}
 		}
 	}
@@ -553,74 +547,4 @@ func TestDisableAdjacencyCountRewrites_GatesEveryDispatchSite(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestDegreeRewrite_ShortCircuits is obligation 3. A comparison against a small
-// literal must stop before walking a high-degree node.
-//
-// It is measured, not asserted: the bounded walk is driven directly against a
-// supernode at two different caps, and the cheap one must be dramatically
-// cheaper. Going through a query would fold in the per-row expression machinery
-// and blur the very thing being measured.
-func TestDegreeRewrite_ShortCircuits(t *testing.T) {
-	const degree = 20000
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
-	if err := g.AddNode("hub"); err != nil {
-		t.Fatalf("AddNode: %v", err)
-	}
-	for i := 0; i < degree; i++ {
-		leaf := fmt.Sprintf("leaf%d", i)
-		if err := g.AddNode(leaf); err != nil {
-			t.Fatalf("AddNode: %v", err)
-		}
-		if err := g.AddEdge("hub", leaf, 1); err != nil {
-			t.Fatalf("AddEdge: %v", err)
-		}
-		if err := g.SetEdgeLabel("hub", leaf, "K"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	relID, ok := g.Registry().Lookup("K")
-	if !ok {
-		t.Fatal("relationship type :K was not interned")
-	}
-
-	// The cap is what stops the walk. A cap of 1 must visit one edge; an
-	// unbounded count must visit all of them.
-	capped, okc := g.OutDegreeByTypeBoundedByID(nodeIDOfKey(t, g, "hub"), relID, 1)
-	if !okc || capped != 1 {
-		t.Fatalf("bounded walk with cap 1 returned (%d, %v); want (1, true)", capped, okc)
-	}
-	full, okf := g.OutDegreeByType("hub", relID)
-	if !okf || full != degree {
-		t.Fatalf("unbounded typed degree returned (%d, %v); want (%d, true)", full, okf, degree)
-	}
-
-	// The observable proof that the cap stops the WALK rather than merely
-	// clamping the result: count how many slots the predicate is invoked on. A
-	// clamping-only implementation would visit all 20 000.
-	var visited int
-	if _, okv := g.AdjList().OutDegreeFuncBoundedByID(nodeIDOfKey(t, g, "hub"), 3,
-		func(_ graph.NodeID, _ uint32) bool {
-			visited++
-			return true
-		}); !okv {
-		t.Fatal("bounded walk did not resolve the hub node")
-	}
-	if visited > 3 {
-		t.Fatalf("the bounded walk visited %d slots for a cap of 3 on a degree-%d node; "+
-			"it is clamping the result, not short-circuiting the walk", visited, degree)
-	}
-}
-
-// nodeIDOfKey resolves a node key to its storage id, failing the test when the
-// node is not interned.
-func nodeIDOfKey(t *testing.T, g *lpg.Graph[string, float64], key string) graph.NodeID {
-	t.Helper()
-	id, ok := g.AdjList().Mapper().Lookup(key)
-	if !ok {
-		t.Fatalf("node %q is not interned", key)
-	}
-	return id
 }

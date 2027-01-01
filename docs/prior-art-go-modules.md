@@ -78,11 +78,11 @@ remaining sections follow GoGraph's components.
 | Search and algorithms | `search` (BFS, direction-optimising BFS, bidirectional BFS, DFS, Dijkstra, bidirectional Dijkstra, A\*, Bellman-Ford, Johnson, Floyd-Warshall, Yen and Eppstein k-shortest, Tarjan SCC, WCC, BCC, bridges, topological sort, k-core, Kruskal, Prim, Hierholzer, Hopcroft-Karp, Hungarian, triangles, transitive closure, diameter), `search/centrality` (Brandes, closeness, harmonic, eigenvector, Katz, PageRank, personalised PageRank push), `search/community` (label propagation, Leiden), `search/flow` (Dinic, Edmonds-Karp, push-relabel, min-cost flow, Stoer-Wagner), `search/extern`, `ds` (union-find) |
 | Cypher | `cypher/parser` (ANTLR 4 generated), `cypher/ast`, `cypher/sema`, `cypher/ir`, planner and `cypher/exec` (operators, hash join, columnar chunks, parallel scan/aggregate, shortest path, var-length expand), `cypher/expr`, `cypher/funcs` (temporal, math, list, aggregators), `cypher/procs`, `cypher/explain`, `cypher/tck` |
 | Bolt | `bolt/packstream`, `bolt/proto`, `bolt/server` (sessions, TLS reload, routing, bookmarks, tx registry, quotas) |
-| Store | `store` (`store.DB`), `store/wal`, `store/checkpoint`, `store/snapshot`, `store/recovery`, `store/txn`, `store/bulk`, `store/bulkimport`, `store/csrfile` |
+| Store | `store` (`store.DB`), `store/wal`, `store/checkpoint`, `store/snapshot`, `store/recovery`, `store/txn`, `store/bulk`, `store/csrfile` |
 | Graph I/O | `graph/io/csv`, `graph/io/dot`, `graph/io/graphml`, `graph/io/jsonl`, `cmd/gograph-import` |
 | Concurrency, memory | `internal/memlimit`, `internal/clock`, `internal/synclatency`, sharded and atomic structures across `graph/lpg` |
 | Observability | `metrics`, `internal/metrics`, `internal/metrics/prometheus` |
-| Testing | `internal/sim` (DST simulator), `internal/isolationtest`, `internal/crashinject`, `internal/crashpoint`, `internal/testfs`, `internal/shapegen`, `pgregory.net/rapid`, `go.uber.org/goleak`, `cucumber/godog` (TCK) |
+| Testing | `internal/testfw` (seeded randomised test framework), `internal/isolationtest`, `internal/crashinject`, `internal/crashpoint`, `internal/testfs`, `internal/shapegen`, `pgregory.net/rapid`, `go.uber.org/goleak`, `cucumber/godog` (TCK) |
 
 Not present in GoGraph at the checked HEAD (searched by name in `graph/`, `cypher/`,
 `search/`): vector (ANN) index, full-text index, graph colouring, clique enumeration,
@@ -172,7 +172,7 @@ Current module dependencies (`go.mod`): `RoaringBitmap/roaring/v2 v2.26.0`,
 | `github.com/awalterschulze/gographviz` | <https://github.com/awalterschulze/gographviz> | Apache-2.0 (read by hand; GitHub reported NOASSERTION) → **compatible** | `1aeb6b15b39e` (M) | ★565 · 2023-02-28 | DOT parser and writer | `graph/io/dot` | Alternative to gonum's DOT parser. |
 | `github.com/goccy/go-graphviz` | <https://github.com/goccy/go-graphviz> | MIT → **compatible** | `76e04975df88` (M) | ★833 · 2025-11-29 | Graphviz compiled to WebAssembly | — | Rendering only; out of scope. |
 | `github.com/yaricom/goGraphML` | <https://github.com/yaricom/goGraphML> | MIT → **compatible** | `ba9a22b8130a` (M) | ★15 · 2024-05-15 | GraphML reader/writer | `graph/io/graphml` | Cross-check GraphML attribute typing. |
-| `github.com/jszwec/csvutil` | <https://github.com/jszwec/csvutil> | MIT → **compatible** | `b9b849659044` (M) | ★1037 · 2025-03-15 | Fast CSV-to-struct decoding | `graph/io/csv`, `store/bulkimport` | Low value: GoGraph's CSV is column-typed, not struct-bound. |
+| `github.com/jszwec/csvutil` | <https://github.com/jszwec/csvutil> | MIT → **compatible** | `b9b849659044` (M) | ★1037 · 2025-03-15 | Fast CSV-to-struct decoding | `graph/io/csv`, `store/bulk` | Low value: GoGraph's CSV is column-typed, not struct-bound. |
 
 ## 9. Storage engines and key-value stores
 
@@ -290,8 +290,8 @@ Current module dependencies (`go.mod`): `RoaringBitmap/roaring/v2 v2.26.0`,
 |---|---|---|---|---|---|---|---|
 | `github.com/ortuman/nuke` | <https://github.com/ortuman/nuke> | Apache-2.0 → **compatible** | `9b1f50e76915` (M) | ★548 · 2024-03-16 · archived | Bump arena allocator | `cypher/exec` per-query scratch | Insight only; arenas bypass GC safety, measure first. |
 | `github.com/valyala/bytebufferpool` | <https://github.com/valyala/bytebufferpool> | MIT → **compatible** | `18533face0df` (M) | ★1333 · 2024-07-20 | Self-calibrating byte-buffer pool | `bolt/packstream/pool.go` | Calibrated size classes for Bolt response buffers. |
-| `github.com/shawnsmithdev/zermelo/v2` | <https://github.com/shawnsmithdev/zermelo> | MIT → **compatible** | `385516e4283f` (L) | ★53 · 2023-08-10 | Generic LSD radix sort for integers and floats | `store/bulkimport`, `graph/csr` build, `internal/sortseam` | Radix sort for edge lists during CSR build and bulk import. |
-| `github.com/twotwotwo/sorts` | <https://github.com/twotwotwo/sorts> | BSD-3-Clause → **compatible** | `bf5c1f2b8553` (L) | ★102 · 2023-02-13 | Parallel radix sort and quicksort (`parallel.go`, `radixsort.go`) | `store/bulkimport` | Parallel sort for large bulk imports. |
+| `github.com/shawnsmithdev/zermelo/v2` | <https://github.com/shawnsmithdev/zermelo> | MIT → **compatible** | `385516e4283f` (L) | ★53 · 2023-08-10 | Generic LSD radix sort for integers and floats | `store/bulk`, `graph/csr` build, `internal/sortseam` | Radix sort for edge lists during CSR build and bulk import. |
+| `github.com/twotwotwo/sorts` | <https://github.com/twotwotwo/sorts> | BSD-3-Clause → **compatible** | `bf5c1f2b8553` (L) | ★102 · 2023-02-13 | Parallel radix sort and quicksort (`parallel.go`, `radixsort.go`) | `store/bulk` | Parallel sort for large bulk imports. |
 | `github.com/KimMachineGun/automemlimit` | <https://github.com/KimMachineGun/automemlimit> | MIT → **compatible** | `d879f1560fe7` (M) | ★565 · 2026-09-02 | cgroup-aware `GOMEMLIMIT` | `internal/memlimit` | cgroup v1/v2 limit detection for container deployments. |
 | `go.uber.org/automaxprocs` | <https://github.com/uber-go/automaxprocs> | MIT → **compatible** | `1ea14c35ce47` (M) | ★4853 · 2025-11-02 | cgroup-aware `GOMAXPROCS` | — | Redundant from Go 1.25 (runtime is cgroup-aware). |
 | `github.com/edsrzf/mmap-go` (dependency) | <https://github.com/edsrzf/mmap-go> | BSD-3-Clause → **compatible** | `fad1cd13edbd` (M) | ★1114 · 2024-12-12 | Portable mmap | `store/csrfile` | Already used. |
@@ -381,9 +381,9 @@ GoGraph has no full-text index.
 | `github.com/cockroachdb/pebble/vfs/errorfs` | see section 9 | BSD-3-Clause → **compatible** | `e0818dd07ec5` (L) | see section 9 | I/O fault-injection DSL, latency injection | `internal/testfs`, `internal/synclatency` | See top opportunity 4. |
 | `github.com/spf13/afero` | <https://github.com/spf13/afero> | Apache-2.0 → **compatible** | `eb6a92826ea5` (M) | ★6710 · 2026-10-06 | Filesystem abstraction, in-memory FS | `internal/testfs` | Low value versus Pebble's vfs for durability semantics. |
 | `github.com/sasha-s/go-deadlock` | <https://github.com/sasha-s/go-deadlock> | Apache-2.0 → **compatible** | `222d9c980ff7` (L) | ★1197 · 2026-08-01 | Drop-in mutexes with lock-order inversion and timeout detection | `graph/lpg/reentrancy_*.go` test builds | Lock-order checking in a test build tag. |
-| `github.com/hmdsefi/faultline` | <https://github.com/hmdsefi/faultline> | Apache-2.0 → **compatible** | `b3910de25b59` (M) | ★1 · 2026-10-08 | DST with simulated network and time | `internal/sim` | Watch only. |
-| `github.com/formancehq/dst` | <https://github.com/formancehq/dst> | MIT → **compatible** | `1289386c0525` (M) | ★3 · 2026-08-18 | DST harness | `internal/sim` | Watch only. |
-| `github.com/k1LoW/detest` | <https://github.com/k1LoW/detest> | MIT → **compatible** | `bab42f2dd54d` (M) | ★0 · 2026-10-08 | In-process DST | `internal/sim` | Watch only. |
+| `github.com/hmdsefi/faultline` | <https://github.com/hmdsefi/faultline> | Apache-2.0 → **compatible** | `b3910de25b59` (M) | ★1 · 2026-10-08 | DST with simulated network and time | `internal/testfw` | Watch only. |
+| `github.com/formancehq/dst` | <https://github.com/formancehq/dst> | MIT → **compatible** | `1289386c0525` (M) | ★3 · 2026-08-18 | DST harness | `internal/testfw` | Watch only. |
+| `github.com/k1LoW/detest` | <https://github.com/k1LoW/detest> | MIT → **compatible** | `bab42f2dd54d` (M) | ★0 · 2026-10-08 | In-process DST | `internal/testfw` | Watch only. |
 | `github.com/pingcap/go-ycsb` | <https://github.com/pingcap/go-ycsb> | Apache-2.0 → **compatible** | `f030f9942393` (M) | ★642 · 2025-12-31 | YCSB workloads and generators (zipfian, latest) | `bench/*` | Zipfian key generators for skewed concurrency benchmarks. |
 | `go.uber.org/goleak` (dependency) | <https://github.com/uber-go/goleak> | MIT → **compatible** | `b656bfda2fbf` (M) | ★5291 · 2026-09-15 | Goroutine leak detection | tests | Already used. |
 | `github.com/cucumber/godog` (dependency) | <https://github.com/cucumber/godog> | MIT → **compatible** | `42208e75a9f7` (M) | ★2678 · 2026-09-25 | Gherkin runner | `cypher/tck` | Already used. |
@@ -419,7 +419,7 @@ Every expected gain is a hypothesis to be measured in GoGraph; none is establish
 
 ### 3. Linearizability checking in the isolation harness
 - **Module and files:** `github.com/anishathalye/porcupine` — `checker.go`, `model.go`, `porcupine.go`, `bitset.go`.
-- **Target:** `internal/isolationtest`, `internal/sim` concurrent scenarios.
+- **Target:** `internal/isolationtest`, `internal/testfw` concurrent scenarios.
 - **Expected gain:** correctness: detects isolation anomalies on single-key registers (property values, counters, label membership) that golden-file scenarios cannot enumerate.
 - **Licence:** MIT → compatible.
 - **Verify:** seed a known anomaly (the regression of an already-fixed isolation defect) and assert the checker reports it; assert a correct history passes.
@@ -461,7 +461,7 @@ Every expected gain is a hypothesis to be measured in GoGraph; none is establish
 
 ### 9. Differential Cypher fuzzing with Dinkel
 - **Module and files:** `github.com/CelineWuest/dinkel` — `translator/`, `dbms/`, `scheduler/`, `targets-config.yml`.
-- **Target:** a new `cmd/` fuzz driver or `internal/sim` adapter targeting GoGraph over Bolt.
+- **Target:** a new `cmd/` fuzz driver or `internal/testfw` adapter targeting GoGraph over Bolt.
 - **Expected gain:** correctness and security: state-aware query generation found bugs in Neo4j, FalkorDB, Apache AGE, and Memgraph according to its README; differential runs against Neo4j expose semantic divergences the TCK does not cover.
 - **Licence:** MIT → compatible.
 - **Verify:** run against GoGraph's Bolt server for a fixed seed budget; every crash or divergence becomes a regression test.
@@ -531,7 +531,7 @@ Every expected gain is a hypothesis to be measured in GoGraph; none is establish
 
 ### 19. Radix sort for CSR build and bulk import
 - **Module and files:** `github.com/shawnsmithdev/zermelo/v2` (`sorter.go`, `zermelo.go`); `github.com/twotwotwo/sorts` (`parallel.go`, `radixsort.go`).
-- **Target:** `store/bulkimport`, `graph/csr` construction, `internal/sortseam`.
+- **Target:** `store/bulk`, `graph/csr` construction, `internal/sortseam`.
 - **Expected gain:** CPU on large edge-list sorts.
 - **Licence:** MIT / BSD-3-Clause → compatible.
 - **Verify:** bulk-import wall-clock and allocation benchmarks against `slices.Sort`.

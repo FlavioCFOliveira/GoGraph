@@ -5,8 +5,8 @@ package server
 // The response encoder used to come from a package-level sync.Pool. Under the
 // race detector sync.Pool.Put drops one value in four by design, so a
 // race-enabled run allocated a fresh Encoder, a 4 KiB bufio.Writer and a
-// regrown buffer for about one message in four (5.5 GB in the internal/sim
-// production profile). Each connection now owns one respBuf; these tests fail
+// regrown buffer for about one message in four (5.5 GB in the production
+// profile of the former deterministic simulator (removed in rmp #3723)). Each connection now owns one respBuf; these tests fail
 // if sendResponse goes back to allocating per message, or if a respBuf retains
 // an oversized buffer.
 
@@ -34,17 +34,16 @@ func TestSendResponse_ReusesConnectionEncoder(t *testing.T) {
 		messages      = 4096
 		maxAllocBytes = messages * 256 // 1 MiB
 	)
-	cw := proto.NewChunkedWriter(io.Discard)
-	rb := newRespBuf()
+	rb := newRespBuf(io.Discard)
 	rec := &proto.Record{Data: []packstream.Value{int64(42), "alice@example.com", 3.14159, true}}
 	succ := &proto.Success{Metadata: map[string]packstream.Value{"t_first": int64(1)}}
 
 	// Warm up: let the buffer reach its steady-state capacity.
 	for range 4 {
-		if err := sendResponse(cw, rb, rec); err != nil {
+		if err := sendResponse(rb, rec); err != nil {
 			t.Fatal(err)
 		}
-		if err := sendResponse(cw, rb, succ); err != nil {
+		if err := sendResponse(rb, succ); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -56,7 +55,7 @@ func TestSendResponse_ReusesConnectionEncoder(t *testing.T) {
 		if i%8 == 7 {
 			msg = succ
 		}
-		if err := sendResponse(cw, rb, msg); err != nil {
+		if err := sendResponse(rb, msg); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -72,17 +71,16 @@ func TestSendResponse_ReusesConnectionEncoder(t *testing.T) {
 // bound: after a message larger than maxRetainedRespBufCap, the respBuf keeps no
 // buffer above the cap, and it still encodes the next message correctly.
 func TestSendResponse_ReleasesOversizedBuffer(t *testing.T) {
-	cw := proto.NewChunkedWriter(io.Discard)
-	rb := newRespBuf()
+	rb := newRespBuf(io.Discard)
 	big := &proto.Record{Data: []packstream.Value{strings.Repeat("x", 2*maxRetainedRespBufCap)}}
-	if err := sendResponse(cw, rb, big); err != nil {
+	if err := sendResponse(rb, big); err != nil {
 		t.Fatal(err)
 	}
 	if c := rb.buf.Cap(); c > maxRetainedRespBufCap {
 		t.Fatalf("respBuf retained a %d-byte buffer after an oversized message; want <= %d", c, maxRetainedRespBufCap)
 	}
 	small := &proto.Record{Data: []packstream.Value{int64(1)}}
-	if err := sendResponse(cw, rb, small); err != nil {
+	if err := sendResponse(rb, small); err != nil {
 		t.Fatalf("encode after release: %v", err)
 	}
 	if rb.buf.Len() == 0 {

@@ -1,0 +1,2075 @@
+# Values of the temporal functions, measured on Neo4j 5.26.35 (rmp #3921).
+# expression <TAB> result of GoGraph, ERR for an error [<TAB> result of Neo4j, where it differs]
+# GoGraph leaves out seconds that are zero; that is no difference.
+date('202')	ERR
+date('20201')	ERR
+date('202001')	2020-01-01
+date('2020-1')	ERR
+date('2020-13')	ERR
+date('2020-00')	ERR
+date('202013')	ERR
+date('2020-1-1')	2020-01-01
+date('2020-02-29')	2020-02-29
+date('2021-02-29')	ERR
+date('2020-02-30')	ERR
+date('2020-04-31')	ERR
+date('2020-00-10')	ERR
+date('2020-01-00')	ERR
+date('2020-01-32')	ERR
+date('2020-13-01')	ERR
+date('1900-02-29')	ERR
+date('2020W01')	2019-12-30
+date('2020-W53-7')	2021-01-03
+date('2021-W53')	ERR
+date('2021-W53-1')	ERR
+date('2020-W54')	ERR
+date('2020-W00')	ERR
+date('2020-W01-0')	ERR
+date('2020-W01-8')	ERR
+date('2020-W1')	2019-12-30
+date('2020-W0101')	ERR
+date('2020-W01-')	ERR
+date('2020-Q1-01')	2020-01-01
+date('2020Q101')	2020-01-01
+date('2020-Q1')	2020-01-01
+date('2020Q1')	2020-01-01
+date('2020-Q1-91')	2020-03-31
+date('2020-Q1-92')	ERR
+date('2021-Q1-91')	ERR
+date('2020-Q5-01')	ERR
+date('2020-Q0-01')	ERR
+date('2020-Q3-92')	2020-09-30
+date('2020-Q3-93')	ERR
+date('2020-Q1-00')	ERR
+date('2020-366')	2020-12-31
+date('2021-366')	ERR
+date('2021366')	ERR
+date('2020-367')	ERR
+date('2020-000')	ERR
+date('2020-1a')	ERR
+date('+2020-13-01')	ERR
+date('+2020-02-30')	ERR
+date('+2020-01-01')	2020-01-01
+date('-999999999-01-01')	-999999999-01-01
+date('+1000000000-01-01')	ERR
+date('+12345-02-29')	ERR
+date('+2020-')	ERR
+date('+2020-01-')	ERR
+date('10000-01-01')	ERR
+date('garbage')	ERR
+date('2020/01/01')	ERR
+date('2020-01-01T00:00')	ERR
+date('2020-01-01Z')	ERR
+date('2020-01-01x')	ERR
+date('2020-w01-1')	ERR
+date('٢٠٢٠-٠١-٠١')	ERR
+date('')	ERR
+date(' ')	ERR
+date(' 2020-01-01')	ERR
+date('2020-01-01 ')	ERR
+date('2020 -01-01')	ERR
+localtime('00')	00:00
+datetime('2020-01-01T00')	2020-01-01T00:00Z
+localtime('0')	00:00
+time('0')	00:00Z
+localdatetime('2020-01-01T0')	2020-01-01T00:00
+datetime('2020-01-01T0')	2020-01-01T00:00Z
+localtime('24')	ERR
+time('24')	ERR
+localdatetime('2020-01-01T24')	ERR
+datetime('2020-01-01T24')	ERR
+localdatetime('2020-01-01T23')	2020-01-01T23:00
+localtime('99')	ERR
+time('99')	ERR
+localdatetime('2020-01-01T99')	ERR
+datetime('2020-01-01T99')	ERR
+time('1:2')	01:02Z
+localtime('12:60')	ERR
+time('12:60')	ERR
+localdatetime('2020-01-01T12:60')	ERR
+datetime('2020-01-01T12:60')	ERR
+localtime('12:59')	12:59
+datetime('2020-01-01T12:59')	2020-01-01T12:59Z
+localdatetime('2020-01-01T12:5')	2020-01-01T12:05
+time('1:05')	01:05Z
+localtime('24:00')	ERR
+time('24:00')	ERR
+localdatetime('2020-01-01T24:00')	ERR
+datetime('2020-01-01T24:00')	ERR
+localtime('24:00:00')	ERR
+time('24:00:00')	ERR
+localdatetime('2020-01-01T24:00:00')	ERR
+datetime('2020-01-01T24:00:00')	ERR
+localtime('23:59:60')	ERR
+time('23:59:60')	ERR
+localdatetime('2020-01-01T23:59:60')	ERR
+datetime('2020-01-01T23:59:60')	ERR
+localtime('23:59:59')	23:59:59
+datetime('2020-01-01T23:59:59')	2020-01-01T23:59:59Z
+localtime('23:59:61')	ERR
+time('23:59:61')	ERR
+localdatetime('2020-01-01T23:59:61')	ERR
+datetime('2020-01-01T23:59:61')	ERR
+localtime('12:30:60')	ERR
+time('12:30:60')	ERR
+localdatetime('2020-01-01T12:30:60')	ERR
+datetime('2020-01-01T12:30:60')	ERR
+localtime('99:99')	ERR
+time('99:99')	ERR
+localdatetime('2020-01-01T99:99')	ERR
+datetime('2020-01-01T99:99')	ERR
+localtime('9999')	ERR
+time('9999')	ERR
+localdatetime('2020-01-01T9999')	ERR
+datetime('2020-01-01T9999')	ERR
+localtime('2400')	ERR
+time('2400')	ERR
+localdatetime('2020-01-01T2400')	ERR
+datetime('2020-01-01T2400')	ERR
+localtime('2360')	ERR
+time('2360')	ERR
+localdatetime('2020-01-01T2360')	ERR
+datetime('2020-01-01T2360')	ERR
+localdatetime('2020-01-01T2359')	2020-01-01T23:59
+localtime('235960')	ERR
+time('235960')	ERR
+localdatetime('2020-01-01T235960')	ERR
+datetime('2020-01-01T235960')	ERR
+time('235959')	23:59:59Z
+localtime('12:30:1')	12:30:01
+datetime('2020-01-01T12:30:1')	2020-01-01T12:30:01Z
+localdatetime('2020-01-01T12:3:01')	2020-01-01T12:03:01
+time('12:30:15.1')	12:30:15.1Z
+localtime('12:30:15.')	ERR
+time('12:30:15.')	ERR
+localdatetime('2020-01-01T12:30:15.')	ERR
+datetime('2020-01-01T12:30:15.')	ERR
+localtime('12:30:15.123456789')	12:30:15.123456789
+datetime('2020-01-01T12:30:15.123456789')	2020-01-01T12:30:15.123456789Z
+localtime('12:30:15.1234567891')	ERR
+time('12:30:15.1234567891')	ERR
+localdatetime('2020-01-01T12:30:15.1234567891')	ERR
+datetime('2020-01-01T12:30:15.1234567891')	ERR
+localtime('12:30:15,5')	12:30:15.5
+time('12:30:15,5')	12:30:15.5Z
+localdatetime('2020-01-01T12:30:15,5')	2020-01-01T12:30:15.5
+datetime('2020-01-01T12:30:15,5')	2020-01-01T12:30:15.5Z
+localdatetime('2020-01-01T123015.5')	2020-01-01T12:30:15.5
+localtime('12:30.5')	ERR
+time('12:30.5')	ERR
+localdatetime('2020-01-01T12:30.5')	ERR
+datetime('2020-01-01T12:30.5')	ERR
+localtime('1230.5')	ERR
+time('1230.5')	ERR
+localdatetime('2020-01-01T1230.5')	ERR
+datetime('2020-01-01T1230.5')	ERR
+localtime('12.5')	ERR
+time('12.5')	ERR
+localdatetime('2020-01-01T12.5')	ERR
+datetime('2020-01-01T12.5')	ERR
+localtime('12:30:15.a')	ERR
+time('12:30:15.a')	ERR
+localdatetime('2020-01-01T12:30:15.a')	ERR
+datetime('2020-01-01T12:30:15.a')	ERR
+localtime('12:-1')	ERR
+time('12:-1')	ERR
+localdatetime('2020-01-01T12:-1')	ERR
+datetime('2020-01-01T12:-1')	ERR
+localtime('-1:30')	ERR
+time('-1:30')	ERR
+localdatetime('2020-01-01T-1:30')	ERR
+datetime('2020-01-01T-1:30')	ERR
+localtime('+1:30')	ERR
+time('+1:30')	ERR
+localdatetime('2020-01-01T+1:30')	ERR
+datetime('2020-01-01T+1:30')	ERR
+localtime('12:30:15:16')	ERR
+time('12:30:15:16')	ERR
+localdatetime('2020-01-01T12:30:15:16')	ERR
+datetime('2020-01-01T12:30:15:16')	ERR
+localtime('123')	ERR
+time('123')	ERR
+localdatetime('2020-01-01T123')	ERR
+datetime('2020-01-01T123')	ERR
+localtime('12301')	ERR
+time('12301')	ERR
+localdatetime('2020-01-01T12301')	ERR
+datetime('2020-01-01T12301')	ERR
+localtime('1230155')	ERR
+time('1230155')	ERR
+localdatetime('2020-01-01T1230155')	ERR
+datetime('2020-01-01T1230155')	ERR
+localtime('garbage')	ERR
+time('garbage')	ERR
+localdatetime('2020-01-01Tgarbage')	ERR
+datetime('2020-01-01Tgarbage')	ERR
+localtime('T12:30')	12:30
+time('T12:30')	12:30Z
+localdatetime('2020-01-01TT12:30')	ERR
+datetime('2020-01-01TT12:30')	ERR
+localtime('12:30:15Z')	ERR
+localdatetime('2020-01-01T12:30:15Z')	ERR
+datetime('2020-01-01T12:30:15Z')	2020-01-01T12:30:15Z
+localtime('12:30+01:00')	ERR
+localdatetime('2020-01-01T12:30+01:00')	ERR
+localtime('12:30:+5')	ERR
+time('12:30:+5')	ERR
+localdatetime('2020-01-01T12:30:+5')	ERR
+datetime('2020-01-01T12:30:+5')	ERR
+localtime('١٢:٣٠')	ERR
+time('١٢:٣٠')	ERR
+localdatetime('2020-01-01T١٢:٣٠')	ERR
+datetime('2020-01-01T١٢:٣٠')	ERR
+localtime('')	ERR
+time('')	ERR
+localdatetime('2020-01-01T')	ERR
+datetime('2020-01-01T')	ERR
+localtime(' 12:30')	ERR
+time(' 12:30')	ERR
+localdatetime('2020-01-01T 12:30')	ERR
+datetime('2020-01-01T 12:30')	ERR
+localtime('12:30 ')	ERR
+time('12:30 ')	ERR
+localdatetime('2020-01-01T12:30 ')	ERR
+datetime('2020-01-01T12:30 ')	ERR
+localtime('12 :30')	ERR
+time('12 :30')	ERR
+localdatetime('2020-01-01T12 :30')	ERR
+datetime('2020-01-01T12 :30')	ERR
+time('12:30Z')	12:30Z
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: 'Z'})	2020-01-01T00:00Z
+time('12:30z')	12:30Z
+datetime('2020-01-01T12:30:15z')	2020-01-01T12:30:15Z
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: 'z'})	2020-01-01T00:00Z
+time({hour: 12, timezone: '+00:00'})	12:00Z
+time('12:30-00:00')	12:30Z
+datetime({year: 2020, timezone: '-00:00'})	2020-01-01T00:00Z
+datetime('2020-01-01T12:30:15+01')	2020-01-01T12:30:15+01:00
+time({hour: 12, timezone: '+01'})	ERR
+datetime({year: 2020, timezone: '+01'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+01'})	ERR
+datetime({year: 2020, timezone: '+01:00'})	2020-01-01T00:00+01:00
+datetime('2020-01-01T12:30:15+0100')	2020-01-01T12:30:15+01:00
+time({hour: 12, timezone: '+0100'})	ERR
+datetime({year: 2020, timezone: '+0100'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+0100'})	ERR
+time('12:30+1')	ERR
+datetime('2020-01-01T12:30:15+1')	ERR
+time({hour: 12, timezone: '+1'})	ERR
+datetime({year: 2020, timezone: '+1'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+1'})	ERR
+time('12:30+1:00')	ERR
+datetime('2020-01-01T12:30:15+1:00')	ERR
+time({hour: 12, timezone: '+1:00'})	ERR
+datetime({year: 2020, timezone: '+1:00'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+1:00'})	ERR
+time({hour: 12, timezone: '+18:00'})	12:00+18:00
+time('12:30-18:00')	12:30-18:00
+datetime({year: 2020, timezone: '-18:00'})	2020-01-01T00:00-18:00
+time('12:30+18:01')	ERR
+datetime('2020-01-01T12:30:15+18:01')	ERR
+time({hour: 12, timezone: '+18:01'})	ERR
+datetime({year: 2020, timezone: '+18:01'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+18:01'})	ERR
+time('12:30+18:00:01')	ERR
+datetime('2020-01-01T12:30:15+18:00:01')	ERR
+time({hour: 12, timezone: '+18:00:01'})	ERR
+datetime({year: 2020, timezone: '+18:00:01'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+18:00:01'})	ERR
+time('12:30+19:00')	ERR
+datetime('2020-01-01T12:30:15+19:00')	ERR
+time({hour: 12, timezone: '+19:00'})	ERR
+datetime({year: 2020, timezone: '+19:00'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+19:00'})	ERR
+time('12:30+24:00')	ERR
+datetime('2020-01-01T12:30:15+24:00')	ERR
+time({hour: 12, timezone: '+24:00'})	ERR
+datetime({year: 2020, timezone: '+24:00'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+24:00'})	ERR
+time('12:30+99:99')	ERR
+datetime('2020-01-01T12:30:15+99:99')	ERR
+time({hour: 12, timezone: '+99:99'})	ERR
+datetime({year: 2020, timezone: '+99:99'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+99:99'})	ERR
+time('12:30+01:60')	ERR
+datetime('2020-01-01T12:30:15+01:60')	ERR
+time({hour: 12, timezone: '+01:60'})	ERR
+datetime({year: 2020, timezone: '+01:60'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+01:60'})	ERR
+time('12:30+0160')	ERR
+datetime('2020-01-01T12:30:15+0160')	ERR
+time({hour: 12, timezone: '+0160'})	ERR
+datetime({year: 2020, timezone: '+0160'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+0160'})	ERR
+datetime('2020-01-01T12:30:15+01:59')	2020-01-01T12:30:15+01:59
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+01:59'})	2020-01-01T00:00+01:59
+time('12:30+01:30:30')	12:30+01:30:30	ERR
+datetime('2020-01-01T12:30:15+01:30:30')	2020-01-01T12:30:15+01:30:30	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+01:30:30'})	2020-01-01T00:00+01:30:30
+time('12:30+013030')	12:30+01:30:30	ERR
+datetime('2020-01-01T12:30:15+013030')	2020-01-01T12:30:15+01:30:30	ERR
+time({hour: 12, timezone: '+013030'})	ERR
+datetime({year: 2020, timezone: '+013030'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+013030'})	ERR
+time('12:30+01:30:60')	ERR
+datetime('2020-01-01T12:30:15+01:30:60')	ERR
+time({hour: 12, timezone: '+01:30:60'})	ERR
+datetime({year: 2020, timezone: '+01:30:60'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+01:30:60'})	ERR
+time('12:30-18:01')	ERR
+datetime('2020-01-01T12:30:15-18:01')	ERR
+time({hour: 12, timezone: '-18:01'})	ERR
+datetime({year: 2020, timezone: '-18:01'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '-18:01'})	ERR
+time('12:30+01:0')	ERR
+datetime('2020-01-01T12:30:15+01:0')	ERR
+time({hour: 12, timezone: '+01:0'})	ERR
+datetime({year: 2020, timezone: '+01:0'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+01:0'})	ERR
+time('12:30+010')	ERR
+datetime('2020-01-01T12:30:15+010')	ERR
+time({hour: 12, timezone: '+010'})	ERR
+datetime({year: 2020, timezone: '+010'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+010'})	ERR
+time('12:30+0a:00')	ERR
+datetime('2020-01-01T12:30:15+0a:00')	ERR
+time({hour: 12, timezone: '+0a:00'})	ERR
+datetime({year: 2020, timezone: '+0a:00'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+0a:00'})	ERR
+time('12:30+')	ERR
+datetime('2020-01-01T12:30:15+')	ERR
+time({hour: 12, timezone: '+'})	ERR
+datetime({year: 2020, timezone: '+'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+'})	ERR
+time('12:30-')	ERR
+datetime('2020-01-01T12:30:15-')	ERR
+time({hour: 12, timezone: '-'})	ERR
+datetime({year: 2020, timezone: '-'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '-'})	ERR
+time('12:30+01:00[Europe/Stockholm]')	ERR
+time({hour: 12, timezone: '+01:00[Europe/Stockholm]'})	ERR
+datetime({year: 2020, timezone: '+01:00[Europe/Stockholm]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+01:00[Europe/Stockholm]'})	ERR
+time('12:30+02:00[Europe/Stockholm]')	ERR
+datetime('2020-01-01T12:30:15+02:00[Europe/Stockholm]')	ERR
+time({hour: 12, timezone: '+02:00[Europe/Stockholm]'})	ERR
+datetime({year: 2020, timezone: '+02:00[Europe/Stockholm]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+02:00[Europe/Stockholm]'})	ERR
+time('12:30[Europe/Stockholm]')	ERR
+time({hour: 12, timezone: '[Europe/Stockholm]'})	ERR
+datetime({year: 2020, timezone: '[Europe/Stockholm]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[Europe/Stockholm]'})	ERR
+time('12:30[Nowhere/Land]')	ERR
+datetime('2020-01-01T12:30:15[Nowhere/Land]')	ERR
+time({hour: 12, timezone: '[Nowhere/Land]'})	ERR
+datetime({year: 2020, timezone: '[Nowhere/Land]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[Nowhere/Land]'})	ERR
+time('12:30+01:00[Nowhere/Land]')	ERR
+datetime('2020-01-01T12:30:15+01:00[Nowhere/Land]')	ERR
+time({hour: 12, timezone: '+01:00[Nowhere/Land]'})	ERR
+datetime({year: 2020, timezone: '+01:00[Nowhere/Land]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+01:00[Nowhere/Land]'})	ERR
+time('12:30[+01:00]')	ERR
+datetime('2020-01-01T12:30:15[+01:00]')	ERR
+time({hour: 12, timezone: '[+01:00]'})	ERR
+datetime({year: 2020, timezone: '[+01:00]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[+01:00]'})	ERR
+time('12:30[UTC]')	ERR
+datetime('2020-01-01T12:30:15[UTC]')	2020-01-01T12:30:15Z
+time({hour: 12, timezone: '[UTC]'})	ERR
+datetime({year: 2020, timezone: '[UTC]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[UTC]'})	ERR
+time('12:30Z[UTC]')	ERR
+time({hour: 12, timezone: 'Z[UTC]'})	ERR
+datetime({year: 2020, timezone: 'Z[UTC]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: 'Z[UTC]'})	ERR
+time('12:30+01:00[]')	ERR
+datetime('2020-01-01T12:30:15+01:00[]')	ERR
+time({hour: 12, timezone: '+01:00[]'})	ERR
+datetime({year: 2020, timezone: '+01:00[]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+01:00[]'})	ERR
+time('12:30+01:00[Europe/Stockholm')	ERR
+datetime('2020-01-01T12:30:15+01:00[Europe/Stockholm')	ERR
+time({hour: 12, timezone: '+01:00[Europe/Stockholm'})	ERR
+datetime({year: 2020, timezone: '+01:00[Europe/Stockholm'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '+01:00[Europe/Stockholm'})	ERR
+time('12:30Europe/Stockholm')	ERR
+datetime('2020-01-01T12:30:15Europe/Stockholm')	ERR
+time('12:30UTC')	ERR
+datetime('2020-01-01T12:30:15UTC')	ERR
+time({hour: 12, timezone: 'UTC'})	12:00Z
+time('12:30[europe/stockholm]')	ERR
+datetime('2020-01-01T12:30:15[europe/stockholm]')	2020-01-01T12:30:15+01:00[Europe/Stockholm]
+time({hour: 12, timezone: '[europe/stockholm]'})	ERR
+datetime({year: 2020, timezone: '[europe/stockholm]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[europe/stockholm]'})	ERR
+time('12:30[GMT]')	ERR
+datetime('2020-01-01T12:30:15[GMT]')	2020-01-01T12:30:15Z[GMT]
+time({hour: 12, timezone: '[GMT]'})	ERR
+datetime({year: 2020, timezone: '[GMT]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[GMT]'})	ERR
+time('12:30[EST]')	ERR
+datetime('2020-01-01T12:30:15[EST]')	ERR
+time({hour: 12, timezone: '[EST]'})	ERR
+datetime({year: 2020, timezone: '[EST]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[EST]'})	ERR
+time('12:30[Z]')	ERR
+time({hour: 12, timezone: '[Z]'})	ERR
+datetime({year: 2020, timezone: '[Z]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[Z]'})	ERR
+time('12:30Z[Europe/London]')	ERR
+time({hour: 12, timezone: 'Z[Europe/London]'})	ERR
+datetime({year: 2020, timezone: 'Z[Europe/London]'})	ERR
+datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: 'Z[Europe/London]'})	ERR
+time({hour: 12, timezone: ''})	ERR
+datetime({year: 2020, timezone: ''})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), timezone: ''})	ERR
+time({hour: 12, timezone: ' '})	ERR
+datetime({year: 2020, timezone: ' '})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), timezone: ' '})	ERR
+time({hour: 12, timezone: null})	ERR
+datetime({year: 2020, timezone: null})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), timezone: null})	ERR
+time({hour: 12, timezone: 1})	ERR
+datetime({year: 2020, timezone: 1})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), timezone: 1})	ERR
+time({hour: 12, timezone: true})	ERR
+datetime({year: 2020, timezone: true})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), timezone: true})	ERR
+time({hour: 12, timezone: ' +01:00'})	ERR
+datetime({year: 2020, timezone: ' +01:00'})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), timezone: ' +01:00'})	ERR
+datetime({year: 2020, timezone: 'Europe'})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), timezone: 'Europe'})	ERR
+datetime({year: 2020, timezone: 'Europe/Stockholm '})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), timezone: 'Europe/Stockholm '})	ERR
+date({timezone: 'garbage'}) IS NOT NULL	ERR
+localtime({timezone: 'garbage'}) IS NOT NULL	ERR
+time({timezone: 'garbage'}) IS NOT NULL	ERR
+localdatetime({timezone: 'garbage'}) IS NOT NULL	ERR
+datetime({timezone: 'garbage'}) IS NOT NULL	ERR
+datetime({epochSeconds: 0, timezone: 'garbage'})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), timezone: 'garbage'})	ERR
+time({time: time('12:30Z'), timezone: 'garbage'})	ERR
+date({timezone: '+99:00'}) IS NOT NULL	ERR
+localtime({timezone: '+99:00'}) IS NOT NULL	ERR
+time({timezone: '+99:00'}) IS NOT NULL	ERR
+localdatetime({timezone: '+99:00'}) IS NOT NULL	ERR
+datetime({timezone: '+99:00'}) IS NOT NULL	ERR
+datetime({epochSeconds: 0, timezone: '+99:00'})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), timezone: '+99:00'})	ERR
+time({time: time('12:30Z'), timezone: '+99:00'})	ERR
+date({timezone: 'Nowhere/Land'}) IS NOT NULL	ERR
+localtime({timezone: 'Nowhere/Land'}) IS NOT NULL	ERR
+time({timezone: 'Nowhere/Land'}) IS NOT NULL	ERR
+localdatetime({timezone: 'Nowhere/Land'}) IS NOT NULL	ERR
+datetime({timezone: 'Nowhere/Land'}) IS NOT NULL	ERR
+datetime({epochSeconds: 0, timezone: 'Nowhere/Land'})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), timezone: 'Nowhere/Land'})	ERR
+time({time: time('12:30Z'), timezone: 'Nowhere/Land'})	ERR
+localdatetime('2020-01-01')	2020-01-01T00:00
+datetime('2020-01-01')	2020-01-01T00:00Z
+datetime('2020')	2020-01-01T00:00Z
+datetime('20200101T1230')	2020-01-01T12:30Z
+localdatetime('2020-13-01T00:00')	ERR
+datetime('2020-13-01T00:00')	ERR
+localdatetime('2020-02-30T12:30')	ERR
+datetime('2020-02-30T12:30')	ERR
+localdatetime('2020-01-01T12:30')	2020-01-01T12:30
+datetime('2020W011T12')	2019-12-30T12:00Z
+localdatetime('2020-W54-1T12:30')	ERR
+datetime('2020-W54-1T12:30')	ERR
+localdatetime('2021-366T12:30')	ERR
+datetime('2021-366T12:30')	ERR
+localdatetime('garbage')	ERR
+datetime('garbage')	ERR
+localdatetime('T12:30')	ERR
+datetime('T12:30')	ERR
+localdatetime('2020-01-01T12:30T13')	ERR
+datetime('2020-01-01T12:30T13')	ERR
+localdatetime('2020-Q1-01T12:30')	2020-01-01T12:30
+datetime('2020-Q1-01T12:30')	2020-01-01T12:30Z
+localdatetime('+2020-01-01T12:30')	2020-01-01T12:30
+datetime('-999999999-01-01T00:00')	-999999999-01-01T00:00Z
+localdatetime('2020T12:30')	2020-01-01T12:30
+localdatetime('2019-03-31T02:30[Europe/Stockholm]')	ERR
+localdatetime('2019-10-27T02:30[Europe/Stockholm]')	ERR
+datetime('2019-10-27T02:30[Europe/Stockholm]')	2019-10-27T02:30+02:00[Europe/Stockholm]
+localdatetime('2019-10-27T02:30+01:00[Europe/Stockholm]')	ERR
+datetime('2019-10-27T02:30+01:00[Europe/Stockholm]')	2019-10-27T02:30+01:00[Europe/Stockholm]
+localdatetime('')	ERR
+datetime('')	ERR
+localdatetime('2020-01-01 12:30')	ERR
+datetime('2020-01-01 12:30')	ERR
+localdatetime('2020-01-01 T12:30')	ERR
+datetime('2020-01-01 T12:30')	ERR
+date({})	ERR
+localdatetime({})	ERR
+datetime({})	ERR
+datetime({year: 2020})	2020-01-01T00:00Z
+date({year: 2020, month: 13})	ERR
+localdatetime({year: 2020, month: 13})	ERR
+datetime({year: 2020, month: 13})	ERR
+date({year: 2020, month: 0})	ERR
+localdatetime({year: 2020, month: 0})	ERR
+datetime({year: 2020, month: 0})	ERR
+date({year: 2020, month: -1})	ERR
+localdatetime({year: 2020, month: -1})	ERR
+datetime({year: 2020, month: -1})	ERR
+date({year: 2020, month: 2, day: 30})	ERR
+localdatetime({year: 2020, month: 2, day: 30})	ERR
+datetime({year: 2020, month: 2, day: 30})	ERR
+date({year: 2021, month: 2, day: 29})	ERR
+localdatetime({year: 2021, month: 2, day: 29})	ERR
+datetime({year: 2021, month: 2, day: 29})	ERR
+datetime({year: 2020, month: 2, day: 29})	2020-02-29T00:00Z
+date({year: 2020, month: 1, day: 0})	ERR
+localdatetime({year: 2020, month: 1, day: 0})	ERR
+datetime({year: 2020, month: 1, day: 0})	ERR
+date({year: 2020, month: 1, day: 32})	ERR
+localdatetime({year: 2020, month: 1, day: 32})	ERR
+datetime({year: 2020, month: 1, day: 32})	ERR
+date({year: 2020, day: 5})	ERR
+localdatetime({year: 2020, day: 5})	ERR
+datetime({year: 2020, day: 5})	ERR
+date({month: 5})	ERR
+localdatetime({month: 5})	ERR
+datetime({month: 5})	ERR
+date({day: 5})	ERR
+localdatetime({day: 5})	ERR
+datetime({day: 5})	ERR
+date({month: 5, day: 1})	ERR
+localdatetime({month: 5, day: 1})	ERR
+datetime({month: 5, day: 1})	ERR
+datetime({year: 2020, week: 1})	2019-12-30T00:00Z
+date({year: 2020, week: 0})	ERR
+localdatetime({year: 2020, week: 0})	ERR
+datetime({year: 2020, week: 0})	ERR
+datetime({year: 2020, week: 53})	2020-12-28T00:00Z
+datetime({year: 2021, week: 53})	2022-01-03T00:00Z
+date({year: 2020, week: 54})	ERR
+localdatetime({year: 2020, week: 54})	ERR
+datetime({year: 2020, week: 54})	ERR
+date({year: 2020, week: 1, dayOfWeek: 0})	ERR
+localdatetime({year: 2020, week: 1, dayOfWeek: 0})	ERR
+datetime({year: 2020, week: 1, dayOfWeek: 0})	ERR
+date({year: 2020, week: 1, dayOfWeek: 8})	ERR
+localdatetime({year: 2020, week: 1, dayOfWeek: 8})	ERR
+datetime({year: 2020, week: 1, dayOfWeek: 8})	ERR
+datetime({year: 2020, week: 1, dayOfWeek: 7})	2020-01-05T00:00Z
+date({year: 2020, dayOfWeek: 3})	ERR
+localdatetime({year: 2020, dayOfWeek: 3})	ERR
+datetime({year: 2020, dayOfWeek: 3})	ERR
+date({week: 3})	ERR
+localdatetime({week: 3})	ERR
+datetime({week: 3})	ERR
+date({year: 2020, ordinalDay: 0})	ERR
+localdatetime({year: 2020, ordinalDay: 0})	ERR
+datetime({year: 2020, ordinalDay: 0})	ERR
+datetime({year: 2020, ordinalDay: 366})	2020-12-31T00:00Z
+date({year: 2021, ordinalDay: 366})	ERR
+localdatetime({year: 2021, ordinalDay: 366})	ERR
+datetime({year: 2021, ordinalDay: 366})	ERR
+date({year: 2020, ordinalDay: 367})	ERR
+localdatetime({year: 2020, ordinalDay: 367})	ERR
+datetime({year: 2020, ordinalDay: 367})	ERR
+date({ordinalDay: 5})	ERR	0000-01-05
+localdatetime({ordinalDay: 5})	ERR	0000-01-05T00:00:00
+datetime({ordinalDay: 5})	ERR	0000-01-05T00:00:00Z
+date({year: 2020, ordinalDay: 60, month: 3})	ERR
+localdatetime({year: 2020, ordinalDay: 60, month: 3})	ERR
+datetime({year: 2020, ordinalDay: 60, month: 3})	ERR
+date({year: 2020, week: 1, month: 3})	ERR
+localdatetime({year: 2020, week: 1, month: 3})	ERR
+datetime({year: 2020, week: 1, month: 3})	ERR
+date({year: 2020, quarter: 1, month: 3})	ERR
+localdatetime({year: 2020, quarter: 1, month: 3})	ERR
+datetime({year: 2020, quarter: 1, month: 3})	ERR
+date({year: 2020, week: 1, ordinalDay: 3})	ERR
+localdatetime({year: 2020, week: 1, ordinalDay: 3})	ERR
+datetime({year: 2020, week: 1, ordinalDay: 3})	ERR
+date({year: 2020, week: 1, day: 3})	ERR
+localdatetime({year: 2020, week: 1, day: 3})	ERR
+datetime({year: 2020, week: 1, day: 3})	ERR
+date({year: 2020, quarter: 1, day: 3})	ERR
+localdatetime({year: 2020, quarter: 1, day: 3})	ERR
+datetime({year: 2020, quarter: 1, day: 3})	ERR
+date({year: 2020, month: 1, dayOfWeek: 3})	ERR
+localdatetime({year: 2020, month: 1, dayOfWeek: 3})	ERR
+datetime({year: 2020, month: 1, dayOfWeek: 3})	ERR
+date({year: 2020, month: 1, dayOfQuarter: 3})	ERR
+localdatetime({year: 2020, month: 1, dayOfQuarter: 3})	ERR
+datetime({year: 2020, month: 1, dayOfQuarter: 3})	ERR
+date({year: 2020, dayOfQuarter: 3})	ERR
+localdatetime({year: 2020, dayOfQuarter: 3})	ERR
+datetime({year: 2020, dayOfQuarter: 3})	ERR
+date({year: 2020, quarter: 0})	ERR
+localdatetime({year: 2020, quarter: 0})	ERR
+datetime({year: 2020, quarter: 0})	ERR
+date({year: 2020, quarter: 5})	ERR
+localdatetime({year: 2020, quarter: 5})	ERR
+datetime({year: 2020, quarter: 5})	ERR
+datetime({year: 2020, quarter: 4})	2020-10-01T00:00Z
+date({year: 2020, quarter: 1, dayOfQuarter: 0})	ERR
+localdatetime({year: 2020, quarter: 1, dayOfQuarter: 0})	ERR
+datetime({year: 2020, quarter: 1, dayOfQuarter: 0})	ERR
+datetime({year: 2020, quarter: 1, dayOfQuarter: 91})	2020-03-31T00:00Z
+datetime({year: 2020, quarter: 1, dayOfQuarter: 92})	2020-04-01T00:00Z
+datetime({year: 2021, quarter: 1, dayOfQuarter: 91})	2021-04-01T00:00Z
+datetime({year: 2020, quarter: 3, dayOfQuarter: 92})	2020-09-30T00:00Z
+date({year: 2020, quarter: 3, dayOfQuarter: 93})	ERR
+localdatetime({year: 2020, quarter: 3, dayOfQuarter: 93})	ERR
+datetime({year: 2020, quarter: 3, dayOfQuarter: 93})	ERR
+date({year: 1000000000})	ERR
+localdatetime({year: 1000000000})	ERR
+datetime({year: 1000000000})	ERR
+datetime({year: 999999999})	+999999999-01-01T00:00Z
+datetime({year: -999999999})	-999999999-01-01T00:00Z
+date({year: -1000000000})	ERR
+localdatetime({year: -1000000000})	ERR
+datetime({year: -1000000000})	ERR
+date({year: 9223372036854775807})	ERR
+localdatetime({year: 9223372036854775807})	ERR
+datetime({year: 9223372036854775807})	ERR
+date({year: 2020, month: 4294967297})	ERR
+localdatetime({year: 2020, month: 4294967297})	ERR
+datetime({year: 2020, month: 4294967297})	ERR
+date({year: null})	null	0000-01-01
+localdatetime({year: null})	null	0000-01-01T00:00:00
+datetime({year: null})	null	0000-01-01T00:00:00Z
+date({year: 2020, month: null})	null	2020-01-01
+localdatetime({year: 2020, month: null})	null	2020-01-01T00:00:00
+datetime({year: 2020, month: null})	null	2020-01-01T00:00:00Z
+date({year: 2020, month: 1, day: null})	null	2020-01-01
+localdatetime({year: 2020, month: 1, day: null})	null	2020-01-01T00:00:00
+datetime({year: 2020, month: 1, day: null})	null	2020-01-01T00:00:00Z
+date({year: '2020'})	ERR
+localdatetime({year: '2020'})	ERR
+datetime({year: '2020'})	ERR
+date({year: 2020.0})	ERR
+localdatetime({year: 2020.0})	ERR
+datetime({year: 2020.0})	ERR
+date({year: 2020.5})	ERR
+localdatetime({year: 2020.5})	ERR
+datetime({year: 2020.5})	ERR
+date({year: 2020, month: 1.5})	ERR
+localdatetime({year: 2020, month: 1.5})	ERR
+datetime({year: 2020, month: 1.5})	ERR
+date({year: 2020, month: '1'})	ERR
+localdatetime({year: 2020, month: '1'})	ERR
+datetime({year: 2020, month: '1'})	ERR
+date({year: true})	ERR
+localdatetime({year: true})	ERR
+datetime({year: true})	ERR
+date({year: 2020, week: null})	null	2019-12-30
+localdatetime({year: 2020, week: null})	null	2019-12-30T00:00:00
+datetime({year: 2020, week: null})	null	2019-12-30T00:00:00Z
+date({year: 2020, quarter: null})	null	2020-01-01
+localdatetime({year: 2020, quarter: null})	null	2020-01-01T00:00:00
+datetime({year: 2020, quarter: null})	null	2020-01-01T00:00:00Z
+date({year: 2020, ordinalDay: null})	null	2020-01-01
+localdatetime({year: 2020, ordinalDay: null})	null	2020-01-01T00:00:00
+datetime({year: 2020, ordinalDay: null})	null	2020-01-01T00:00:00Z
+date({year: 2020, week: 1.5})	ERR
+localdatetime({year: 2020, week: 1.5})	ERR
+datetime({year: 2020, week: 1.5})	ERR
+date({date: date('2020-02-29'), year: 2021})	2021-02-28
+localdatetime({date: date('2020-02-29'), year: 2021})	2021-02-28T00:00
+datetime({date: date('2020-02-29'), year: 2021})	2021-02-28T00:00Z
+date({date: date('2020-01-31'), month: 2})	2020-02-29
+localdatetime({date: date('2020-01-31'), month: 2})	2020-02-29T00:00
+datetime({date: date('2020-01-31'), month: 2})	2020-02-29T00:00Z
+date({date: date('2020-01-31'), month: 13})	ERR
+localdatetime({date: date('2020-01-31'), month: 13})	ERR
+datetime({date: date('2020-01-31'), month: 13})	ERR
+date({date: date('2020-01-31'), day: 32})	ERR
+localdatetime({date: date('2020-01-31'), day: 32})	ERR
+datetime({date: date('2020-01-31'), day: 32})	ERR
+date({date: date('2020-11-30'), quarter: 1})	2020-02-29
+localdatetime({date: date('2020-11-30'), quarter: 1})	2020-02-29T00:00
+datetime({date: date('2020-11-30'), quarter: 1})	2020-02-29T00:00Z
+datetime({date: date('2020-12-31'), week: 53})	2020-12-31T00:00Z
+datetime({date: date('2021-06-01'), week: 53})	2022-01-04T00:00Z
+date({date: date('2021-06-01'), quarter: 5})	ERR
+localdatetime({date: date('2021-06-01'), quarter: 5})	ERR
+datetime({date: date('2021-06-01'), quarter: 5})	ERR
+date({date: date('2020-12-31'), ordinalDay: 366, year: 2021})	ERR
+localdatetime({date: date('2020-12-31'), ordinalDay: 366, year: 2021})	ERR
+datetime({date: date('2020-12-31'), ordinalDay: 366, year: 2021})	ERR
+date({date: null})	ERR
+localdatetime({date: null})	ERR
+datetime({date: null})	ERR
+date({date: '2020-01-01'})	ERR
+localdatetime({date: '2020-01-01'})	ERR
+datetime({date: '2020-01-01'})	ERR
+date({date: 5})	ERR
+localdatetime({date: 5})	ERR
+datetime({date: 5})	ERR
+date({date: localtime('12:30')})	ERR
+localdatetime({date: localtime('12:30')})	ERR
+datetime({date: localtime('12:30')})	ERR
+date({date: date('2020-01-01'), dayOfWeek: 8})	ERR
+localdatetime({date: date('2020-01-01'), dayOfWeek: 8})	ERR
+datetime({date: date('2020-01-01'), dayOfWeek: 8})	ERR
+datetime({date: date('2020-01-01'), dayOfWeek: 3})	2020-01-01T00:00Z
+date({date: date('2020-05-31'), quarter: 1})	2020-02-29
+localdatetime({date: date('2020-05-31'), quarter: 1})	2020-02-29T00:00
+datetime({date: date('2020-05-31'), quarter: 1})	2020-02-29T00:00Z
+date({date: date('2020-02-10'), dayOfQuarter: 5})	2020-01-05
+localdatetime({date: date('2020-02-10'), dayOfQuarter: 5})	2020-01-05T00:00
+datetime({date: date('2020-02-10'), dayOfQuarter: 5})	2020-01-05T00:00Z
+localtime({hour: 24})	ERR
+time({hour: 24})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 24})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 24})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 23})	2020-01-01T23:00
+localtime({hour: -1})	ERR
+time({hour: -1})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: -1})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: -1})	ERR
+localtime({hour: 12, minute: 60})	ERR
+time({hour: 12, minute: 60})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 60})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 60})	ERR
+localtime({hour: 12, minute: -1})	ERR
+time({hour: 12, minute: -1})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: -1})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: -1})	ERR
+localtime({hour: 12, minute: 30, second: 60})	ERR
+time({hour: 12, minute: 30, second: 60})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 60})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 60})	ERR
+time({hour: 12, minute: 30, second: 59})	12:30:59Z
+localtime({hour: 12, minute: 30, second: -1})	ERR
+time({hour: 12, minute: 30, second: -1})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: -1})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: -1})	ERR
+localtime({minute: 30})	ERR
+time({minute: 30})	ERR
+localdatetime({year: 2020, month: 1, day: 1, minute: 30})	ERR
+datetime({year: 2020, month: 1, day: 1, minute: 30})	ERR
+localtime({second: 3})	ERR
+time({second: 3})	ERR
+localdatetime({year: 2020, month: 1, day: 1, second: 3})	ERR
+datetime({year: 2020, month: 1, day: 1, second: 3})	ERR
+localtime({hour: 12, second: 3})	ERR
+time({hour: 12, second: 3})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, second: 3})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, second: 3})	ERR
+localtime({hour: 12, minute: 30, millisecond: 5})	ERR
+time({hour: 12, minute: 30, millisecond: 5})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, millisecond: 5})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, millisecond: 5})	ERR
+localtime({hour: 12, minute: 30, second: 1, millisecond: 1000})	ERR
+time({hour: 12, minute: 30, second: 1, millisecond: 1000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 1000})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 1000})	ERR
+localtime({hour: 12, minute: 30, second: 1, millisecond: 999})	12:30:01.999
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 999})	2020-01-01T12:30:01.999Z
+localtime({hour: 12, minute: 30, second: 1, millisecond: -1})	ERR
+time({hour: 12, minute: 30, second: 1, millisecond: -1})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: -1})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: -1})	ERR
+localtime({hour: 12, minute: 30, second: 1, microsecond: 1000000})	ERR
+time({hour: 12, minute: 30, second: 1, microsecond: 1000000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, microsecond: 1000000})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, microsecond: 1000000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, microsecond: 999999})	2020-01-01T12:30:01.999999
+localtime({hour: 12, minute: 30, second: 1, nanosecond: 1000000000})	ERR
+time({hour: 12, minute: 30, second: 1, nanosecond: 1000000000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, nanosecond: 1000000000})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, nanosecond: 1000000000})	ERR
+time({hour: 12, minute: 30, second: 1, nanosecond: 999999999})	12:30:01.999999999Z
+localtime({hour: 12, minute: 30, second: 1, nanosecond: -1})	ERR
+time({hour: 12, minute: 30, second: 1, nanosecond: -1})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, nanosecond: -1})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, nanosecond: -1})	ERR
+localtime({hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 1000})	ERR
+time({hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 1000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 1000})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 1000})	ERR
+localtime({hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 999})	12:30:01.001999
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 999})	2020-01-01T12:30:01.001999Z
+localtime({hour: 12, minute: 30, second: 1, millisecond: 1, nanosecond: 1000000})	ERR
+time({hour: 12, minute: 30, second: 1, millisecond: 1, nanosecond: 1000000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 1, nanosecond: 1000000})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 1, nanosecond: 1000000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 1, nanosecond: 999999})	2020-01-01T12:30:01.001999999
+localtime({hour: 12, minute: 30, second: 1, microsecond: 1, nanosecond: 1000})	ERR
+time({hour: 12, minute: 30, second: 1, microsecond: 1, nanosecond: 1000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, microsecond: 1, nanosecond: 1000})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, microsecond: 1, nanosecond: 1000})	ERR
+time({hour: 12, minute: 30, second: 1, microsecond: 1, nanosecond: 999})	12:30:01.000001999Z
+localtime({hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 1, nanosecond: 1000})	ERR
+time({hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 1, nanosecond: 1000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 1, nanosecond: 1000})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 1, nanosecond: 1000})	ERR
+localtime({hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 1, nanosecond: 999})	12:30:01.001001999
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 30, second: 1, millisecond: 1, microsecond: 1, nanosecond: 999})	2020-01-01T12:30:01.001001999Z
+localtime({hour: 12, millisecond: 1, microsecond: 1000})	ERR
+time({hour: 12, millisecond: 1, microsecond: 1000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, millisecond: 1, microsecond: 1000})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, millisecond: 1, microsecond: 1000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: null})	2020-01-01T00:00
+time({hour: 12, minute: null})	12:00Z
+localtime({hour: 12, minute: 1, second: null})	12:01
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: 1, second: null})	2020-01-01T12:01Z
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: 1, second: 1, nanosecond: null})	2020-01-01T12:01:01
+localtime({hour: '12'})	ERR
+time({hour: '12'})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: '12'})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: '12'})	ERR
+localtime({hour: 12.0})	ERR
+time({hour: 12.0})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12.0})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12.0})	ERR
+localtime({hour: 12.5})	ERR
+time({hour: 12.5})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12.5})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12.5})	ERR
+localtime({hour: true})	ERR
+time({hour: true})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: true})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: true})	ERR
+localtime({hour: 12, minute: '1'})	ERR
+time({hour: 12, minute: '1'})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 12, minute: '1'})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 12, minute: '1'})	ERR
+localtime({hour: 4294967308})	ERR
+time({hour: 4294967308})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 4294967308})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 4294967308})	ERR
+localtime({hour: 9223372036854775807})	ERR
+time({hour: 9223372036854775807})	ERR
+localdatetime({year: 2020, month: 1, day: 1, hour: 9223372036854775807})	ERR
+datetime({year: 2020, month: 1, day: 1, hour: 9223372036854775807})	ERR
+localtime({time: localtime('12:30'), hour: 24})	ERR
+time({time: localtime('12:30'), hour: 24})	ERR
+localdatetime({year: 2020, month: 1, day: 1, time: localtime('12:30'), hour: 24})	ERR
+datetime({year: 2020, month: 1, day: 1, time: localtime('12:30'), hour: 24})	ERR
+localtime({time: localtime('12:30'), minute: 60})	ERR
+time({time: localtime('12:30'), minute: 60})	ERR
+localdatetime({year: 2020, month: 1, day: 1, time: localtime('12:30'), minute: 60})	ERR
+datetime({year: 2020, month: 1, day: 1, time: localtime('12:30'), minute: 60})	ERR
+localtime({time: localtime('12:30'), second: 60})	ERR
+time({time: localtime('12:30'), second: 60})	ERR
+localdatetime({year: 2020, month: 1, day: 1, time: localtime('12:30'), second: 60})	ERR
+datetime({year: 2020, month: 1, day: 1, time: localtime('12:30'), second: 60})	ERR
+localtime({time: localtime('12:30:15.123456789'), millisecond: 1000})	ERR
+time({time: localtime('12:30:15.123456789'), millisecond: 1000})	ERR
+localdatetime({year: 2020, month: 1, day: 1, time: localtime('12:30:15.123456789'), millisecond: 1000})	ERR
+datetime({year: 2020, month: 1, day: 1, time: localtime('12:30:15.123456789'), millisecond: 1000})	ERR
+time({time: localtime('12:30:15.123456789'), millisecond: 5})	12:30:15.005Z
+localtime({time: localtime('12:30:15.123456789'), nanosecond: 5})	12:30:15.000000005
+datetime({year: 2020, month: 1, day: 1, time: localtime('12:30:15.123456789'), nanosecond: 5})	2020-01-01T12:30:15.000000005Z
+localtime({time: null})	ERR
+time({time: null})	ERR
+localdatetime({year: 2020, month: 1, day: 1, time: null})	2020-01-01T00:00	ERR
+datetime({year: 2020, month: 1, day: 1, time: null})	2020-01-01T00:00Z	ERR
+localtime({time: '12:30'})	ERR
+time({time: '12:30'})	ERR
+localdatetime({year: 2020, month: 1, day: 1, time: '12:30'})	ERR
+datetime({year: 2020, month: 1, day: 1, time: '12:30'})	ERR
+localtime({time: 5})	ERR
+time({time: 5})	ERR
+localdatetime({year: 2020, month: 1, day: 1, time: 5})	ERR
+datetime({year: 2020, month: 1, day: 1, time: 5})	ERR
+localtime({time: date('2020-01-01')})	ERR
+time({time: date('2020-01-01')})	ERR
+localdatetime({year: 2020, month: 1, day: 1, time: date('2020-01-01')})	ERR
+datetime({year: 2020, month: 1, day: 1, time: date('2020-01-01')})	ERR
+localtime({time: localtime('12:30'), hour: null})	12:30	00:30:00
+time({time: localtime('12:30'), hour: null})	12:30Z	00:30:00Z
+localdatetime({year: 2020, month: 1, day: 1, time: localtime('12:30'), hour: null})	2020-01-01T12:30	2020-01-01T00:30:00
+datetime({year: 2020, month: 1, day: 1, time: localtime('12:30'), hour: null})	2020-01-01T12:30Z	2020-01-01T00:30:00Z
+duration('garbage')	ERR
+duration('P')	ERR
+duration('PT')	ERR
+duration('P1')	ERR
+duration('1D')	ERR
+duration('P1DT')	ERR
+duration('P1Y2M3DT4H5M6S')	P1Y2M3DT4H5M6S
+duration('PT1.5H')	PT1H30M
+duration('PT1.5H1M')	ERR
+duration('P1M1Y')	ERR
+duration('PT1S1M')	ERR
+duration('P1D1D')	ERR
+duration('P-1D')	P-1D
+duration('-P1D')	P-1D
+duration('+P1D')	P1D
+duration('P--1D')	ERR
+duration('P1.2.3D')	ERR
+duration('P.5D')	ERR
+duration('P5.D')	ERR
+duration('PT1H-2M')	PT58M
+duration('p1d')	P1D
+duration('pt1h')	PT1H
+duration('P1H')	ERR
+duration('PT1D')	ERR
+duration('P1S')	ERR
+duration('PT1Y')	ERR
+duration('P1D2')	ERR
+duration('P1DT2')	ERR
+duration('P1T1H')	ERR
+duration('PTT1H')	ERR
+duration('P2012-13-02T14:37:21')	ERR
+duration('P2012-02-32T14:37:21')	ERR
+duration('P2012-02-02T25:37:21')	ERR
+duration('P2012-02-02T14:37:60')	P2012Y2M2DT14H38M
+duration('P20120202T143721')	P2012Y2M2DT14H37M21S
+duration('P2012-02T14:37:21')	ERR
+duration('PT14:37:21')	PT14H37M21S
+duration('P99999999999999999999Y')	ERR
+duration('P9223372036854775807D')	ERR
+duration('P9223372036854775807Y')	ERR
+duration('PT9223372036854775808S')	ERR
+duration('P1e5D')	ERR
+duration('PNaND')	ERR
+duration('PInfD')	ERR
+duration('P1X')	ERR
+duration('P1DT1X')	ERR
+duration('P1Dx')	ERR
+duration('PT1S.')	ERR
+duration('P0D')	PT0S
+duration('P1DT1H1D')	ERR
+duration('PT0.0000000001S')	ERR
+duration('')	ERR
+duration(' P1D')	ERR
+duration('P1D ')	ERR
+duration('P 1D')	ERR
+duration({})	ERR
+duration({days: 1})	P1D
+duration({day: 1})	ERR
+duration({days: null})	PT0S	ERR
+duration({days: 1.5})	P1DT12H
+duration({foo: 1})	ERR
+duration({days: 1, foo: 2})	ERR
+duration({Days: 1})	ERR	P1D
+duration({months: 13})	P1Y1M
+duration({days: 9223372036854775807})	ERR
+duration({months: 9223372036854775807, years: 1})	ERR
+duration({quarters: 1})	P3M	ERR
+duration({weeks: 1.5})	P10DT12H
+datetime.truncate('day', datetime('2020-03-31T12:30:15.123Z'))	2020-03-31T00:00Z
+time.truncate('day', datetime('2020-03-31T12:30:15.123Z'))	00:00Z
+localtime.truncate('day', date('2020-03-31'))	ERR
+date.truncate('day', localtime('12:30'))	ERR
+localdatetime.truncate('day', time('12:30Z'))	ERR
+date.truncate('hour', date('2020-03-31'))	ERR
+datetime.truncate('hour', datetime('2020-03-31T12:30:15.123Z'))	2020-03-31T12:00Z
+time.truncate('hour', datetime('2020-03-31T12:30:15.123Z'))	12:00Z
+localtime.truncate('hour', date('2020-03-31'))	ERR
+date.truncate('hour', localtime('12:30'))	ERR
+datetime.truncate('hour', date('2020-03-31'))	ERR
+localdatetime.truncate('hour', time('12:30Z'))	ERR
+datetime.truncate('year', datetime('2020-03-31T12:30:15.123Z'))	2020-01-01T00:00Z
+time.truncate('year', time('12:30:15.123Z'))	ERR
+localtime.truncate('year', localtime('12:30:15.123'))	ERR
+time.truncate('year', datetime('2020-03-31T12:30:15.123Z'))	ERR
+localtime.truncate('year', date('2020-03-31'))	ERR
+date.truncate('year', localtime('12:30'))	ERR
+localdatetime.truncate('year', time('12:30Z'))	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30:15.123'))	2020-03-01T00:00
+time.truncate('month', time('12:30:15.123Z'))	ERR
+localtime.truncate('month', localtime('12:30:15.123'))	ERR
+time.truncate('month', datetime('2020-03-31T12:30:15.123Z'))	ERR
+localtime.truncate('month', date('2020-03-31'))	ERR
+date.truncate('month', localtime('12:30'))	ERR
+localdatetime.truncate('month', time('12:30Z'))	ERR
+date.truncate('week', date('2020-03-31'))	2020-03-30
+time.truncate('week', time('12:30:15.123Z'))	ERR
+localtime.truncate('week', localtime('12:30:15.123'))	ERR
+time.truncate('week', datetime('2020-03-31T12:30:15.123Z'))	ERR
+localtime.truncate('week', date('2020-03-31'))	ERR
+date.truncate('week', localtime('12:30'))	ERR
+datetime.truncate('week', date('2020-03-31'))	2020-03-30T00:00Z
+localdatetime.truncate('week', time('12:30Z'))	ERR
+datetime.truncate('quarter', datetime('2020-03-31T12:30:15.123Z'))	2020-01-01T00:00Z
+time.truncate('quarter', time('12:30:15.123Z'))	ERR
+localtime.truncate('quarter', localtime('12:30:15.123'))	ERR
+time.truncate('quarter', datetime('2020-03-31T12:30:15.123Z'))	ERR
+localtime.truncate('quarter', date('2020-03-31'))	ERR
+date.truncate('quarter', localtime('12:30'))	ERR
+localdatetime.truncate('quarter', time('12:30Z'))	ERR
+date.truncate('garbage', date('2020-03-31'))	ERR
+localdatetime.truncate('garbage', localdatetime('2020-03-31T12:30:15.123'))	ERR
+datetime.truncate('garbage', datetime('2020-03-31T12:30:15.123Z'))	ERR
+time.truncate('garbage', time('12:30:15.123Z'))	ERR
+localtime.truncate('garbage', localtime('12:30:15.123'))	ERR
+time.truncate('garbage', datetime('2020-03-31T12:30:15.123Z'))	ERR
+localtime.truncate('garbage', date('2020-03-31'))	ERR
+date.truncate('garbage', localtime('12:30'))	ERR
+datetime.truncate('garbage', date('2020-03-31'))	ERR
+localdatetime.truncate('garbage', time('12:30Z'))	ERR
+date.truncate('', date('2020-03-31'))	ERR
+localdatetime.truncate('', localdatetime('2020-03-31T12:30:15.123'))	ERR
+datetime.truncate('', datetime('2020-03-31T12:30:15.123Z'))	ERR
+time.truncate('', time('12:30:15.123Z'))	ERR
+localtime.truncate('', localtime('12:30:15.123'))	ERR
+time.truncate('', datetime('2020-03-31T12:30:15.123Z'))	ERR
+localtime.truncate('', date('2020-03-31'))	ERR
+date.truncate('', localtime('12:30'))	ERR
+datetime.truncate('', date('2020-03-31'))	ERR
+localdatetime.truncate('', time('12:30Z'))	ERR
+date.truncate('Day', date('2020-03-31'))	2020-03-31	ERR
+localdatetime.truncate('Day', localdatetime('2020-03-31T12:30:15.123'))	2020-03-31T00:00	ERR
+datetime.truncate('Day', datetime('2020-03-31T12:30:15.123Z'))	2020-03-31T00:00Z	ERR
+time.truncate('Day', time('12:30:15.123Z'))	00:00Z	ERR
+localtime.truncate('Day', localtime('12:30:15.123'))	00:00	ERR
+time.truncate('Day', datetime('2020-03-31T12:30:15.123Z'))	00:00Z	ERR
+localtime.truncate('Day', date('2020-03-31'))	ERR
+date.truncate('Day', localtime('12:30'))	ERR
+datetime.truncate('Day', date('2020-03-31'))	2020-03-31T00:00Z	ERR
+localdatetime.truncate('Day', time('12:30Z'))	ERR
+localdatetime.truncate('millennium', localdatetime('2020-03-31T12:30:15.123'))	2000-01-01T00:00
+time.truncate('millennium', time('12:30:15.123Z'))	ERR
+localtime.truncate('millennium', localtime('12:30:15.123'))	ERR
+time.truncate('millennium', datetime('2020-03-31T12:30:15.123Z'))	ERR
+localtime.truncate('millennium', date('2020-03-31'))	ERR
+date.truncate('millennium', localtime('12:30'))	ERR
+localdatetime.truncate('millennium', time('12:30Z'))	ERR
+date.truncate('weekYear', date('2020-03-31'))	2019-12-30
+time.truncate('weekYear', time('12:30:15.123Z'))	ERR
+localtime.truncate('weekYear', localtime('12:30:15.123'))	ERR
+time.truncate('weekYear', datetime('2020-03-31T12:30:15.123Z'))	ERR
+localtime.truncate('weekYear', date('2020-03-31'))	ERR
+date.truncate('weekYear', localtime('12:30'))	ERR
+datetime.truncate('weekYear', date('2020-03-31'))	2019-12-30T00:00Z
+localdatetime.truncate('weekYear', time('12:30Z'))	ERR
+date.truncate('minute', date('2020-03-31'))	ERR
+time.truncate('minute', time('12:30:15.123Z'))	12:30Z
+localtime.truncate('minute', date('2020-03-31'))	ERR
+date.truncate('minute', localtime('12:30'))	ERR
+datetime.truncate('minute', date('2020-03-31'))	ERR
+localdatetime.truncate('minute', time('12:30Z'))	ERR
+date.truncate('year', date('2020-03-31'), {day: 32})	ERR
+date.truncate('month', date('2020-03-31'), {day: 32})	ERR
+date.truncate('week', date('2020-03-31'), {day: 32})	ERR
+date.truncate('day', date('2020-03-31'), {day: 32})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {day: 32})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {day: 32})	ERR
+date.truncate('year', date('2020-03-31'), {day: 31})	2020-01-31
+date.truncate('day', date('2020-03-31'), {day: 31})	2020-03-31
+date.truncate('year', date('2020-03-31'), {day: 0})	ERR
+date.truncate('month', date('2020-03-31'), {day: 0})	ERR
+date.truncate('week', date('2020-03-31'), {day: 0})	ERR
+date.truncate('day', date('2020-03-31'), {day: 0})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {day: 0})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {day: 0})	ERR
+date.truncate('year', date('2020-03-31'), {month: 13})	ERR
+date.truncate('month', date('2020-03-31'), {month: 13})	ERR
+date.truncate('week', date('2020-03-31'), {month: 13})	ERR
+date.truncate('day', date('2020-03-31'), {month: 13})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {month: 13})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {month: 13})	ERR
+date.truncate('year', date('2020-03-31'), {month: 2, day: 30})	ERR
+date.truncate('month', date('2020-03-31'), {month: 2, day: 30})	ERR
+date.truncate('week', date('2020-03-31'), {month: 2, day: 30})	ERR
+date.truncate('day', date('2020-03-31'), {month: 2, day: 30})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {month: 2, day: 30})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {month: 2, day: 30})	ERR
+date.truncate('year', date('2020-03-31'), {month: 2, day: 29})	2020-02-29
+date.truncate('day', date('2020-03-31'), {month: 2, day: 29})	2020-02-29
+date.truncate('year', date('2020-03-31'), {dayOfWeek: 8})	ERR
+date.truncate('month', date('2020-03-31'), {dayOfWeek: 8})	ERR
+date.truncate('week', date('2020-03-31'), {dayOfWeek: 8})	ERR
+date.truncate('day', date('2020-03-31'), {dayOfWeek: 8})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {dayOfWeek: 8})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {dayOfWeek: 8})	ERR
+date.truncate('year', date('2020-03-31'), {dayOfWeek: 0})	ERR
+date.truncate('month', date('2020-03-31'), {dayOfWeek: 0})	ERR
+date.truncate('week', date('2020-03-31'), {dayOfWeek: 0})	ERR
+date.truncate('day', date('2020-03-31'), {dayOfWeek: 0})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {dayOfWeek: 0})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {dayOfWeek: 0})	ERR
+date.truncate('year', date('2020-03-31'), {dayOfWeek: 3})	2020-01-01
+date.truncate('day', date('2020-03-31'), {dayOfWeek: 3})	2020-04-01
+date.truncate('year', date('2020-03-31'), {week: 54})	ERR
+date.truncate('month', date('2020-03-31'), {week: 54})	ERR
+date.truncate('week', date('2020-03-31'), {week: 54})	ERR
+date.truncate('day', date('2020-03-31'), {week: 54})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {week: 54})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {week: 54})	ERR
+date.truncate('year', date('2020-03-31'), {week: 5})	2020-01-29
+date.truncate('month', date('2020-03-31'), {week: 5})	2020-02-02
+date.truncate('week', date('2020-03-31'), {week: 5})	2020-01-27
+date.truncate('day', date('2020-03-31'), {week: 5})	2020-01-28
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {week: 5})	2020-02-02T00:00Z
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {week: 5})	2020-02-02T00:00
+date.truncate('year', date('2020-03-31'), {quarter: 5})	ERR
+date.truncate('month', date('2020-03-31'), {quarter: 5})	ERR
+date.truncate('week', date('2020-03-31'), {quarter: 5})	ERR
+date.truncate('day', date('2020-03-31'), {quarter: 5})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {quarter: 5})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {quarter: 5})	ERR
+date.truncate('year', date('2020-03-31'), {ordinalDay: 367})	ERR
+date.truncate('month', date('2020-03-31'), {ordinalDay: 367})	ERR
+date.truncate('week', date('2020-03-31'), {ordinalDay: 367})	ERR
+date.truncate('day', date('2020-03-31'), {ordinalDay: 367})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {ordinalDay: 367})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {ordinalDay: 367})	ERR
+date.truncate('year', date('2020-03-31'), {ordinalDay: 5})	2020-01-05
+date.truncate('month', date('2020-03-31'), {ordinalDay: 5})	2020-01-05
+date.truncate('week', date('2020-03-31'), {ordinalDay: 5})	2020-01-05
+date.truncate('day', date('2020-03-31'), {ordinalDay: 5})	2020-01-05
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {ordinalDay: 5})	2020-01-05T00:00Z
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {ordinalDay: 5})	2020-01-05T00:00
+date.truncate('year', date('2020-03-31'), {day: null})	2020-01-01
+date.truncate('week', date('2020-03-31'), {day: null})	2020-03-30	2020-03-01
+date.truncate('day', date('2020-03-31'), {day: null})	2020-03-31	2020-03-01
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {day: null})	2020-03-01T00:00
+date.truncate('year', date('2020-03-31'), {day: '1'})	ERR
+date.truncate('month', date('2020-03-31'), {day: '1'})	ERR
+date.truncate('week', date('2020-03-31'), {day: '1'})	ERR
+date.truncate('day', date('2020-03-31'), {day: '1'})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {day: '1'})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {day: '1'})	ERR
+date.truncate('year', date('2020-03-31'), {day: 1.5})	ERR
+date.truncate('month', date('2020-03-31'), {day: 1.5})	ERR
+date.truncate('week', date('2020-03-31'), {day: 1.5})	ERR
+date.truncate('day', date('2020-03-31'), {day: 1.5})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {day: 1.5})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {day: 1.5})	ERR
+date.truncate('year', date('2020-03-31'), {foo: 1})	ERR
+date.truncate('month', date('2020-03-31'), {foo: 1})	ERR
+date.truncate('week', date('2020-03-31'), {foo: 1})	ERR
+date.truncate('day', date('2020-03-31'), {foo: 1})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {foo: 1})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {foo: 1})	ERR
+date.truncate('week', date('2020-03-31'), {Day: 5})	2020-03-05
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {Day: 5})	2020-03-05T00:00
+date.truncate('year', date('2020-03-31'), {hour: 24})	ERR
+date.truncate('month', date('2020-03-31'), {hour: 24})	ERR
+date.truncate('week', date('2020-03-31'), {hour: 24})	ERR
+date.truncate('day', date('2020-03-31'), {hour: 24})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {hour: 24})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {hour: 24})	ERR
+date.truncate('year', date('2020-03-31'), {minute: 60})	ERR
+date.truncate('month', date('2020-03-31'), {minute: 60})	ERR
+date.truncate('week', date('2020-03-31'), {minute: 60})	ERR
+date.truncate('day', date('2020-03-31'), {minute: 60})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {minute: 60})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {minute: 60})	ERR
+date.truncate('year', date('2020-03-31'), {timezone: 'garbage'})	ERR
+date.truncate('month', date('2020-03-31'), {timezone: 'garbage'})	ERR
+date.truncate('week', date('2020-03-31'), {timezone: 'garbage'})	ERR
+date.truncate('day', date('2020-03-31'), {timezone: 'garbage'})	ERR
+datetime.truncate('month', datetime('2020-03-31T12:30Z'), {timezone: 'garbage'})	ERR
+localdatetime.truncate('month', localdatetime('2020-03-31T12:30'), {timezone: 'garbage'})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {hour: 24})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {hour: 24})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {hour: 24})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {hour: 24})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {hour: 24})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {hour: 24})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {hour: 24})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {hour: 24})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {hour: 23})	23:30:15
+time.truncate('hour', time('12:30:15.123456789Z'), {hour: 23})	23:00Z
+localtime.truncate('day', localtime('12:30:15.123456789'), {minute: 60})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {minute: 60})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {minute: 60})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {minute: 60})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {minute: 60})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {minute: 60})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {minute: 60})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {minute: 60})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {minute: 59})	00:59
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {minute: 59})	12:59:15.123
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {minute: 59})	2020-03-31T12:59:15.123Z
+localtime.truncate('day', localtime('12:30:15.123456789'), {second: 60})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {second: 60})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {second: 60})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {second: 60})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {second: 60})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {second: 60})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {second: 60})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {second: 60})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {second: -1})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {second: -1})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {second: -1})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {second: -1})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {second: -1})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {second: -1})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {second: -1})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {second: -1})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {millisecond: 1000})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {millisecond: 1000})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {millisecond: 1000})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {millisecond: 1000})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {millisecond: 1000})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {millisecond: 1000})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {millisecond: 1000})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {millisecond: 1000})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {millisecond: 999})	12:00:00.999
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {millisecond: 999})	12:30:15.999
+time.truncate('hour', time('12:30:15.123456789Z'), {millisecond: 999})	12:00:00.999Z
+localtime.truncate('day', localtime('12:30:15.123456789'), {microsecond: 1000000})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {microsecond: 1000000})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {microsecond: 1000000})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {microsecond: 1000000})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {microsecond: 1000000})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {microsecond: 1000000})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {microsecond: 1000000})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {microsecond: 1000000})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {microsecond: 1000})	00:00:00.001
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {microsecond: 1000})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {microsecond: 1000})	12:30:15.001
+time.truncate('hour', time('12:30:15.123456789Z'), {microsecond: 1000})	12:00:00.001Z
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {microsecond: 1000})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {microsecond: 999})	12:00:00.000999
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {microsecond: 999})	12:30:15.000999
+time.truncate('hour', time('12:30:15.123456789Z'), {microsecond: 999})	12:00:00.000999Z
+localtime.truncate('day', localtime('12:30:15.123456789'), {nanosecond: 1000000000})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {nanosecond: 1000000000})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {nanosecond: 1000000000})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {nanosecond: 1000000000})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {nanosecond: 1000000000})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {nanosecond: 1000000000})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {nanosecond: 1000000000})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {nanosecond: 1000000000})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {nanosecond: 1000})	00:00:00.000001
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {nanosecond: 1000})	12:30:15.123001	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {nanosecond: 1000})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {nanosecond: 1000})	12:00:00.000001Z
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {nanosecond: 1000})	2020-03-31T12:30:15.123001Z	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {nanosecond: 999})	12:00:00.000000999
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {nanosecond: 999})	12:30:15.123456999
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {nanosecond: 999})	2020-03-31T12:00:00.000000999
+localtime.truncate('second', localtime('12:30:15.123456789'), {nanosecond: 2})	12:30:15.000000002
+time.truncate('hour', time('12:30:15.123456789Z'), {nanosecond: 2})	12:00:00.000000002Z
+localtime.truncate('day', localtime('12:30:15.123456789'), {nanosecond: -1})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {nanosecond: -1})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {nanosecond: -1})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {nanosecond: -1})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {nanosecond: -1})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {nanosecond: -1})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {nanosecond: -1})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {nanosecond: -1})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {hour: null})	00:00
+localtime.truncate('hour', localtime('12:30:15.123456789'), {hour: null})	12:00	00:00:00
+localtime.truncate('second', localtime('12:30:15.123456789'), {hour: null})	12:30:15	00:30:15
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {hour: null})	12:30:15.123	00:30:15.123
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {hour: null})	12:30:15.123456	00:30:15.123456
+time.truncate('hour', time('12:30:15.123456789Z'), {hour: null})	12:00Z	00:00:00Z
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {hour: null})	2020-03-31T12:30:15.123Z	2020-03-31T00:30:15.123Z
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {hour: null})	2020-03-31T12:00	2020-03-31T00:00:00
+localtime.truncate('day', localtime('12:30:15.123456789'), {hour: '1'})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {hour: '1'})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {hour: '1'})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {hour: '1'})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {hour: '1'})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {hour: '1'})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {hour: '1'})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {hour: '1'})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {hour: 1.5})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {hour: 1.5})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {hour: 1.5})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {hour: 1.5})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {hour: 1.5})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {hour: 1.5})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {hour: 1.5})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {hour: 1.5})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {foo: 1})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {foo: 1})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {foo: 1})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {foo: 1})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {foo: 1})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {foo: 1})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {foo: 1})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {foo: 1})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {day: 1})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {day: 1})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {day: 1})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {day: 1})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {day: 1})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {day: 1})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {timezone: '+01:00'})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {timezone: '+01:00'})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {timezone: '+01:00'})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {timezone: '+01:00'})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {timezone: '+01:00'})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {timezone: '+01:00'})	12:00+01:00
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {timezone: '+01:00'})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {timezone: '+99:00'})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {timezone: '+99:00'})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {timezone: '+99:00'})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {timezone: '+99:00'})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {timezone: '+99:00'})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {timezone: '+99:00'})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {timezone: '+99:00'})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {timezone: '+99:00'})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {millisecond: 1, nanosecond: 1000000})	ERR
+localtime.truncate('hour', localtime('12:30:15.123456789'), {millisecond: 1, nanosecond: 1000000})	ERR
+localtime.truncate('second', localtime('12:30:15.123456789'), {millisecond: 1, nanosecond: 1000000})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {millisecond: 1, nanosecond: 1000000})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {millisecond: 1, nanosecond: 1000000})	ERR
+time.truncate('hour', time('12:30:15.123456789Z'), {millisecond: 1, nanosecond: 1000000})	ERR
+datetime.truncate('millisecond', datetime('2020-03-31T12:30:15.123456789Z'), {millisecond: 1, nanosecond: 1000000})	ERR
+localdatetime.truncate('hour', localdatetime('2020-03-31T12:30:15.123456789'), {millisecond: 1, nanosecond: 1000000})	ERR
+datetime.fromepoch(0, 1000000000)	ERR
+datetime.fromepoch(0, 999999999)	1970-01-01T00:00:00.999999999Z
+datetime.fromepoch(0, -1)	ERR
+datetime.fromepoch(9223372036854775807, 0)	ERR
+datetime.fromepoch(31556889864403199, 0)	ERR
+datetime.fromepoch(31556889864403200, 0)	ERR
+datetime.fromepoch(1.5, 0)	ERR
+datetime.fromepoch(null, 0)	null	ERR
+datetime.fromepochmillis(1.5)	ERR
+datetime({epochSeconds: 9223372036854775807})	ERR	1969-12-31T23:59:59Z
+datetime({epochMillis: 9223372036854775807})	+292278994-08-17T07:12:55.807Z
+datetime({epochSeconds: 0, nanosecond: 1000000000})	ERR
+datetime({epochSeconds: 0, hour: 24})	ERR
+datetime({epochMillis: 5, nanosecond: 999999})	1970-01-01T00:00:00.000999999Z
+datetime({datetime: datetime('2020-01-01T12:30Z'), second: 60})	ERR
+datetime({datetime: datetime('2020-01-01T12:30:15.5Z'), millisecond: 1000})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), hour: 24})	ERR
+datetime({datetime: datetime('2020-01-31T12:30Z'), month: 2})	2020-02-29T12:30Z
+localdatetime({datetime: localdatetime('2020-01-01T12:30'), hour: 24})	ERR
+localdatetime({date: date('2020-01-01'), time: localtime('12:30'), minute: 60})	ERR
+datetime({datetime: null})	ERR
+datetime({datetime: 'x'})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), date: date('2020-01-01')})	ERR
+date(null)	null
+date(true)	ERR
+localdatetime(5)	ERR
+localdatetime([1])	ERR
+datetime(1.5)	ERR
+localtime(null)	null
+localtime(true)	ERR
+time(5)	ERR
+time([1])	ERR
+duration(1.5)	ERR
+date.truncate('day', null)	null	ERR
+date.truncate(null, date('2020-01-01'))	null	ERR
+date.truncate('day', date('2020-01-01'), null)	2020-01-01
+datetime.truncate('day', null)	null	ERR
+datetime.truncate(null, date('2020-01-01'))	null	ERR
+date('+2020-W01')	2019-12-30
+date('+2020-W01-1')	2019-12-30
+date('+2020001')	+2020001-01-01
+date('+2020-366')	2020-12-31
+date('+2020-1')	ERR
+date('+2020-Q1-01')	2020-01-01
+date('+12345-01-01')	+12345-01-01
+date('+12345-W01-1')	+12345-01-01
+date('+12345-060')	+12345-03-01
+date('-5')	-0005-01-01
+date('+1-1-1')	0001-01-01
+date('+0000000001-01-01')	ERR
+date('2020W1')	2019-12-30
+date('2020-W1-1')	2019-12-30
+date('2020-Q1-1')	2020-01-01
+date('2020-Q1-011')	ERR
+date('2020Q11')	ERR
+date('2020Q191')	2020-03-31
+date('2020Q1911')	ERR
+date('2020-1-01')	2020-01-01
+date('2020-01-1')	2020-01-01
+date('2020-12-1')	2020-12-01
+date('20200132')	ERR
+date('2020-12-32')	ERR
+date('2020-1-32')	ERR
+date('202W01')	ERR
+date('02020-01-01')	ERR
+date('-2020-13-01')	ERR
+date('2020-0101')	ERR
+date('202001-01')	ERR
+date('2020-W011')	ERR
+date('2020-0')	ERR
+date('2020-')	ERR
+date('2020-01-')	ERR
+date('999-01-01')	ERR
+date('0-1-1')	ERR
+date('2020-00-00')	ERR
+date('-0000-01-01')	0000-01-01
+date('2020-q1-01')	ERR
+date('+2020-Q1')	2020-01-01
+date('2020-W010')	ERR
+date('2020-9999')	ERR
+date('+999999999')	+999999999-01-01
+date('+0999999999')	ERR
+localtime('T12')	12:00
+time('T12')	12:00Z
+localtime('T1230')	12:30
+time('T1230')	12:30Z
+localdatetime('2020-01-01T1230')	2020-01-01T12:30
+localtime('T123015')	12:30:15
+time('T123015')	12:30:15Z
+localtime('t12:30')	12:30	ERR
+time('t12:30')	12:30Z
+localdatetime('2020-01-01Tt12:30')	ERR
+localtime('T1:2:3')	01:02:03
+time('T1:2:3')	01:02:03Z
+localtime('1:2:3')	01:02:03
+time('1:2:3.5')	01:02:03.5Z
+localtime('12:30:15,123456789')	12:30:15.123456789
+time('12:30:15,123456789')	12:30:15.123456789Z
+localdatetime('2020-01-01T12:30:15,123456789')	2020-01-01T12:30:15.123456789
+localtime('12:30:15.1234567890')	ERR
+time('12:30:15.1234567890')	ERR
+localdatetime('2020-01-01T12:30:15.1234567890')	ERR
+localtime('123015,5')	12:30:15.5
+time('123015,5')	12:30:15.5Z
+localdatetime('2020-01-01T123015,5')	2020-01-01T12:30:15.5
+localtime('24:00:00.000')	ERR
+time('24:00:00.000')	ERR
+localdatetime('2020-01-01T24:00:00.000')	ERR
+time('0:0')	00:00Z
+localtime('000')	ERR
+time('000')	ERR
+localdatetime('2020-01-01T000')	ERR
+localtime('T')	ERR
+time('T')	ERR
+localtime('TT12')	ERR
+time('TT12')	ERR
+localtime('12:')	ERR
+time('12:')	ERR
+localdatetime('2020-01-01T12:')	ERR
+localtime('12:30:')	ERR
+time('12:30:')	ERR
+localdatetime('2020-01-01T12:30:')	ERR
+localtime(':30')	ERR
+time(':30')	ERR
+localdatetime('2020-01-01T:30')	ERR
+localtime('12:30Z')	ERR
+localdatetime('2020-01-01T12:30Z')	ERR
+localtime('001')	ERR
+time('001')	ERR
+localdatetime('2020-01-01T001')	ERR
+datetime('2020-01-01T12:30+1800')	2020-01-01T12:30+18:00
+time({hour:1, timezone:'+1800'})	ERR
+time({hour:1, timezone:'-1800'})	ERR
+time('12:30+18')	12:30+18:00
+time({hour:1, timezone:'+18'})	ERR
+datetime('2020-01-01T12:30-18')	2020-01-01T12:30-18:00
+time({hour:1, timezone:'-18'})	ERR
+time('12:30+19')	ERR
+datetime('2020-01-01T12:30+19')	ERR
+time({hour:1, timezone:'+19'})	ERR
+time('12:30+1801')	ERR
+datetime('2020-01-01T12:30+1801')	ERR
+time({hour:1, timezone:'+1801'})	ERR
+time({hour:1, timezone:'+0000'})	ERR
+time('12:30-00')	12:30Z
+time({hour:1, timezone:'-00'})	ERR
+time('12:30+01:00:00')	12:30+01:00	ERR
+datetime('2020-01-01T12:30+01:00:00')	2020-01-01T12:30+01:00	ERR
+time('12:30+01:00:30')	12:30+01:00:30	ERR
+datetime('2020-01-01T12:30+01:00:30')	2020-01-01T12:30+01:00:30	ERR
+time({hour:1, timezone:'+01:00:30'})	01:00+01:00:30
+time({hour:1, timezone:'+0059'})	ERR
+time('12:30+00:59')	12:30+00:59
+time('12:30-00:30')	12:30-00:30
+time('12:30+01:1')	ERR
+datetime('2020-01-01T12:30+01:1')	ERR
+time({hour:1, timezone:'+01:1'})	ERR
+time('12:30+01:')	ERR
+datetime('2020-01-01T12:30+01:')	ERR
+time({hour:1, timezone:'+01:'})	ERR
+time('12:30+1000')	12:30+10:00
+time({hour:1, timezone:'+1000'})	ERR
+datetime('2020-07-01T12:30[Europe/Stockholm]')	2020-07-01T12:30+02:00[Europe/Stockholm]
+datetime('2020-07-01T12:30+01:00[Europe/Stockholm]')	ERR
+datetime('2019-03-31T02:30+01:00[Europe/Stockholm]')	ERR
+datetime('1818-07-21T21:40+01:00[Europe/Stockholm]')	ERR
+datetime('2020-01-01T12:30+02:00[Europe/Stockholm]')	ERR
+datetime('2020-07-01T12:30+02:00[Europe/Stockholm]')	2020-07-01T12:30+02:00[Europe/Stockholm]
+datetime('2019-10-27T02:30+02:00[Europe/Stockholm]')	2019-10-27T02:30+02:00[Europe/Stockholm]
+datetime('2019-03-31T02:30+02:00[Europe/Stockholm]')	ERR
+datetime('1818-07-21T21:40+02:00[Europe/Stockholm]')	ERR
+datetime('2020-01-01T12:30Z[Europe/Stockholm]')	ERR
+datetime('2020-07-01T12:30Z[Europe/Stockholm]')	ERR
+datetime('2019-10-27T02:30Z[Europe/Stockholm]')	ERR
+datetime('2019-03-31T02:30Z[Europe/Stockholm]')	ERR
+datetime('1818-07-21T21:40Z[Europe/Stockholm]')	ERR
+datetime('2020-07-01T12:30Z[Europe/London]')	ERR
+datetime('2019-03-31T02:30Z[Europe/London]')	ERR
+datetime('1818-07-21T21:40Z[Europe/London]')	ERR
+datetime('2020-01-01T12:30+00:00[Europe/London]')	2020-01-01T12:30Z[Europe/London]
+datetime('2020-07-01T12:30+00:00[Europe/London]')	ERR
+datetime('2019-03-31T02:30+00:00[Europe/London]')	ERR
+datetime('1818-07-21T21:40+00:00[Europe/London]')	ERR
+datetime('2020-01-01T12:30+01:00[Europe/London]')	ERR
+datetime('2019-10-27T02:30+01:00[Europe/London]')	ERR
+datetime('2019-03-31T02:30+01:00[Europe/London]')	2019-03-31T02:30+01:00[Europe/London]
+datetime('1818-07-21T21:40+01:00[Europe/London]')	ERR
+datetime('2020-01-01T12:30[Local]')	ERR
+datetime('2020-07-01T12:30[Local]')	ERR
+datetime('2019-10-27T02:30[Local]')	ERR
+datetime('2019-03-31T02:30[Local]')	ERR
+datetime({year: 2020, timezone: 'Local'})	ERR
+datetime('2020-01-01T12:30[]')	ERR
+datetime('2020-07-01T12:30[]')	ERR
+datetime('2019-10-27T02:30[]')	ERR
+datetime('2019-03-31T02:30[]')	ERR
+datetime('2019-10-27T02:30[Z]')	2019-10-27T02:30Z
+datetime('2020-01-01T12:30[+01:00]')	ERR
+datetime('2020-07-01T12:30[+01:00]')	ERR
+datetime('2019-10-27T02:30[+01:00]')	ERR
+datetime('2019-03-31T02:30[+01:00]')	ERR
+datetime('2020-01-01T12:30[UTC+1]')	ERR
+datetime('2020-07-01T12:30[UTC+1]')	ERR
+datetime('2019-10-27T02:30[UTC+1]')	ERR
+datetime('2019-03-31T02:30[UTC+1]')	ERR
+datetime({year: 2020, timezone: 'UTC+1'})	ERR
+datetime('2020-07-01T12:30[America/New_York]')	2020-07-01T12:30-04:00[America/New_York]
+datetime('1818-07-21T21:40[America/New_York]')	1818-07-21T21:40-04:56:02[America/New_York]
+datetime('2020-01-01T12:30[America/New York]')	2020-01-01T12:30-05:00[America/New_York]
+datetime('2020-07-01T12:30[America/New York]')	2020-07-01T12:30-04:00[America/New_York]
+datetime('2019-10-27T02:30[America/New York]')	2019-10-27T02:30-04:00[America/New_York]
+datetime('2019-03-31T02:30[America/New York]')	2019-03-31T02:30-04:00[America/New_York]
+datetime('1818-07-21T21:40[America/New York]')	1818-07-21T21:40-04:56:02[America/New_York]
+datetime({year: 2020, timezone: 'America/New York'})	2020-01-01T00:00-05:00[America/New_York]
+datetime('2020-07-01T12:30+01:00[CET]')	ERR
+datetime('2019-10-27T02:30+01:00[CET]')	2019-10-27T02:30+01:00[CET]
+datetime('2019-03-31T02:30+01:00[CET]')	ERR
+datetime('2020-07-01T12:30[EST5EDT]')	2020-07-01T12:30-04:00[EST5EDT]
+datetime('2020-01-01T12:30[PST]')	ERR
+datetime('2020-07-01T12:30[PST]')	ERR
+datetime('2019-10-27T02:30[PST]')	ERR
+datetime('2019-03-31T02:30[PST]')	ERR
+datetime({year: 2020, timezone: 'PST'})	ERR
+datetime('2020-01-01T12:30[../x]')	ERR
+datetime('2020-07-01T12:30[../x]')	ERR
+datetime('2019-10-27T02:30[../x]')	ERR
+datetime('2019-03-31T02:30[../x]')	ERR
+datetime({year: 2020, timezone: '../x'})	ERR
+duration('P1Y1W')	P1Y7D
+duration('P1W1Y')	ERR
+duration('P1.5Y1M')	ERR
+duration('P1.5M1D')	ERR
+duration('P1.5W1D')	ERR
+duration('P1.5D1W')	ERR
+duration('P1.5DT1H')	ERR
+duration('PT1.5M1S')	ERR
+duration('PT1.123456789S')	PT1.123456789S
+duration('PT1.1234567891S')	ERR
+duration('P1.1234567891D')	ERR	P1DT2H57M46.66657824S
+duration('P-1.5D')	P-1DT-12H
+duration('-P-1D')	P1D
+duration('-P1Y1M1DT1H')	P-1Y-1M-1DT-1H
+duration('+P-1D')	P-1D
+duration('PT1H1M1S')	PT1H1M1S
+duration('P01D')	P1D
+duration('P106751991167301D')	ERR
+duration('PT9223372036854775807S')	PT2562047788015215H30M7S
+duration('PT9223372036854775807.5S')	PT2562047788015215H30M7.5S
+duration('PT153722867280912930M')	PT2562047788015215H30M
+duration('PT153722867280912931M')	ERR
+duration('P768614336404564650Y')	ERR
+duration('P9223372036854775807M')	ERR
+duration('P9007199254740993D')	ERR
+duration('PT9007199254740993S')	PT2501999792983H36M33S
+duration('P1y2m')	P1Y2M
+duration('P1Dt1h')	P1DT1H
+duration('P2012-12-31T24:61:00')	ERR
+duration('P2012-12-31T24:00:61')	ERR
+duration('P2012-1-1T1:1:1')	ERR
+duration('P2012-02-02T14:37')	P2012Y2M2DT14H37M
+duration('P2012-02-02T14')	P2012Y2M2DT14H
+duration('PT14:37')	PT14H37M
+duration('PT143721')	PT14H37M21S
+duration('PT1437')	PT14H37M
+duration('P20120202')	P2012Y2M2D
+duration('P2012-02-02T143721')	P2012Y2M2DT14H37M21S
+duration('P20120202T14:37:21')	P2012Y2M2DT14H37M21S
+duration('P2012-02-02T14:37:21,5')	P2012Y2M2DT14H37M21.5S
+duration('P-2012-02-02T00:00:00')	ERR
+duration('-P2012-02-02T14:37:21')	P-2012Y-2M-2DT-14H-37M-21S
+duration('P12-02-02T00:00:00')	ERR
+duration('P20120202T14')	P2012Y2M2DT14H
+duration('P2012-02')	ERR
+duration('PT14:37:21.123456789')	PT14H37M21.123456789S
+duration('PT-14:37:21')	ERR
+duration('P1D/P2D')	ERR
+duration('P1Y1Y')	ERR
+duration('PT1M1H')	ERR
+date.truncate('day', date('2020-02-29'), {quarter: 1, dayOfQuarter: 5})	2020-01-05
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {quarter: 1, dayOfQuarter: 5})	2020-01-05T12:00
+date({date: date('2020-01-31'), quarter: 1, dayOfQuarter: 5})	2020-01-05
+date.truncate('day', date('2020-01-31'), {quarter: 1, dayOfQuarter: 5})	2020-01-05
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {quarter: 1, dayOfQuarter: 5})	2020-01-05T12:00
+date.truncate('day', date('2020-12-31'), {quarter: 1, dayOfQuarter: 5})	2020-01-05
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), quarter: 1, dayOfQuarter: 5})	2020-01-05T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {quarter: 1, dayOfQuarter: 5})	2020-01-05T12:00
+date.truncate('day', date('2020-11-30'), {quarter: 1, dayOfQuarter: 5})	2020-01-05
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {quarter: 1, dayOfQuarter: 5})	2020-01-05T12:00
+date({date: date('2020-02-29'), dayOfQuarter: 5})	2020-01-05
+date.truncate('day', date('2020-02-29'), {dayOfQuarter: 5})	2020-01-05
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), dayOfQuarter: 5})	2020-01-05T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {dayOfQuarter: 5})	2020-01-05T12:00
+date({date: date('2020-01-31'), dayOfQuarter: 5})	2020-01-05
+date.truncate('day', date('2020-01-31'), {dayOfQuarter: 5})	2020-01-05
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), dayOfQuarter: 5})	2020-01-05T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {dayOfQuarter: 5})	2020-01-05T12:00
+date({date: date('2020-12-31'), dayOfQuarter: 5})	2020-10-05
+date.truncate('day', date('2020-12-31'), {dayOfQuarter: 5})	2020-10-05
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), dayOfQuarter: 5})	2020-10-05T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {dayOfQuarter: 5})	2020-10-05T12:00
+date({date: date('2020-11-30'), dayOfQuarter: 5})	2020-10-05
+date.truncate('day', date('2020-11-30'), {dayOfQuarter: 5})	2020-10-05
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), dayOfQuarter: 5})	2020-10-05T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {dayOfQuarter: 5})	2020-10-05T12:00
+date({date: date('2020-02-29'), quarter: 2})	2020-05-29
+date.truncate('day', date('2020-02-29'), {quarter: 2})	2020-05-29
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {quarter: 2})	2020-05-29T12:00
+date({date: date('2020-01-31'), quarter: 2})	2020-04-30
+date.truncate('day', date('2020-01-31'), {quarter: 2})	2020-04-30
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), quarter: 2})	2020-04-30T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {quarter: 2})	2020-04-30T12:00
+date({date: date('2020-12-31'), quarter: 2})	2020-06-30
+date.truncate('day', date('2020-12-31'), {quarter: 2})	2020-06-30
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), quarter: 2})	2020-06-30T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {quarter: 2})	2020-06-30T12:00
+date.truncate('day', date('2020-11-30'), {quarter: 2})	2020-05-30
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), quarter: 2})	2020-05-30T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {quarter: 2})	2020-05-30T12:00
+date.truncate('day', date('2020-02-29'), {quarter: 2, dayOfQuarter: 31})	2020-05-01
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {quarter: 2, dayOfQuarter: 31})	2020-05-01T12:00
+date({date: date('2020-01-31'), quarter: 2, dayOfQuarter: 31})	2020-05-01
+date.truncate('day', date('2020-01-31'), {quarter: 2, dayOfQuarter: 31})	2020-05-01
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {quarter: 2, dayOfQuarter: 31})	2020-05-01T12:00
+date.truncate('day', date('2020-12-31'), {quarter: 2, dayOfQuarter: 31})	2020-05-01
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), quarter: 2, dayOfQuarter: 31})	2020-05-01T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {quarter: 2, dayOfQuarter: 31})	2020-05-01T12:00
+date.truncate('day', date('2020-11-30'), {quarter: 2, dayOfQuarter: 31})	2020-05-01
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {quarter: 2, dayOfQuarter: 31})	2020-05-01T12:00
+date({date: date('2020-02-29'), ordinalDay: 60})	2020-02-29
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {ordinalDay: 60})	2020-02-29T12:00
+date.truncate('day', date('2020-01-31'), {ordinalDay: 60})	2020-02-29
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {ordinalDay: 60})	2020-02-29T12:00
+date({date: date('2020-12-31'), ordinalDay: 60})	2020-02-29
+date.truncate('day', date('2020-12-31'), {ordinalDay: 60})	2020-02-29
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {ordinalDay: 60})	2020-02-29T12:00
+date.truncate('day', date('2020-11-30'), {ordinalDay: 60})	2020-02-29
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), ordinalDay: 60})	2020-02-29T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {ordinalDay: 60})	2020-02-29T12:00
+date.truncate('day', date('2020-02-29'), {week: 5})	2020-02-01
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {week: 5})	2020-02-01T12:00
+date({date: date('2020-01-31'), week: 5})	2020-01-31
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {week: 5})	2020-01-31T12:00
+date.truncate('day', date('2020-12-31'), {week: 5})	2020-01-30
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {week: 5})	2020-01-30T12:00
+date({date: date('2020-11-30'), week: 5})	2020-01-27
+date.truncate('day', date('2020-11-30'), {week: 5})	2020-01-27
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {week: 5})	2020-01-27T12:00
+date.truncate('day', date('2020-02-29'), {week: 5, dayOfWeek: 2})	2020-01-28
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), week: 5, dayOfWeek: 2})	2020-01-28T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {week: 5, dayOfWeek: 2})	2020-01-28T12:00
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), week: 5, dayOfWeek: 2})	2020-01-28T12:30:15Z
+date.truncate('day', date('2020-12-31'), {week: 5, dayOfWeek: 2})	2020-01-28
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), week: 5, dayOfWeek: 2})	2020-01-28T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {week: 5, dayOfWeek: 2})	2020-01-28T12:00
+date.truncate('day', date('2020-11-30'), {week: 5, dayOfWeek: 2})	2020-01-28
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {week: 5, dayOfWeek: 2})	2020-01-28T12:00
+date({date: date('2020-02-29'), dayOfWeek: 7})	2020-03-01
+date.truncate('day', date('2020-02-29'), {dayOfWeek: 7})	2020-03-01
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), dayOfWeek: 7})	2020-03-01T12:30:15Z
+date({date: date('2020-01-31'), dayOfWeek: 7})	2020-02-02
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), dayOfWeek: 7})	2020-02-02T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {dayOfWeek: 7})	2020-02-02T12:00
+date({date: date('2020-12-31'), dayOfWeek: 7})	2021-01-03
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), dayOfWeek: 7})	2021-01-03T12:30:15Z
+date({date: date('2020-11-30'), dayOfWeek: 7})	2020-12-06
+date.truncate('day', date('2020-11-30'), {dayOfWeek: 7})	2020-12-06
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), dayOfWeek: 7})	2020-12-06T12:30:15Z
+date.truncate('day', date('2020-02-29'), {year: 2021})	2021-02-28
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), year: 2021})	2021-02-28T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {year: 2021})	2021-02-28T12:00
+date.truncate('day', date('2020-01-31'), {year: 2021})	2021-01-31
+date({date: date('2020-12-31'), year: 2021})	2021-12-31
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {year: 2021})	2021-12-31T12:00
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), year: 2021})	2021-11-30T12:30:15Z
+date({date: date('2020-02-29'), year: 2021, day: 29})	ERR
+date.truncate('day', date('2020-02-29'), {year: 2021, day: 29})	ERR
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), year: 2021, day: 29})	ERR
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {year: 2021, day: 29})	ERR
+date.truncate('day', date('2020-01-31'), {year: 2021, day: 29})	2021-01-29
+date({date: date('2020-12-31'), year: 2021, day: 29})	2021-12-29
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {year: 2021, day: 29})	2021-12-29T12:00
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), year: 2021, day: 29})	2021-11-29T12:30:15Z
+date.truncate('day', date('2020-02-29'), {month: 2})	2020-02-29
+date.truncate('day', date('2020-01-31'), {month: 2})	2020-02-29
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), month: 2})	2020-02-29T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {month: 2})	2020-02-29T12:00
+date({date: date('2020-12-31'), month: 2})	2020-02-29
+date.truncate('day', date('2020-12-31'), {month: 2})	2020-02-29
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), month: 2})	2020-02-29T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {month: 2})	2020-02-29T12:00
+date({date: date('2020-11-30'), month: 2})	2020-02-29
+date.truncate('day', date('2020-11-30'), {month: 2})	2020-02-29
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), month: 2})	2020-02-29T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {month: 2})	2020-02-29T12:00
+date({date: date('2020-02-29'), month: 2, day: 30})	ERR
+date.truncate('day', date('2020-02-29'), {month: 2, day: 30})	ERR
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), month: 2, day: 30})	ERR
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {month: 2, day: 30})	ERR
+date({date: date('2020-01-31'), month: 2, day: 30})	ERR
+date.truncate('day', date('2020-01-31'), {month: 2, day: 30})	ERR
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), month: 2, day: 30})	ERR
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {month: 2, day: 30})	ERR
+date({date: date('2020-12-31'), month: 2, day: 30})	ERR
+date.truncate('day', date('2020-12-31'), {month: 2, day: 30})	ERR
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), month: 2, day: 30})	ERR
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {month: 2, day: 30})	ERR
+date({date: date('2020-11-30'), month: 2, day: 30})	ERR
+date.truncate('day', date('2020-11-30'), {month: 2, day: 30})	ERR
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), month: 2, day: 30})	ERR
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {month: 2, day: 30})	ERR
+date({date: date('2020-02-29'), month: 4})	2020-04-29
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {month: 4})	2020-04-29T12:00
+date({date: date('2020-01-31'), month: 4})	2020-04-30
+date.truncate('day', date('2020-01-31'), {month: 4})	2020-04-30
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), month: 4})	2020-04-30T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {month: 4})	2020-04-30T12:00
+date({date: date('2020-12-31'), month: 4})	2020-04-30
+date.truncate('day', date('2020-12-31'), {month: 4})	2020-04-30
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), month: 4})	2020-04-30T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {month: 4})	2020-04-30T12:00
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), month: 4})	2020-04-30T12:30:15Z
+date({date: date('2020-02-29'), day: 31})	ERR
+date.truncate('day', date('2020-02-29'), {day: 31})	ERR
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), day: 31})	ERR
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {day: 31})	ERR
+date.truncate('day', date('2020-01-31'), {day: 31})	2020-01-31
+date({date: date('2020-12-31'), day: 31})	2020-12-31
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {day: 31})	2020-12-31T12:00
+date({date: date('2020-11-30'), day: 31})	ERR
+date.truncate('day', date('2020-11-30'), {day: 31})	ERR
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), day: 31})	ERR
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {day: 31})	ERR
+date({date: date('2020-02-29'), day: 30})	ERR
+date.truncate('day', date('2020-02-29'), {day: 30})	ERR
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), day: 30})	ERR
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {day: 30})	ERR
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), day: 30})	2020-01-30T12:30:15Z
+date.truncate('day', date('2020-12-31'), {day: 30})	2020-12-30
+date({date: date('2020-11-30'), day: 30})	2020-11-30
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {day: 30})	2020-11-30T12:00
+date({date: date('2020-02-29'), year: 2021, month: 2})	2021-02-28
+date.truncate('day', date('2020-02-29'), {year: 2021, month: 2})	2021-02-28
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), year: 2021, month: 2})	2021-02-28T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {year: 2021, month: 2})	2021-02-28T12:00
+date({date: date('2020-01-31'), year: 2021, month: 2})	2021-02-28
+date.truncate('day', date('2020-01-31'), {year: 2021, month: 2})	2021-02-28
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), year: 2021, month: 2})	2021-02-28T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {year: 2021, month: 2})	2021-02-28T12:00
+date({date: date('2020-12-31'), year: 2021, month: 2})	2021-02-28
+date.truncate('day', date('2020-12-31'), {year: 2021, month: 2})	2021-02-28
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), year: 2021, month: 2})	2021-02-28T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {year: 2021, month: 2})	2021-02-28T12:00
+date({date: date('2020-11-30'), year: 2021, month: 2})	2021-02-28
+date.truncate('day', date('2020-11-30'), {year: 2021, month: 2})	2021-02-28
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), year: 2021, month: 2})	2021-02-28T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {year: 2021, month: 2})	2021-02-28T12:00
+date({date: date('2020-02-29'), quarter: 1, month: 2})	ERR
+date.truncate('day', date('2020-02-29'), {quarter: 1, month: 2})	ERR
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), quarter: 1, month: 2})	ERR
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {quarter: 1, month: 2})	ERR
+date({date: date('2020-01-31'), quarter: 1, month: 2})	ERR
+date.truncate('day', date('2020-01-31'), {quarter: 1, month: 2})	ERR
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), quarter: 1, month: 2})	ERR
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {quarter: 1, month: 2})	ERR
+date({date: date('2020-12-31'), quarter: 1, month: 2})	ERR
+date.truncate('day', date('2020-12-31'), {quarter: 1, month: 2})	ERR
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), quarter: 1, month: 2})	ERR
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {quarter: 1, month: 2})	ERR
+date({date: date('2020-11-30'), quarter: 1, month: 2})	ERR
+date.truncate('day', date('2020-11-30'), {quarter: 1, month: 2})	ERR
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), quarter: 1, month: 2})	ERR
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {quarter: 1, month: 2})	ERR
+date({date: date('2020-02-29'), quarter: 1, day: 30})	ERR
+date.truncate('day', date('2020-02-29'), {quarter: 1, day: 30})	ERR
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), quarter: 1, day: 30})	ERR
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {quarter: 1, day: 30})	ERR
+date({date: date('2020-01-31'), quarter: 1, day: 30})	ERR
+date.truncate('day', date('2020-01-31'), {quarter: 1, day: 30})	ERR
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), quarter: 1, day: 30})	ERR
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {quarter: 1, day: 30})	ERR
+date({date: date('2020-12-31'), quarter: 1, day: 30})	ERR
+date.truncate('day', date('2020-12-31'), {quarter: 1, day: 30})	ERR
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), quarter: 1, day: 30})	ERR
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {quarter: 1, day: 30})	ERR
+date({date: date('2020-11-30'), quarter: 1, day: 30})	ERR
+date.truncate('day', date('2020-11-30'), {quarter: 1, day: 30})	ERR
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), quarter: 1, day: 30})	ERR
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {quarter: 1, day: 30})	ERR
+date({date: date('2020-02-29'), quarter: 1, day: 31})	ERR
+date.truncate('day', date('2020-02-29'), {quarter: 1, day: 31})	ERR
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), quarter: 1, day: 31})	ERR
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {quarter: 1, day: 31})	ERR
+date({date: date('2020-01-31'), quarter: 1, day: 31})	ERR
+date.truncate('day', date('2020-01-31'), {quarter: 1, day: 31})	ERR
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), quarter: 1, day: 31})	ERR
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {quarter: 1, day: 31})	ERR
+date({date: date('2020-12-31'), quarter: 1, day: 31})	ERR
+date.truncate('day', date('2020-12-31'), {quarter: 1, day: 31})	ERR
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), quarter: 1, day: 31})	ERR
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {quarter: 1, day: 31})	ERR
+date({date: date('2020-11-30'), quarter: 1, day: 31})	ERR
+date.truncate('day', date('2020-11-30'), {quarter: 1, day: 31})	ERR
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), quarter: 1, day: 31})	ERR
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {quarter: 1, day: 31})	ERR
+date.truncate('day', date('2020-02-29'), {year: 2021, week: 53})	2022-01-08
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {year: 2021, week: 53})	2022-01-08T12:00
+date({date: date('2020-01-31'), year: 2021, week: 53})	2022-01-07
+date.truncate('day', date('2020-01-31'), {year: 2021, week: 53})	2022-01-07
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {year: 2021, week: 53})	2022-01-07T12:00
+date.truncate('day', date('2020-12-31'), {year: 2021, week: 53})	2022-01-06
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), year: 2021, week: 53})	2022-01-06T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {year: 2021, week: 53})	2022-01-06T12:00
+date.truncate('day', date('2020-11-30'), {year: 2021, week: 53})	2022-01-03
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {year: 2021, week: 53})	2022-01-03T12:00
+date({date: date('2020-02-29'), year: 2015, week: 53})	2016-01-02
+date.truncate('day', date('2020-02-29'), {year: 2015, week: 53})	2016-01-02
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {year: 2015, week: 53})	2016-01-02T12:00
+date.truncate('day', date('2020-01-31'), {year: 2015, week: 53})	2016-01-01
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), year: 2015, week: 53})	2016-01-01T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {year: 2015, week: 53})	2016-01-01T12:00
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), year: 2015, week: 53})	2015-12-31T12:30:15Z
+date.truncate('day', date('2020-11-30'), {year: 2015, week: 53})	2015-12-28
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), year: 2015, week: 53})	2015-12-28T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {year: 2015, week: 53})	2015-12-28T12:00
+date({date: date('2020-02-29'), year: 2021, ordinalDay: 366})	ERR
+date.truncate('day', date('2020-02-29'), {year: 2021, ordinalDay: 366})	ERR
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), year: 2021, ordinalDay: 366})	ERR
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {year: 2021, ordinalDay: 366})	ERR
+date({date: date('2020-01-31'), year: 2021, ordinalDay: 366})	ERR
+date.truncate('day', date('2020-01-31'), {year: 2021, ordinalDay: 366})	ERR
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), year: 2021, ordinalDay: 366})	ERR
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {year: 2021, ordinalDay: 366})	ERR
+date({date: date('2020-12-31'), year: 2021, ordinalDay: 366})	ERR
+date.truncate('day', date('2020-12-31'), {year: 2021, ordinalDay: 366})	ERR
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), year: 2021, ordinalDay: 366})	ERR
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {year: 2021, ordinalDay: 366})	ERR
+date({date: date('2020-11-30'), year: 2021, ordinalDay: 366})	ERR
+date.truncate('day', date('2020-11-30'), {year: 2021, ordinalDay: 366})	ERR
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), year: 2021, ordinalDay: 366})	ERR
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {year: 2021, ordinalDay: 366})	ERR
+date({date: date('2020-02-29'), year: 2021, dayOfWeek: 1})	2021-02-22
+date.truncate('day', date('2020-02-29'), {year: 2021, dayOfWeek: 1})	2021-02-22
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), year: 2021, dayOfWeek: 1})	2021-02-22T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {year: 2021, dayOfWeek: 1})	2021-02-22T12:00
+date({date: date('2020-01-31'), year: 2021, dayOfWeek: 1})	2021-01-25
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), year: 2021, dayOfWeek: 1})	2021-01-25T12:30:15Z
+date({date: date('2020-12-31'), year: 2021, dayOfWeek: 1})	2021-12-27
+date.truncate('day', date('2020-12-31'), {year: 2021, dayOfWeek: 1})	2021-12-27
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), year: 2021, dayOfWeek: 1})	2021-12-27T12:30:15Z
+date({date: date('2020-11-30'), year: 2021, dayOfWeek: 1})	2021-11-29
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), year: 2021, dayOfWeek: 1})	2021-11-29T12:30:15Z
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {year: 2021, dayOfWeek: 1})	2021-11-29T12:00
+date({date: date('2020-02-29'), month: 2, dayOfWeek: 1})	ERR
+date.truncate('day', date('2020-02-29'), {month: 2, dayOfWeek: 1})	ERR
+datetime({datetime: datetime('2020-02-29T12:30:15Z'), month: 2, dayOfWeek: 1})	ERR
+localdatetime.truncate('hour', localdatetime('2020-02-29T12:30'), {month: 2, dayOfWeek: 1})	ERR
+date({date: date('2020-01-31'), month: 2, dayOfWeek: 1})	ERR
+date.truncate('day', date('2020-01-31'), {month: 2, dayOfWeek: 1})	ERR
+datetime({datetime: datetime('2020-01-31T12:30:15Z'), month: 2, dayOfWeek: 1})	ERR
+localdatetime.truncate('hour', localdatetime('2020-01-31T12:30'), {month: 2, dayOfWeek: 1})	ERR
+date({date: date('2020-12-31'), month: 2, dayOfWeek: 1})	ERR
+date.truncate('day', date('2020-12-31'), {month: 2, dayOfWeek: 1})	ERR
+datetime({datetime: datetime('2020-12-31T12:30:15Z'), month: 2, dayOfWeek: 1})	ERR
+localdatetime.truncate('hour', localdatetime('2020-12-31T12:30'), {month: 2, dayOfWeek: 1})	ERR
+date({date: date('2020-11-30'), month: 2, dayOfWeek: 1})	ERR
+date.truncate('day', date('2020-11-30'), {month: 2, dayOfWeek: 1})	ERR
+datetime({datetime: datetime('2020-11-30T12:30:15Z'), month: 2, dayOfWeek: 1})	ERR
+localdatetime.truncate('hour', localdatetime('2020-11-30T12:30'), {month: 2, dayOfWeek: 1})	ERR
+localtime.truncate('day', localtime('12:30:15.123456789'), {nanosecond: 5})	00:00:00.000000005
+localtime.truncate('day', localtime('12:30:15.123456789'), {microsecond: 6, nanosecond: 7})	00:00:00.000006007
+localtime.truncate('day', localtime('12:30:15.123456789'), {nanosecond: 999999999})	00:00:00.999999999
+localtime.truncate('day', localtime('12:30:15.123456789'), {minute: 1, nanosecond: 3})	00:01:00.000000003
+localtime.truncate('second', localtime('12:30:15.123456789'), {nanosecond: 5})	12:30:15.000000005
+localtime.truncate('second', localtime('12:30:15.123456789'), {microsecond: 6, nanosecond: 7})	12:30:15.000006007
+localtime.truncate('second', localtime('12:30:15.123456789'), {nanosecond: 999999999})	12:30:15.999999999
+localtime.truncate('second', localtime('12:30:15.123456789'), {minute: 1, nanosecond: 3})	12:01:15.000000003
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {nanosecond: 5})	12:30:15.123000005
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {millisecond: 5, microsecond: 6})	12:30:15.005006	12:30:15.005
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {millisecond: 5, nanosecond: 7})	12:30:15.005000007	12:30:15.005
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {millisecond: 5, microsecond: 6, nanosecond: 7})	12:30:15.005006007	12:30:15.005
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {microsecond: 999999})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {nanosecond: 999999999})	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {nanosecond: 999999})	12:30:15.123999999	ERR
+localtime.truncate('millisecond', localtime('12:30:15.123456789'), {minute: 1, nanosecond: 3})	12:01:15.123000003
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {millisecond: 5})	12:30:15.005
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {millisecond: 5})	2020-01-01T12:30:15.005Z
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {microsecond: 5})	12:30:15.000005
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {microsecond: 5})	2020-01-01T12:30:15.000005Z
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {millisecond: 5, microsecond: 6})	12:30:15.005006
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {millisecond: 5, nanosecond: 7})	12:30:15.005000007	12:30:15.005
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {millisecond: 5, nanosecond: 7})	2020-01-01T12:30:15.005000007Z	2020-01-01T12:30:15.005Z
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {microsecond: 6, nanosecond: 7})	12:30:15.000006007	12:30:15.000006
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {microsecond: 6, nanosecond: 7})	2020-01-01T12:30:15.000006007Z	2020-01-01T12:30:15.000006Z
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {millisecond: 5, microsecond: 6, nanosecond: 7})	12:30:15.005006007	12:30:15.005006
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {millisecond: 5, microsecond: 6, nanosecond: 7})	2020-01-01T12:30:15.005006007Z	2020-01-01T12:30:15.005006Z
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {microsecond: 999999})	12:30:15.999999
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {microsecond: 999999})	2020-01-01T12:30:15.999999Z
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {nanosecond: 999999999})	ERR
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {nanosecond: 999999999})	ERR
+localtime.truncate('microsecond', localtime('12:30:15.123456789'), {nanosecond: 999999})	ERR
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {nanosecond: 999999})	ERR
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {microsecond: 1000})	2020-01-01T12:30:15.001Z
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {nanosecond: 1000})	ERR
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {millisecond: 999})	2020-01-01T12:30:15.999Z
+datetime.truncate('microsecond', datetime('2020-01-01T12:30:15.123456789Z'), {second: 5})	2020-01-01T12:30:05.123456Z
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {millisecond: 5})	12:30:15.005	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {microsecond: 5})	12:30:15.000005	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {nanosecond: 5})	12:30:15.123456005	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {millisecond: 5, microsecond: 6})	12:30:15.005006	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {millisecond: 5, nanosecond: 7})	12:30:15.005000007	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {microsecond: 6, nanosecond: 7})	12:30:15.000006007	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {millisecond: 5, microsecond: 6, nanosecond: 7})	12:30:15.005006007	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {microsecond: 999999})	12:30:15.999999	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {nanosecond: 999999999})	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {nanosecond: 999999})	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {microsecond: 1000})	12:30:15.001	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {nanosecond: 1000})	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {millisecond: 999})	12:30:15.999	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {second: 5})	12:30:05.123456789	ERR
+localtime.truncate('nanosecond', localtime('12:30:15.123456789'), {minute: 1, nanosecond: 3})	12:01:15.123456003	ERR
+datetime({year: 2020, month: 1, day: 1, timezone: 'europe/stockholm'})	2020-01-01T00:00+01:00[Europe/Stockholm]
+time({hour: 12, timezone: 'Asia/Tokyo'})	12:00+09:00
+time({hour: 12, timezone: 'utc'})	12:00Z
+datetime({epochSeconds: 0, year: 1000000000})	ERR
+date.transaction('garbage')	ERR
+date.statement('2020-02-30')	ERR
+localtime.realtime('99:99')	ERR
+date('2020Q1-01')	2020-01-01
+date('2020W1-1')	2019-12-30
+date('+2020W01')	2019-12-30
+date('+2020Q101')	ERR
+date('+2020-0101')	ERR
+date('+2020-W011')	ERR
+date('-2020-060')	-2020-02-29
+datetime('2020-01-01Z')	ERR
+datetime('2020-01-01+01:00')	ERR
+datetime('2020-01-01[UTC]')	ERR
+datetime('2020-01-01[Europe/Stockholm]')	ERR
+datetime('2020-01-01TT12')	ERR
+datetime('2020-01-01T12:30[utc]')	2020-01-01T12:30Z
+datetime('2020-01-01T12:30[Asia/Tokyo][UTC]')	ERR
+datetime('2020-01-01T12:30[UTC+01:00]')	ERR
+datetime('2020-01-01T12:30[GMT+1]')	ERR
+datetime('2020-01-01T12:30[+0100]')	ERR
+datetime('2020-01-01T12:30+01:00:30[Europe/Stockholm]')	ERR
+datetime({year: 2020, timezone: '+1800'})	ERR
+time({hour: 1, timezone: '+1800'})	ERR
+datetime({year: 2020, timezone: '+18'})	ERR
+time({hour: 1, timezone: '+18'})	ERR
+datetime({year: 2020, timezone: '+01:1'})	ERR
+time({hour: 1, timezone: '+01:1'})	ERR
+datetime({year: 2020, timezone: 'UTC+01:00'})	2020-01-01T00:00+01:00
+time({hour: 1, timezone: 'UTC+01:00'})	01:00+01:00
+datetime({year: 2020, timezone: 'europe/london'})	2020-01-01T00:00Z[Europe/London]
+time({hour: 1, timezone: 'Local'})	ERR
+datetime({year: 2020, timezone: 'local'})	ERR
+time({hour: 1, timezone: 'local'})	ERR
+datetime({year: 2020, timezone: 'utc'})	2020-01-01T00:00Z
+time({hour: 1, timezone: '+18:00:01'})	ERR
+time({hour: 1, timezone: '+1:00'})	ERR
+time({hour: 1, timezone: '+1'})	ERR
+datetime({year: 2020, timezone: '-5'})	ERR
+time({hour: 1, timezone: '-5'})	ERR
+datetime({year: 2020, timezone: '0'})	ERR
+time({hour: 1, timezone: '0'})	ERR
+datetime({year: 2020, timezone: '+00'})	ERR
+time({hour: 1, timezone: '+00'})	ERR
+date({year: 999999999, week: 53, dayOfWeek: 7})	ERR
+date({year: 999999999, month: 12, day: 31})	+999999999-12-31
+date('+999999999-W53-7')	ERR
+datetime({year: 2020, timezone: 'EST'})	ERR
+datetime({year: 2020, timezone: 'GMT+0'})	ERR
+datetime({year: 2020, timezone: 'GMT0'})	2020-01-01T00:00Z[GMT0]
+datetime({year: 2020, timezone: 'localtime'})	ERR
+datetime({year: 2020, timezone: 'posixrules'})	ERR
+datetime({year: 2020, timezone: 'SystemV/EST5'})	ERR	2020-01-01T00:00:00-05:00[SystemV/EST5]
+datetime({year: 2020, timezone: 'UTC+01'})	ERR
+datetime({year: 2020, timezone: 'UTC+0100'})	ERR
+datetime({year: 2020, timezone: 'GMT-03:30'})	2020-01-01T00:00-03:30
+datetime({year: 2020, timezone: 'UT+02:00'})	2020-01-01T00:00+02:00
+datetime({year: 2020, timezone: 'UTC+18:00'})	2020-01-01T00:00+18:00
+datetime({year: 2020, timezone: 'UTC+19:00'})	ERR
+datetime({year: 2020, timezone: 'utc+01:00'})	2020-01-01T00:00+01:00
+datetime({year: 2020, timezone: 'UTC+01:00:30'})	2020-01-01T00:00+01:00:30
+datetime({year: 2020, timezone: 'UTCZ'})	ERR
+datetime({year: 2020, timezone: 'Asia/Hanoi'})	ERR
+datetime({year: 2020, timezone: 'US/Pacific-New'})	ERR
+datetime('2020-01-01T12:30[UT]')	2020-01-01T12:30Z
+datetime('2020-01-01T12:30[EST]')	ERR
+datetime('2020-01-01T12:30[GMT+01:00]')	ERR
+datetime('2020-03-29T01:30[Europe/Lisbon]')	2020-03-29T02:30+01:00[Europe/Lisbon]
+datetime('2020-10-25T01:30[Europe/Lisbon]')	2020-10-25T01:30+01:00[Europe/Lisbon]
+datetime('2020-03-08T02:30[America/New_York]')	2020-03-08T03:30-04:00[America/New_York]
+datetime('2020-11-01T01:30-05:00[America/New_York]')	2020-11-01T01:30-05:00[America/New_York]
+datetime('2020-04-05T01:45[Australia/Lord_Howe]')	2020-04-05T01:45+11:00[Australia/Lord_Howe]
+datetime('2020-10-04T02:15[Australia/Lord_Howe]')	2020-10-04T02:45+11:00[Australia/Lord_Howe]
+datetime('1818-07-21T21:40:32.142+00:53[Europe/Stockholm]')	ERR
+datetime({year: 2020, month: 11, day: 1, hour: 1, minute: 30, timezone: 'America/New_York'})	2020-11-01T01:30-04:00[America/New_York]
+datetime({year: 2020, month: 3, day: 8, hour: 2, minute: 30, timezone: 'America/New_York'})	2020-03-08T03:30-04:00[America/New_York]
+datetime.truncate('minute', datetime('2020-11-01T01:30:15.5-05:00[America/New_York]'))	2020-11-01T01:30-04:00[America/New_York]
+datetime.truncate('week', datetime('2020-11-01T01:30:15.5-05:00[America/New_York]'))	2020-10-26T00:00-04:00[America/New_York]
+datetime({datetime: datetime('2020-11-01T01:30:15.5-05:00[America/New_York]'), second: 3})	2020-11-01T01:30:03.5-05:00[America/New_York]	2020-11-01T01:30:03.5-04:00[America/New_York]
+datetime({datetime: datetime('2020-11-01T01:30:15.5-05:00[America/New_York]'), minute: 3})	2020-11-01T01:03:15.5-04:00[America/New_York]
+datetime({datetime: datetime('2020-11-01T01:30:15.5-05:00[America/New_York]'), timezone: 'Europe/London'})	2020-11-01T06:30:15.5Z[Europe/London]	2020-11-01T05:30:15.5Z[Europe/London]
+datetime.truncate('day', datetime('2020-03-08T12:00[America/New_York]'), {hour: 2, minute: 30})	2020-03-08T03:30-04:00[America/New_York]
+datetime.truncate('hour', datetime('2020-01-01T12:30[Europe/Stockholm]'), {timezone: 'America/New_York'})	2020-01-01T12:00-05:00[America/New_York]
+time.truncate('hour', time('12:30Z'), {timezone: null})	ERR
+datetime.truncate('hour', datetime('2020-01-01T12:30Z'), {timezone: null})	ERR
+date({timezone: null})	ERR
+datetime({timezone: null})	ERR
+datetime({epochSeconds: 0, timezone: null})	ERR
+datetime({timezone: 'EST'}) IS NULL	ERR
+localdatetime({timezone: 1})	ERR
+datetime({datetime: date('2020-01-01')})	ERR
+datetime({datetime: localtime('12:30')})	ERR
+localdatetime({datetime: date('2020-01-01')})	ERR
+date({date: duration('P1D')})	ERR
+duration('PT14')	PT14H
+duration('PT1437:21')	ERR
+duration('P2012-02-02T1437')	P2012Y2M2DT14H37M
+duration('P2012-02-02T14:3')	ERR
+duration('T1H')	ERR
+date({year: 2020, dayOfYear: 5})	2020-01-05	ERR
+date({YEAR: 2020})	ERR	2020-01-01
+date({year: 2020, foo: 1})	ERR
+datetime({epochSeconds: 0, day: 32})	ERR
+date({week: 5, date: date('2020-01-01'), month: 3})	ERR
+localtime({time: localtime('12:30:15.5'), minute: 5, nanosecond: 3})	12:05:15.000000003
+datetime({datetime: datetime('2020-01-01T12:30:15.5Z'), millisecond: 3, microsecond: 1000})	ERR
+datetime('2020-11-01T01:30-05:00[America/New_York]') + duration('PT0S')	2020-11-01T01:30-05:00[America/New_York]
+datetime('2020-11-01T01:30-05:00[America/New_York]') + duration('P0D')	2020-11-01T01:30-05:00[America/New_York]
+datetime('2020-10-31T01:30[America/New_York]') + duration('P1D')	2020-11-01T01:30-04:00[America/New_York]
+datetime('2020-03-07T02:30[America/New_York]') + duration('P1D')	2020-03-08T03:30-04:00[America/New_York]
+datetime('2020-02-08T02:30[America/New_York]') + duration('P1M')	2020-03-08T03:30-04:00[America/New_York]
+datetime('2020-11-02T01:30[America/New_York]') - duration('P1D')	2020-11-01T01:30-05:00[America/New_York]
+datetime('2020-12-01T01:30[America/New_York]') - duration('P1M')	2020-11-01T01:30-05:00[America/New_York]
+datetime('2020-03-07T02:30[America/New_York]') + duration('P1DT1H')	2020-03-08T04:30-04:00[America/New_York]
+date.truncate('decade', date('-0005-03-01'))	0000-01-01
+date.truncate('century', date('-0005-03-01'))	0000-01-01
+date.truncate('millennium', date('-1005-03-01'))	-1000-01-01
+date.truncate('decade', date('-0010-03-01'))	-0010-01-01
+date.truncate('decade', date('-999999999-03-01'))	-999999990-01-01
+date.truncate('day', date('2020-03-01'), {date: date('2021-01-01')})	2020-03-01
+datetime.truncate('day', datetime('2020-03-01T12:30Z'), {datetime: datetime('2021-01-01T00:00Z')})	ERR	2020-03-01T00:00:00Z
+localtime.truncate('hour', localtime('12:30'), {minute: null})	12:00
+date({date: date('2020-05-05'), day: null})	null	2020-05-01
+localtime({})	ERR
+time({})	ERR
+datetime({hour: 5})	ERR
+datetime({date: date('2020-01-01'), minute: 5})	ERR
+localdatetime({date: date('2020-01-01'), hour: 5, second: 5})	ERR
+datetime({datetime: datetime('2020-01-01T12:30Z'), time: localtime('10:00')})	ERR
+datetime({date: datetime('2020-03-29T00:30[Europe/Stockholm]'), time: datetime('2020-03-29T12:00[Europe/Stockholm]'), timezone: 'UTC'})	2020-03-29T10:00Z
+datetime({time: time('12:30+02:00'), date: date('2020-01-01'), hour: 5, timezone: '+01:00'})	2020-01-01T04:30+01:00
+datetime({datetime: datetime('2020-01-01T12:30+02:00'), minute: 5, timezone: '+01:00'})	2020-01-01T11:05+01:00
+datetime({datetime: datetime('2020-01-01T12:30+02:00'), day: 5, timezone: '+01:00'})	2020-01-05T11:30+01:00
+datetime({datetime: datetime('2020-01-01T00:30+02:00'), day: 5, timezone: '+01:00'})	2020-01-04T23:30+01:00
+time({time: time('12:30+02:00'), hour: 5, timezone: '+01:00'})	04:30+01:00
+time({time: time('12:30+02:00'), second: 5, timezone: '+01:00'})	11:30:05+01:00
+time({time: time('12:30+02:00'), minute: 5, timezone: '+01:00'})	11:05+01:00
+date({year: 2020, quarter: 2, week: 5})	ERR
+date({year: 2020, quarter: 2, ordinalDay: 5})	ERR
+time.truncate('day', localtime('12:30'))	00:00Z
+time.truncate('day', localdatetime('2020-01-01T12:30'), {hour: 1})	01:00Z
+localdatetime.truncate('day', date('2020-01-01'), {hour: 1})	2020-01-01T01:00
+datetime.truncate('day', localdatetime('2020-01-01T12:30'), {timezone: '+01:00', hour: 3})	2020-01-01T03:00+01:00

@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // TestMergeBindsAllMatches decides whether the round-4 report's "early exit on
@@ -17,7 +17,7 @@ import (
 // node (behaving like MATCH), an early exit would silently drop rows and the
 // recommendation is wrong.
 func TestMergeBindsAllMatches(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestSeedStringGraph(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{`CREATE (:X {v: 1})`, `CREATE (:X {v: 1})`, `CREATE (:X {v: 1})`} {
 		res, err := eng.RunAny(context.Background(), q, nil)

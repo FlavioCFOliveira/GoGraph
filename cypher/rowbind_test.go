@@ -29,8 +29,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testbin"
 )
 
@@ -103,9 +103,7 @@ func TestPopulateRowCtx_PerRowPathPerformsNoNameLookup(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("go tool unavailable: cannot compile the package for its assembly listing")
 	}
-	// testbin keeps the build's work files on disk, outside TMPDIR and GOTMPDIR
-	// (rmp #3028).
-	_, listing, err := testbin.Go(context.Background(), ".", "build", "-gcflags=-S", "github.com/FlavioCFOliveira/GoGraph/cypher")
+	listing, err := compilerListing(t, "github.com/FlavioCFOliveira/GoGraph/cypher")
 	if err != nil {
 		t.Skipf("go build -gcflags=-S failed (%v): %s", err, truncate(string(listing), 400))
 	}
@@ -128,7 +126,7 @@ func TestPopulateRowCtx_PerRowPathPerformsNoNameLookup(t *testing.T) {
 			"so the absence of map calls above proves nothing")
 	}
 
-	_, exprListing, err := testbin.Go(context.Background(), ".", "build", "-gcflags=-S", "github.com/FlavioCFOliveira/GoGraph/cypher/expr")
+	exprListing, err := compilerListing(t, "github.com/FlavioCFOliveira/GoGraph/cypher/expr")
 	if err != nil {
 		t.Skipf("go build -gcflags=-S failed (%v): %s", err, truncate(string(exprListing), 400))
 	}
@@ -150,6 +148,25 @@ func TestPopulateRowCtx_PerRowPathPerformsNoNameLookup(t *testing.T) {
 			t.Errorf("%s compares no name: the extraction matched an unrelated body", sym)
 		}
 	}
+}
+
+// compilerListing returns the output of `go build -gcflags=-S` for pkg.
+//
+// For a package it does not compile again, the go command prints the output it keeps in the
+// build cache, and prints nothing, without an error, when that file has been removed while
+// the package has not. The number of workers of the compiler changes no code, but makes the
+// go command compile once more.
+func compilerListing(t *testing.T, pkg string) (listing []byte, err error) {
+	t.Helper()
+	for _, flags := range []string{"-S", "-S -c=1", "-S -c=2", "-S -c=3"} {
+		// testbin keeps the build's work files on disk, outside TMPDIR and GOTMPDIR
+		// (rmp #3028).
+		_, listing, err = testbin.Go(t.Context(), ".", "build", "-gcflags="+flags, pkg)
+		if err != nil || len(listing) > 0 {
+			break
+		}
+	}
+	return listing, err
 }
 
 // funcAssembly extracts one function's STEXT block from a `-gcflags=-S` listing.
@@ -442,7 +459,7 @@ func TestRowBindPlan_ConcurrentResolutionIsSafe(t *testing.T) {
 // observable rather than merely present.
 func rowBindCollisionGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	ctx := context.Background()
 	for _, q := range []string{

@@ -13,13 +13,12 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func amScalar(t *testing.T, q string) string {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	res, err := eng.Run(context.Background(), q, nil)
 	if err != nil {
@@ -33,6 +32,7 @@ func amScalar(t *testing.T, q string) string {
 }
 
 func TestArithMinus_IdentEndingInE_1796(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ q, want string }{
 		{`RETURN [age IN [5,6] | age-1] AS r`, "[4, 5]"},
 		{`WITH 3 AS scope RETURN scope-1 AS r`, "2"},
@@ -54,6 +54,7 @@ func TestArithMinus_IdentEndingInE_1796(t *testing.T) {
 }
 
 func TestArithMinus_AfterClosingBracket_1797(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ q, want string }{
 		{`RETURN (5)-1 AS r`, "4"},
 		{`RETURN [5][0]-1 AS r`, "4"},
@@ -71,6 +72,7 @@ func TestArithMinus_AfterClosingBracket_1797(t *testing.T) {
 }
 
 func TestArithMinus_HexEndingInE_1798(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ q, want string }{
 		{`RETURN 0x1E-1 AS r`, "29"},  // 0x1E = 30
 		{`RETURN 0xae-1 AS r`, "173"}, // 0xae = 174

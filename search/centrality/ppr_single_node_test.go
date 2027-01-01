@@ -5,7 +5,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -30,10 +30,11 @@ func TestPPR_Path(t *testing.T) {
 	t.Parallel()
 
 	g, err := shapegen.Path(100).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Path.Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(t, g).BuildSymmetric()
 
 	// Source is vertex 0; shapegen.Path interns nodes 0..99 in order.
 	src := graph.NodeID(0)

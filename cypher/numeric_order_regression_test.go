@@ -11,13 +11,12 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func runRowsCol(t *testing.T, q, col string) []string {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	res, err := eng.Run(context.Background(), q, nil)
 	if err != nil {
@@ -35,6 +34,7 @@ func runRowsCol(t *testing.T, q, col string) []string {
 }
 
 func TestMixedNumericOrderBy_1789(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		query string
 		want  []string
@@ -56,6 +56,7 @@ func TestMixedNumericOrderBy_1789(t *testing.T) {
 }
 
 func TestMixedNumericMinMax_1789(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		query string
 		want  string

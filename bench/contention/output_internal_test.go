@@ -4,23 +4,69 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 )
 
 // Output verification sizing. Worker 0 at iteration 0 meets every rare
 // operation kind (an index-manager DDL, a generation publish, a metrics gauge),
 // and outputWorkers*outputOps covers every one-in-ten write; the counts are
-// the smallest that do, so the slowest workload (dst-mvcc-sessions, about 5 ms
-// an operation) stays near a quarter of a second.
+// the smallest that do, so the slowest workload stays near a quarter of a
+// second.
 const (
 	outputWorkers = 3
 	outputOps     = 12
 )
+
+// clampCeilingReplicas sets GOMAXPROCS to n for the rest of t and restores it
+// when t ends. A ceiling arm builds one fixture replica per GOMAXPROCS
+// ([ceilingReplicas]); a correctness test needs only as many replicas as it has
+// workers, not one per core. At GOMAXPROCS=10 under -race the
+// lpg-neighbours-read ceiling arm alone spent 173 s building ten 20000-node
+// graphs in TestWorkloadOutputsVerified. The caller must not run in parallel:
+// GOMAXPROCS is process-wide.
+func clampCeilingReplicas(t *testing.T, n int) {
+	t.Helper()
+	prev := runtime.GOMAXPROCS(n)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+}
+
+// largeFixtureWorkloads names the workloads whose fixture is too large for
+// the short layer. The verification tests skip them unless the soak layer is
+// active (testlayers.RequireSoak), and run them there unchanged. The fixtures
+// are left as they are: they are what the benchmark measures. Measured under
+// -race on 2026-12-21 (task 3702): each costs 17–223 s per test, where every
+// other workload costs a few seconds at most.
+//
+//   - cypher-read-scan-large: the scan fixture (57 s output check, 110 s
+//     digest determinism);
+//   - lpg-neighbours-read: a 20,000-node graph (17 s, 35 s, 29 s);
+//   - the ceiling arms of lpg-neighbours-read, cypher-read-label-small and
+//     cypher-mixed-rw: one copy of those fixtures per replica (17–223 s).
+func largeFixtureWorkloads() map[string]bool {
+	return map[string]bool{
+		"cypher-read-scan-large":          true,
+		"lpg-neighbours-read":             true,
+		"lpg-neighbours-read-ceiling":     true,
+		"cypher-read-label-small-ceiling": true,
+		"cypher-mixed-rw-ceiling":         true,
+	}
+}
+
+// requireSoakForLargeFixture skips t outside the soak layer when name is a
+// [largeFixtureWorkloads] entry.
+func requireSoakForLargeFixture(t *testing.T, name string) {
+	t.Helper()
+	if largeFixtureWorkloads()[name] {
+		testlayers.RequireSoak(t)
+	}
+}
 
 // runOp runs operation (worker, iter) of fx as every driver does: its
 // Prepare, when it has one, then its Op.
@@ -41,9 +87,13 @@ func runOp(ctx context.Context, fx Fixture, worker, iter int) (Out, error) {
 //     an output it does not compare;
 //   - Final, where present, accepts the end state.
 func TestWorkloadOutputsVerified(t *testing.T) {
+	// One replica per worker: each worker still meets its own replica, so
+	// replica routing is exercised exactly as at full width.
+	clampCeilingReplicas(t, outputWorkers)
 	ws := append(All(), ceilingArms()...)
 	for _, w := range ws {
 		t.Run(w.Name, func(t *testing.T) {
+			requireSoakForLargeFixture(t, w.Name)
 			fx, err := w.Setup(t.TempDir())
 			if err != nil {
 				t.Fatalf("Setup: %v", err)
@@ -127,6 +177,7 @@ func TestWorkloadDigestsDeterministic(t *testing.T) {
 	}
 	for _, w := range All() {
 		t.Run(w.Name, func(t *testing.T) {
+			requireSoakForLargeFixture(t, w.Name)
 			a, b := run(t, w), run(t, w)
 			if !slices.Equal(a, b) {
 				t.Fatalf("digests differ between equal runs: %x vs %x", a, b)
@@ -143,10 +194,11 @@ func TestChecksRejectCorruptedValues(t *testing.T) {
 	exact := []string{
 		"cypher-read-label-small", "cypher-read-project", "cypher-write-mem", "cypher-mixed-rw",
 		"lpg-neighbours-read", "search-bfs-csr", "mvcc-explicit-tx", "bolt-wire-read",
-		"bolt-wire-rows", "bolt-tx-read", "generation-publish-read", "metrics-emit", "dst-disk-wal",
+		"bolt-wire-rows", "bolt-tx-read", "generation-publish-read", "metrics-emit",
 	}
 	for _, name := range exact {
 		t.Run(name, func(t *testing.T) {
+			requireSoakForLargeFixture(t, name)
 			w, ok := ByName(name)
 			if !ok {
 				t.Fatalf("no workload %q", name)
@@ -310,9 +362,9 @@ func TestConnectChurnQuietAtTopLevel(t *testing.T) {
 // their Prepare.
 var preparedWorkloads = []string{
 	"cypher-write-mem", "cypher-write-wal", "cypher-mixed-rw", "mvcc-session-write", "mvcc-explicit-tx",
-	"store-checkpoint-write", "index-manager-fanout", dstDiskCleanName, dstDiskFaultName,
+	"store-checkpoint-write", "index-manager-fanout",
 	"cypher-write-mem" + ceilingSuffix, "cypher-mixed-rw" + ceilingSuffix, "mvcc-session-write" + ceilingSuffix,
-	"index-manager-fanout" + ceilingSuffix, dstDiskCleanName + ceilingSuffix,
+	"index-manager-fanout" + ceilingSuffix,
 }
 
 // TestPrepareBindsOutsideTheOperation (rmp #3285): every workload in
@@ -323,6 +375,7 @@ var preparedWorkloads = []string{
 func TestPrepareBindsOutsideTheOperation(t *testing.T) {
 	for _, name := range preparedWorkloads {
 		t.Run(name, func(t *testing.T) {
+			requireSoakForLargeFixture(t, name)
 			w, ok := ByName(name)
 			if !ok {
 				t.Fatalf("%s is not registered", name)

@@ -111,15 +111,15 @@ var sizingCounts = []int{64, 256, 1024, 4096}
 
 // TestSizingReplica_MatchesRealHorizon is the control that makes the table below
 // worth reading. The replica at 64 slots must reproduce the real Horizon's observable
-// behaviour: every reader up to capacity registers and the watermark tracks the
-// oldest start timestamp; one reader past capacity is unregistered and the watermark
-// collapses to zero; both recover when the readers leave.
+// behaviour up to its capacity: every reader registers and the watermark tracks the
+// oldest start timestamp; both recover when the readers leave. Past it the replica
+// has no slot, while the real Horizon takes an overflow slot (rmp #3959).
 func TestSizingReplica_MatchesRealHorizon(t *testing.T) {
 	var real Horizon
 	rep := newSizedHorizon(horizonSlots)
 
-	realSlots := make([]int, 0, horizonSlots+1)
-	repSlots := make([]int, 0, horizonSlots+1)
+	realSlots := make([]int, 0, horizonSlots)
+	repSlots := make([]int, 0, horizonSlots)
 	// Start timestamps 10, 11, 12, … so the oldest is unambiguous.
 	for i := 0; i < horizonSlots; i++ {
 		realSlots = append(realSlots, real.Enter(uint64(10+i)))
@@ -133,23 +133,6 @@ func TestSizingReplica_MatchesRealHorizon(t *testing.T) {
 			"track the real Horizon, so every figure measured with it is void", got, want)
 	}
 
-	// One past capacity: unregistered, watermark collapses.
-	realOver := real.Enter(500)
-	repOver := rep.enter(500)
-	if realOver != unregistered || repOver != unregistered {
-		t.Fatalf("one reader past capacity got a slot: real=%d replica=%d", realOver, repOver)
-	}
-	if got := real.Oldest(999); got != 0 {
-		t.Fatalf("real Horizon with an unregistered reader: Oldest = %d, want 0", got)
-	}
-	if got := rep.oldest(999); got != 0 {
-		t.Fatalf("replica with an unregistered reader: oldest = %d, want 0 — the replica "+
-			"does not reproduce the suspension cliff", got)
-	}
-
-	// Recovery.
-	real.Leave(realOver)
-	rep.leave(repOver)
 	for i := range realSlots {
 		real.Leave(realSlots[i])
 		rep.leave(repSlots[i])

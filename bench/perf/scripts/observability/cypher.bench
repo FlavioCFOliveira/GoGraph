@@ -14,7 +14,7 @@ workers = sweep(w: 1, 8, 64, 256, 1024)
 ---
 ResetSystem(erase: true)
 MetricsBackend
-CypherEngine(plancache: "warm", csrpaircache: "on")
+CypherEngine(plancache: "warm")
 MetricsMark(counters: "cypher.plan_cache.hits, cypher.plan_cache.misses", task: "CypherQuery")
 { "Level"
   CypherQueries

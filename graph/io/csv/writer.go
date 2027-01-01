@@ -4,14 +4,39 @@ import (
 	"bufio"
 	"context"
 	"encoding/csv"
+	"errors"
+	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
+
+// ErrCRLFInKey is returned by [Write], [WriteCtx], [WriteStore] and
+// [WriteStoreCtx] when a node key written to the edge list contains a carriage
+// return followed by a line feed.
+//
+// The reader parses with [encoding/csv], which removes the carriage return of
+// every CR LF, inside a quoted field too, so such a key would read back with
+// its CR LF turned into LF. CSV has no escape that could carry it, so the
+// writer fails with this typed error instead (rmp #3761). A lone carriage
+// return or line feed round-trips.
+var ErrCRLFInKey = errors.New("csv: node key contains CR LF, which the CSV reader cannot read back")
+
+// checkKeyCells returns an error wrapping [ErrCRLFInKey] when the source or
+// destination key cell of a row contains CR LF.
+func checkKeyCells(src, dst string) error {
+	for _, s := range [2]string{src, dst} {
+		if strings.Contains(s, "\r\n") {
+			return fmt.Errorf("%w: %q", ErrCRLFInKey, s)
+		}
+	}
+	return nil
+}
 
 // Write streams every edge of a in src,dst,weight order to w.
 // Returns the number of rows written.
@@ -119,6 +144,14 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 			}
 			srcCell := src
 			dstCell := names[uint64(n)]
+			if err := checkKeyCells(srcCell, dstCell); err != nil {
+				cw.Flush()
+				// Best-effort: persist the rows already emitted before
+				// reporting the refusal; the refusal is the result.
+				_ = bw.Flush()
+				metrics.IncCounter("graph.io.csv.WriteCtx.errors", 1)
+				return written, err
+			}
 			// A weightless source (Config.Weightless) carries no weights column,
 			// so ws is nil; emit "0", identical to a genuine 0 weight.
 			var weight int64
@@ -133,9 +166,16 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 				dstCell = sanitizeFormulaCell(dstCell)
 				weightCell = sanitizeFormulaCell(weightCell)
 			}
+			if err := opts.checkRecord(srcCell, dstCell, weightCell); err != nil {
+				cw.Flush()
+				_ = bw.Flush() // best effort, as for the other refusals: the refusal is the result
+				metrics.IncCounter("graph.io.csv.WriteCtx.errors", 1)
+				return written, err
+			}
 			if startsWithRune(srcCell, opts.Comment) ||
 				startsWithRune(dstCell, opts.Comment) ||
-				startsWithRune(weightCell, opts.Comment) {
+				startsWithRune(weightCell, opts.Comment) ||
+				(written == 0 && strings.HasPrefix(srcCell, bom)) {
 				// encoding/csv.Writer quotes a field only on a delimiter, quote,
 				// CR/LF, or leading space — never on a leading comment rune — so
 				// a cell that merely begins with it would be written bare. On
@@ -175,6 +215,10 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 	}
 	return written, nil
 }
+
+// bom is the UTF-8 byte order mark. The readers skip one at the start of the
+// input, so a first cell that starts with it is written quoted.
+const bom = "\uFEFF"
 
 // startsWithRune reports whether s begins with the rune r: a cheap first-byte
 // test for an ASCII r (the common case) and a full rune decode otherwise. An

@@ -7,7 +7,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -16,10 +16,11 @@ import (
 // for which BiBFSCtx walks c in both directions.
 func BenchmarkBiBFS_PowerLawSymmetric(b *testing.B) {
 	g, err := shapegen.BarabasiAlbert(20000, 4, 11).Build(adjlist.Config{})
+	lpgtest.Own(b, g)
 	if err != nil {
 		b.Fatalf("BarabasiAlbert.Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(b, g).BuildSymmetric()
 	n := graph.NodeID(c.MaxNodeID())
 	ctx := context.Background()
 	b.ReportAllocs()

@@ -14,15 +14,15 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newPersonAgeGraph creates a graph with n Person nodes whose ages are
 // 10, 20, 30, … (multiples of 10). Names are "p1", "p2", ….
 func newPersonAgeGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	for i := 1; i <= n; i++ {
@@ -50,6 +50,7 @@ func newPersonAgeGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 // TestFilterProperty_GreaterThan verifies that WHERE n.age > 25 returns only
 // the three Person nodes whose ages are 30, 40, and 50.
 func TestFilterProperty_GreaterThan(t *testing.T) {
+	t.Parallel()
 	g := newPersonAgeGraph(t, 5) // ages: 10, 20, 30, 40, 50
 	eng := cypher.NewEngine(g)
 
@@ -82,6 +83,7 @@ func TestFilterProperty_GreaterThan(t *testing.T) {
 // TestFilterProperty_Equality verifies that WHERE n.age = 30 returns exactly
 // one row.
 func TestFilterProperty_Equality(t *testing.T) {
+	t.Parallel()
 	g := newPersonAgeGraph(t, 5)
 	eng := cypher.NewEngine(g)
 
@@ -111,6 +113,7 @@ func TestFilterProperty_Equality(t *testing.T) {
 // TestFilterProperty_Inequality verifies that WHERE n.age <> 30 excludes
 // exactly one row, so count(*) returns 4.
 func TestFilterProperty_Inequality(t *testing.T) {
+	t.Parallel()
 	g := newPersonAgeGraph(t, 5)
 	eng := cypher.NewEngine(g)
 

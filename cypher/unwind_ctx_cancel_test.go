@@ -9,8 +9,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestUnwind_CtxCancelMidIteration starts a UNWIND over 1000 elements,
@@ -27,7 +26,7 @@ import (
 // and that no goroutine is leaked.
 func TestUnwind_CtxCancelMidIteration(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -77,7 +76,7 @@ func TestUnwind_CtxCancelMidIteration(t *testing.T) {
 // or from the first Next call) and does not hang.
 func TestUnwind_CtxAlreadyCancelled(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -110,7 +109,7 @@ func TestUnwind_CtxAlreadyCancelled(t *testing.T) {
 // applied to a UNWIND query causes it to stop without hanging.
 func TestUnwind_CtxDeadlineExceeded(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// Use a cancelled context rather than a real 1 ns timeout to keep the test

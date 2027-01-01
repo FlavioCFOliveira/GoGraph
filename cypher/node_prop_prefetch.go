@@ -86,28 +86,6 @@ type nodePropPrefetch struct {
 	filled     bool
 }
 
-// fill reads keys of node id through g into the batch, reusing its buffers. The
-// read is [lpg.ReadView.NodePropertyScalarsByID] through the slot's position
-// memo (rmp #3342): on a row whose wide bag has the key set of the previous
-// row, each key is found by one key comparison instead of a binary search.
-func (p *nodePropPrefetch) fill(g *lpg.ReadView[string, float64], id uint64, keys []string) {
-	n := len(keys)
-	if n == 1 {
-		p.g, p.id, p.keys = g, id, keys
-		p.oneConv, p.filled = nil, false
-		return
-	}
-	if cap(p.vals) < n {
-		p.vals = make([]lpg.PropertyScalar, n)
-		p.present = make([]bool, n)
-		p.conv = make([]expr.Value, n)
-	}
-	p.g, p.id, p.keys = g, id, keys
-	p.vals, p.present, p.conv = p.vals[:n], p.present[:n], p.conv[:n]
-	clear(p.conv)
-	scalarseam.NodeScalars(g, id, keys, &p.hint, p.vals, p.present)
-}
-
 // oneRead returns the read of a batch of one key, making it on its first use
 // in the row through the single-key form of the position memo (rmp #3346).
 func (p *nodePropPrefetch) oneRead() (lpg.PropertyScalar, bool) {
@@ -227,14 +205,4 @@ func scalarToExpr(sv lpg.PropertyScalar) (expr.Value, bool) {
 		}
 	}
 	return nil, false
-}
-
-// borrowPrefetched returns a lazy node from the unit's arena backed by a batch
-// read of keys, the use's prefetchKeys; see [pooledRowCtx.borrowLazy] for the
-// ownership of the slot.
-func (p *pooledRowCtx) borrowPrefetched(id uint64, g *lpg.ReadView[string, float64], keys []string) *expr.LazyNodeValue {
-	s := p.nextLazySlot()
-	s.pre.fill(g, id, keys)
-	s.node.Reset(id, &s.pre)
-	return &s.node
 }

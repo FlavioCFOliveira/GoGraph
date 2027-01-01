@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -74,25 +73,5 @@ func TestPlanCacheGauges(t *testing.T) {
 	c.loadOrStore("again", &planCacheEntry{})
 	if got := s.get(t, "cypher.plan_cache.size"); got != 1 {
 		t.Errorf("size = %v after one install following clear, want 1", got)
-	}
-}
-
-func TestCSRPairCacheGauges(t *testing.T) {
-	g := buildPSTestGraph(t, 5)
-	for i := 0; i+1 < 5; i++ {
-		if err := g.AddEdge(fmt.Sprintf("n%d", i), fmt.Sprintf("n%d", i+1), 1); err != nil {
-			t.Fatal(err)
-		}
-	}
-	fwd := csr.BuildFromAdjList(g.AdjList())
-	s := installGaugeSink(t)
-	c := newCSRPairCache()
-	c.put(csrPairKey{epoch: 1}, fwd, fwd)
-	want := 2 * 8 * float64(len(fwd.VerticesSlice())+len(fwd.EdgesSlice())+len(fwd.WeightsSlice()))
-	if got := s.get(t, "cypher.csr_pair_cache.bytes"); got != want || want == 0 {
-		t.Errorf("bytes = %v, want %v", got, want)
-	}
-	if s.get(t, "cypher.csr_pair_cache.entries") != 1 || s.get(t, "cypher.csr_pair_cache.capacity") != 1 {
-		t.Error("entries/capacity gauges are not 1/1 after a put")
 	}
 }

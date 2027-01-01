@@ -26,7 +26,7 @@ package cypher
 // result is materialised inside the bracket. Running it again is therefore
 // indistinguishable, to the caller and to every other transaction, from having
 // run it once at the later instant. Before the re-run, the loser waits for every
-// commit already allocated to become visible ([lpg.Graph.AwaitAllocatedCommits]),
+// commit already allocated to become visible (mvcc.Clock.AwaitVisible),
 // so a winner that has reached its commit is in the next snapshot, and the re-run
 // matches it.
 //
@@ -123,7 +123,12 @@ func (e *Engine) awaitMergeRaceHolder(ctx context.Context, attempt int) error {
 		case <-t.C:
 		}
 	}
-	return e.g.AwaitAllocatedCommits(ctx)
+	pg := pagedGraphOf(e.g)
+	if pg == nil {
+		return errNotPagedEngine
+	}
+	clk := pg.Components().Clock
+	return clk.AwaitVisible(ctx, clk.Allocated())
 }
 
 // isMergeUniqueRace reports whether err carries the marker the MERGE operator

@@ -78,6 +78,7 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -101,12 +102,6 @@ type degreeShape struct {
 	anchorVar string
 	typeName  string
 	typed     bool
-
-	// resolved caches the interned LabelID for typeName once the registry has
-	// it. Guarded by nothing: a subqueryEvaluator is owned by one query run and
-	// is documented as not safe for concurrent use.
-	resolved   lpg.LabelID
-	haveResolv bool
 }
 
 // recogniseDegreePattern reports whether an EXISTS/COUNT subquery's pattern is
@@ -168,48 +163,25 @@ func recogniseDegreePattern(pat *ast.Pattern, where *ast.Where, row expr.RowCont
 // binding, a deleted entity, or a value that is not a node — in which case the
 // caller must fall back to the inner plan rather than assume zero. Guessing here
 // would turn an unusual binding into a silently wrong answer.
-func (s *degreeShape) count(g *lpg.ReadView[string, float64], row expr.RowContext, limit int64) (int64, bool) {
+//
+// bound is what the caller knows of the nodes of the row, nil for nothing.
+func (s *degreeShape) count(g *lpg.ReadView[string, float64], bound *boundNodes, row expr.RowContext, limit int64) (int64, bool) {
 	if g == nil {
 		return 0, false
 	}
 	v, present := row.Get(s.anchorVar)
-	if !present {
+	if !present || checkPatternBinding(s.anchorVar, row, exec.EntityNode) != nil {
 		return 0, false
 	}
-	// Stay in id space throughout. Going through the node-value-keyed degree API
-	// would cost an id → key Resolve plus a key → id Lookup (a string hash) per
-	// outer row, which measurement showed dominated this path once the inner plan
-	// was gone.
-	id, resolved := nodeIDFromValue(v, g.AdjList().Mapper())
+	ps := pagedOf(g)
+	// Paged engine (task 3456): the degree is counted through a traversal
+	// cursor, stopping at the cap; see [pagedOutDegree] for why the durable
+	// per-node counter is not read.
+	id, resolved := anchorNodeID(ps, bound, s.anchorVar, v, row)
 	if !resolved {
 		return 0, false
 	}
-
-	if !s.typed {
-		// O(1) on a graph with no tombstones: one adjacency column length. Once
-		// anything anywhere has been deleted the count must exclude edges landing
-		// on a tombstone, which costs a walk — so the cap is handed DOWN and the
-		// walk stops itself, rather than being applied to a count that has already
-		// been paid for in full (rmp #2265).
-		n, found := g.OutDegreeBoundedByID(id, degreeCeiling(limit))
-		if !found {
-			return 0, false
-		}
-		return int64(n), true
-	}
-
-	relID, have := s.relTypeID(g)
-	if !have {
-		// The type is not interned, so no edge can carry it and the degree is
-		// zero. This is a real answer, not a failure to resolve: an
-		// un-interned name matches nothing by construction.
-		return 0, true
-	}
-	n, found := g.OutDegreeByTypeBoundedByID(id, relID, degreeCeiling(limit))
-	if !found {
-		return 0, false
-	}
-	return int64(n), true
+	return pagedOutDegree(ps, id, s.typeName, s.typed, nil, degreeCeiling(limit))
 }
 
 // degreeCeiling turns a caller's cap into the limit a bounded degree walk takes:
@@ -230,20 +202,6 @@ func degreeCeiling(limit int64) int {
 // maxDegreeLimit is the effectively-unbounded cap for a bounded degree walk,
 // typed or untyped, used when the caller asked for the true count.
 const maxDegreeLimit = int(^uint(0) >> 1)
-
-// relTypeID resolves and caches the LabelID for the shape's relationship type.
-func (s *degreeShape) relTypeID(g *lpg.ReadView[string, float64]) (lpg.LabelID, bool) {
-	if s.haveResolv {
-		return s.resolved, true
-	}
-	id, ok := g.Registry().Lookup(s.typeName)
-	if !ok {
-		return 0, false
-	}
-	s.resolved = id
-	s.haveResolv = true
-	return id, true
-}
 
 // degreeShapeFor returns the memoised degree shape for a subquery occurrence, or
 // nil when the pattern is not degree-answerable. The recogniser runs at most
@@ -317,7 +275,7 @@ func (e *subqueryEvaluator) EvalCountBounded(ctx context.Context, sub *ast.Count
 	// so both recognisers refuse a pattern carrying an inline WHERE, which
 	// neither can evaluate (rmp #2242).
 	if sh := e.degreeShapeFor(sub, row); sh != nil {
-		if n, ok := sh.count(e.g, row, limit); ok {
+		if n, ok := sh.count(e.g, nil, row, limit); ok {
 			degreeRewriteCount.Add(1)
 			return expr.IntegerValue(n), nil
 		}
@@ -371,7 +329,7 @@ func (pe *patternEvaluator) CountPatternComp(_ context.Context, pc *ast.PatternC
 	if !ok {
 		return nil, false, nil
 	}
-	n, resolved := sh.count(pe.g, row, -1)
+	n, resolved := sh.count(pe.g, &pe.bound, row, -1)
 	if !resolved {
 		return nil, false, nil
 	}

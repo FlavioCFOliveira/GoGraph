@@ -73,7 +73,7 @@ func seedScalarFnGraph(b *testing.B, eng *cypher.Engine, nNodes, fanout int) {
 // entity-introspection projection whose per-row cost #1659 targets. The shape
 // (~800 rows, 3-property edges) mirrors the audit H1 measurement.
 func benchmarkScalarFnEntity(b *testing.B, q string) {
-	g := newBenchGraph()
+	g := newBenchGraph(b)
 	eng := cypher.NewEngine(g)
 	seedScalarFnGraph(b, eng, 400, 2) // ~800 relationships, 3 properties each
 	b.ReportAllocs()
@@ -128,8 +128,8 @@ func BenchmarkScalarFnEntity_PropertiesRel(b *testing.B) {
 }
 
 // BenchmarkScalarFnEntity_WholeRel — RETURN r: the whole-relationship path M2
-// (#1662) targets. The relationship escapes whole, so buildEdgeProps takes the
-// full-coalesced-map branch #1659 did NOT optimise. Before M2 that branch built
+// (#1662) targets. The relationship escapes whole, which took a
+// branch #1659 did NOT optimise. Before M2 that branch built
 // a transient lpg map[string]PropertyValue per row and then copied every entry
 // into a second expr.MapValue; M2 streams the values straight into the expr map,
 // removing the first map. On the 3-property edges the per-row property-map build

@@ -79,6 +79,7 @@ func relDelPeerRefused(t *testing.T, stmtErr, commitErr error) {
 // TestRelDelete_PeerRollbackDoesNotLoseACommittedDelete_2986 is the reported
 // shape: T1 removes, T2 removes and commits, T1 rolls back.
 func TestRelDelete_PeerRollbackDoesNotLoseACommittedDelete_2986(t *testing.T) {
+	t.Parallel()
 	for _, walBacked := range []bool{false, true} {
 		for _, tg := range relDelPeerTargets {
 			t.Run(fmt.Sprintf("wal=%v/%s", walBacked, tg.name), func(t *testing.T) {
@@ -111,6 +112,7 @@ func TestRelDelete_PeerRollbackDoesNotLoseACommittedDelete_2986(t *testing.T) {
 // TestRelDelete_ConcurrentDeletesCommitExactlyOnce_2986 ends T1 with a commit:
 // exactly one of the two deletes may commit.
 func TestRelDelete_ConcurrentDeletesCommitExactlyOnce_2986(t *testing.T) {
+	t.Parallel()
 	for _, walBacked := range []bool{false, true} {
 		for _, tg := range relDelPeerTargets {
 			t.Run(fmt.Sprintf("wal=%v/%s", walBacked, tg.name), func(t *testing.T) {
@@ -149,6 +151,7 @@ func TestRelDelete_ConcurrentDeletesCommitExactlyOnce_2986(t *testing.T) {
 // T2's snapshot and before T2's delete: T2 still sees the relationship, and its
 // delete must be refused rather than reported as committed.
 func TestRelDelete_DeleteAfterPeerCommitIsRefused_2986(t *testing.T) {
+	t.Parallel()
 	for _, walBacked := range []bool{false, true} {
 		for _, tg := range relDelPeerTargets {
 			t.Run(fmt.Sprintf("wal=%v/%s", walBacked, tg.name), func(t *testing.T) {
@@ -182,6 +185,7 @@ func TestRelDelete_DeleteAfterPeerCommitIsRefused_2986(t *testing.T) {
 // TestRelDelete_SelfRedeleteIsAccepted_2986 is the positive control: deleting a
 // relationship this transaction already deleted is a no-op, never a conflict.
 func TestRelDelete_SelfRedeleteIsAccepted_2986(t *testing.T) {
+	t.Parallel()
 	for _, walBacked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("wal=%v", walBacked), func(t *testing.T) {
 			eng := lostRmEngine(t, walBacked, relDelPeerSetup)

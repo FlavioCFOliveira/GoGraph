@@ -11,8 +11,8 @@ package expr
 // here.
 //
 // NULL propagation:
-//   - Slicing: if the source list is NULL, return NULL. NULL bounds are treated
-//     as absent (start-of-list or end-of-list respectively).
+//   - Slicing: a NULL source or a NULL bound gives NULL; any other value of the
+//     wrong type is an InvalidArgumentType TypeError (rmp #4138).
 //   - Comprehension: if the source is NULL, return NULL (rmp #3324); any other
 //     non-list source is an InvalidArgumentType TypeError (rmp #3325).
 
@@ -25,13 +25,13 @@ import (
 // evalSlice evaluates a [ast.SliceExpr]: expr[from..to].
 //
 // Semantics:
-//   - When the source is NULL or not a list, the result is NULL.
+//   - A NULL source and a NULL bound give NULL: `list[1..null]`, `list[null..3]`
+//     and `list[null..null]`.
+//   - Any other source that is no List, and any other bound that is no Integer,
+//     is an InvalidArgumentType TypeError, as for a subscript (rmp #4138).
 //   - Bounds that are absent in the source (n.From or n.To is nil)
 //     default to 0 and len(list) respectively.
-//   - Bounds that are present but evaluate to NULL propagate to NULL
-//     for the whole slice — `list[1..null]`, `list[null..3]` and
-//     `list[null..null]` all return NULL per openCypher.
-//   - Negative lower bounds are resolved relative to the end of the
+//   - Negative bounds are resolved relative to the end of the
 //     list. Out-of-range bounds are clamped to [0, len(list)].
 //   - The result is the half-open slice [from, to).
 func evalSlice(n *ast.SliceExpr, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
@@ -42,54 +42,62 @@ func evalSlice(n *ast.SliceExpr, row RowContext, st *evalCallState, params map[s
 	if IsNull(src) {
 		return Null, nil
 	}
+	// A nil Value is an absent bound.
+	var fromVal, toVal Value
+	if n.From != nil {
+		if fromVal, err = evalExpr(n.From, row, st, params, reg); err != nil {
+			return nil, err
+		}
+		if IsNull(fromVal) {
+			return Null, nil
+		}
+	}
+	if n.To != nil {
+		if toVal, err = evalExpr(n.To, row, st, params, reg); err != nil {
+			return nil, err
+		}
+		if IsNull(toVal) {
+			return Null, nil
+		}
+	}
+
 	list, ok := src.(ListValue)
 	if !ok {
-		// Slicing on a non-list → NULL per openCypher.
-		return Null, nil
+		return nil, &EvalError{Msg: fmt.Sprintf("InvalidArgumentType: cannot slice %s", src.Kind())}
 	}
-	ln := len(list)
-
-	from := 0
-	if n.From != nil {
-		fv, err := evalExpr(n.From, row, st, params, reg)
-		if err != nil {
-			return nil, err
-		}
-		if IsNull(fv) {
-			return Null, nil
-		}
-		iv, ok := fv.(IntegerValue)
-		if !ok {
-			return Null, nil
-		}
-		from = resolveIndex(int(iv), ln)
+	from, err := sliceBound(fromVal, 0, len(list))
+	if err != nil {
+		return nil, err
 	}
-
-	to := ln
-	if n.To != nil {
-		tv, err := evalExpr(n.To, row, st, params, reg)
-		if err != nil {
-			return nil, err
-		}
-		if IsNull(tv) {
-			return Null, nil
-		}
-		iv, ok := tv.(IntegerValue)
-		if !ok {
-			return Null, nil
-		}
-		// Both bounds wrap from the end when negative — `list[-3..-1]` is
-		// the openCypher equivalent of `list[len-3 .. len-1]`. The result
-		// remains a half-open interval [from, to).
-		to = resolveIndex(int(iv), ln)
+	to, err := sliceBound(toVal, len(list), len(list))
+	if err != nil {
+		return nil, err
 	}
-
 	if from > to {
 		from = to
+	}
+	if err := st.hold(listHeaderBytes, int64(to-from)); err != nil {
+		return nil, err
+	}
+	if err := st.spend(to - from); err != nil {
+		return nil, err
 	}
 	result := make(ListValue, to-from)
 	copy(result, list[from:to])
 	return result, nil
+}
+
+// sliceBound returns the position in a list of length elements that the slice
+// bound v names, or absent when v is nil.
+func sliceBound(v Value, absent, length int) (int, error) {
+	if v == nil {
+		return absent, nil
+	}
+	iv, ok := v.(IntegerValue)
+	if !ok {
+		return 0, &EvalError{Msg: fmt.Sprintf("InvalidArgumentType: slice bound must be Integer, got %s", v.Kind())}
+	}
+	return resolveIndex(int(iv), length), nil
 }
 
 // resolveIndex resolves a list index, handling negative indices (from end).
@@ -116,6 +124,7 @@ func resolveIndex(idx, length int) int {
 // Any other non-list source is an InvalidArgumentType TypeError
 // ([nonListSourceError]; rmp #3325).
 func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
+	before := st.holding()
 	src, err := evalExpr(n.Source, row, st, params, reg)
 	if err != nil {
 		return nil, err
@@ -127,12 +136,17 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 	if !ok {
 		return nil, nonListSourceError("list comprehension", src)
 	}
+	// If the evaluation built the source, its slots are gone when the loop ends.
+	dropped := min(st.holding()-before, listBytes(len(list)))
 
 	// ctx is the (possibly cancellable) context the evaluation state carries;
 	// on the bare Eval path it is context.Background() and the per-stride
 	// cancellation check (#1477) never fires.
 	ctx := st.evalContext()
 
+	if err := st.hold(listBytes(len(list)), 0); err != nil {
+		return nil, err
+	}
 	result := make(ListValue, 0, len(list))
 	for i, elem := range list {
 		// Honour cancellation/deadline on a fixed stride so a comprehension
@@ -145,11 +159,17 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 
 		// Apply WHERE predicate if present.
 		if n.Predicate != nil {
+			before := st.holding()
 			pv, err := evalExpr(n.Predicate, innerRow, st, params, reg)
 			if err != nil {
 				return nil, err
 			}
-			if !IsTruthy(pv) {
+			st.drop(before)
+			holds, err := Holds(pv)
+			if err != nil {
+				return nil, err
+			}
+			if !holds {
 				continue
 			}
 		}
@@ -157,20 +177,36 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 		// Charge the element this iteration appends against the per-evaluation
 		// list-element budget so nested comprehensions (whose product is
 		// N^depth) cannot materialise without bound (#1475).
-		if err := chargeListGrowth(st, 1); err != nil {
-			return nil, err
+		if st != nil {
+			if err := st.budget.charge(1); err != nil {
+				return nil, err
+			}
 		}
 
 		// Apply projection if present, otherwise use the element as-is.
 		if n.Projection != nil {
+			before := st.holding()
 			out, err := evalExpr(n.Projection, innerRow, st, params, reg)
 			if err != nil {
+				return nil, err
+			}
+			if err := st.settle(before, out); err != nil {
+				return nil, err
+			}
+			if err := st.admit(out); err != nil {
 				return nil, err
 			}
 			result = append(result, out)
 		} else {
 			result = append(result, elem)
 		}
+	}
+	if len(result) < len(list)/2 { // the predicate refused most: give the room back
+		result = append(make(ListValue, 0, len(result)), result...)
+		dropped += valueSlotBytes * int64(len(list)-len(result))
+	}
+	if st != nil {
+		st.mem.held -= dropped
 	}
 	return result, nil
 }

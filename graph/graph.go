@@ -11,6 +11,9 @@
 //   - [Graph] is the minimal directed-graph contract every backend
 //     implements. Specialised interfaces (undirected, weighted,
 //     property graphs) extend it in dedicated subpackages.
+//   - [GraphV2] and [View] are the fallible form of that contract: point
+//     reads return (T, error), and iteration runs on a [View] pinned at one
+//     instant whose Err method reports a read that stopped an iterator.
 //
 // Concurrency. The interfaces declared here do not, on their own,
 // prescribe a concurrency model: each implementation documents its own

@@ -69,6 +69,11 @@ type RowLayout struct {
 	// prove a bound expression reads its variables without a name lookup
 	// (rmp #3348, bind.go), before the layout is used, and is nil otherwise.
 	probe *atomic.Int64
+	// scalar, when non-nil, holds one flag per slot: true marks a slot the plan
+	// binds to a scalar column, whose integer value is a number and never a
+	// node id. nil when the layout's builder supplied no such knowledge; see
+	// [NewScalarRowLayout] and [RowContext.SlotScalar].
+	scalar []bool
 }
 
 // NewRowLayout returns the layout whose slot i is named names[i]. The names
@@ -92,6 +97,15 @@ func NewRowLayout(names []string) *RowLayout {
 			l.table[pos] = int32(i + 1)
 		}
 	}
+	return l
+}
+
+// NewScalarRowLayout is [NewRowLayout] for a builder that knows which slots
+// hold scalar columns: scalar[i] marks slot i. len(scalar) must equal
+// len(names). The layout takes ownership of both slices.
+func NewScalarRowLayout(names []string, scalar []bool) *RowLayout {
+	l := NewRowLayout(names)
+	l.scalar = scalar
 	return l
 }
 
@@ -126,6 +140,11 @@ func (l *RowLayout) Index(name string) int {
 	if l.probe != nil {
 		l.probe.Add(1)
 	}
+	return l.index(name)
+}
+
+// index is [RowLayout.Index] without the test probe.
+func (l *RowLayout) index(name string) int {
 	if l.table == nil {
 		for i, n := range l.names {
 			if n == name {
@@ -199,6 +218,25 @@ func (r RowContext) slotValue(name string) (Value, bool) {
 		}
 	}
 	return nil, false
+}
+
+// SlotScalar reports what the plan knows about the kind of name's binding.
+// known is true when name is bound to a slot, not shadowed by an overflow
+// binding, of a layout built by [NewScalarRowLayout]; scalar then reports
+// whether that slot holds a scalar column. known is false for every other name,
+// whose kind only its value can tell.
+func (r RowContext) SlotScalar(name string) (scalar, known bool) {
+	if r.layout == nil || r.layout.scalar == nil {
+		return false, false
+	}
+	if _, shadowed := r.extra[name]; shadowed {
+		return false, false
+	}
+	i := r.layout.index(name)
+	if i < 0 || i >= len(r.slots) || r.slots[i] == nil {
+		return false, false
+	}
+	return r.layout.scalar[i], true
 }
 
 // Set binds name to v, replacing any earlier binding of name. A name the layout

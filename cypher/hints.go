@@ -21,7 +21,10 @@ package cypher
 //     single edge first; a JOIN hint splits the path at its variable into two
 //     arms joined on node identity. Every move is result-identical: a conjunct
 //     over one variable filters the same rows wherever that variable is bound in
-//     a plain (non-optional) chain of expands.
+//     a plain (non-optional) chain of expands. A named path is read from the two
+//     ends of each hop, in the order the hops are walked, so a move that walks a
+//     hop of one the other way is declined, except the re-rooting of a path of
+//     one hop, which [ir.NamedPath.Reversed] describes (rmp #4107).
 //  3. Enforcement, at build time ([hintState]). Each access path consults the
 //     hints: USING SCAN declines every index path for its variable; USING INDEX
 //     restricts the paths to the hinted property and bypasses the selectivity
@@ -42,6 +45,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -165,7 +169,7 @@ func analyseSingleQueryHints(sq *ast.SingleQuery) ([]planHint, error) {
 	if sq == nil {
 		return nil, nil
 	}
-	clauses := make([]hintClause, 0, len(sq.ReadingClauses)+len(sq.With)+len(sq.UpdatingClauses))
+	clauses := make([]hintClause, 0, len(sq.ReadingClauses)+len(sq.OtherWith())+len(sq.UpdatingClauses))
 	hasHints := false
 	for _, rc := range sq.ReadingClauses {
 		switch m := rc.(type) {
@@ -184,7 +188,7 @@ func analyseSingleQueryHints(sq *ast.SingleQuery) ([]planHint, error) {
 	if !hasHints {
 		return nil, nil
 	}
-	for _, w := range sq.With {
+	for _, w := range sq.OtherWith() {
 		clauses = append(clauses, hintClause{w, w.Pos.Offset})
 	}
 	for _, uc := range sq.UpdatingClauses {
@@ -206,8 +210,11 @@ func analyseSingleQueryHints(sq *ast.SingleQuery) ([]planHint, error) {
 			bound[m.Variable] = struct{}{}
 			continue
 		case *ast.With:
-			if m.Projection != nil && !m.Projection.All {
+			if m.Projection != nil {
 				next := map[string]struct{}{}
+				if m.Projection.All {
+					next = bound
+				}
 				for _, it := range m.Projection.Items {
 					if it.Alias != nil {
 						next[*it.Alias] = struct{}{}
@@ -586,15 +593,13 @@ func findPlanNode(root ir.LogicalPlan, match func(ir.LogicalPlan) bool) ir.Logic
 	return nil
 }
 
-// exprVars returns the variable names e reads.
-func exprVars(e ast.Expression) map[string]struct{} {
-	out := map[string]struct{}{}
-	for n := range ast.Walk(e) {
-		if v, ok := n.(*ast.Variable); ok {
-			out[v.Name] = struct{}{}
-		}
-	}
-	return out
+// exprVars returns the variable names e reads. ok is false when e names variables in a
+// pattern or a subquery, so that names does not have them all ([exprVarRefs]): e then stays
+// where all of them are bound (rmp #4118).
+func exprVars(e ast.Expression) (names map[string]struct{}, ok bool) {
+	names = map[string]struct{}{}
+	ok = exprVarRefs(e, names)
+	return names, ok
 }
 
 // conjoin returns the AND of es (es non-empty).
@@ -632,8 +637,8 @@ func pushDownTo(root, target ir.LogicalPlan, only map[string]struct{}, prefer fu
 			}
 			var keep []ast.Expression
 			for _, c := range splitConjuncts(pp.PredicateExpr) {
-				vars := exprVars(c)
-				ok := len(vars) > 0 && ir.ExprIsDeterministic(c)
+				vars, ok := exprVars(c)
+				ok = ok && len(vars) > 0 && ir.ExprIsDeterministic(c)
 				for v := range vars {
 					if _, in := only[v]; !in {
 						ok = false
@@ -741,7 +746,8 @@ func prepareNodeIndexHint(root ir.LogicalPlan, h *planHint) ir.LogicalPlan {
 //
 // becomes Scan(v:label) → Expand(v →…→ a) → [Selection(a:A)] with the other
 // labels of v re-checked above the scan. The same (a, r, v) bindings result:
-// it is the plan the translator emits for the mirrored pattern.
+// it is the plan the translator emits for the mirrored pattern. A path of that one
+// hop is then walked from its last node; a longer named path keeps the plan it has.
 func rerootOnto(root ir.LogicalPlan, v, label string) ir.LogicalPlan {
 	var site *ir.Selection
 	findPlanNode(root, func(p ir.LogicalPlan) bool {
@@ -783,6 +789,10 @@ func rerootOnto(root ir.LogicalPlan, v, label string) ir.LogicalPlan {
 	if site == nil {
 		return root
 	}
+	path := pathOver(root, site)
+	if path != nil && len(path.Chain) != 2 {
+		return root
+	}
 	ex, _ := site.Child.(*ir.Expand)
 	lp, _ := site.PredicateExpr.(*ast.LabelPredicate)
 	from := ex.FromVar
@@ -809,7 +819,27 @@ func rerootOnto(root ir.LogicalPlan, v, label string) ir.LogicalPlan {
 		p := &ast.LabelPredicate{Receiver: &ast.Variable{Name: from}, Labels: []string{fromLabel}}
 		stack = ir.NewSelectionExpr(p.String(), p, stack)
 	}
+	if path != nil {
+		path.Chain = []ir.PathChainElement{{NodeVar: v, IsLeading: true},
+			{NodeVar: from, RelVar: ex.RelVar, RelTypes: ex.RelTypes, Direction: reverseSingleEdgeDir(ex.Direction)}}
+		path.Reversed = !path.Reversed
+	}
 	return replaceInPlan(root, site, stack)
+}
+
+// pathOver returns the named path of fixed-length hops that reads the hops of the
+// chain p is in, or nil: the first operator above p that is no hop and no filter.
+func pathOver(root, p ir.LogicalPlan) *ir.NamedPath {
+	for {
+		switch x := parentOf(root, p).(type) {
+		case *ir.NamedPath:
+			return x
+		case *ir.Selection, *ir.Expand, *ir.OptionalExpand, *ir.VarLengthExpand:
+			p = x
+		default:
+			return nil
+		}
+	}
 }
 
 // prepareRelHint moves the conjuncts that read only relationship r down onto
@@ -866,8 +896,10 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 	}
 	leftVars := map[string]struct{}{}
 	findPlanNode(left, func(p ir.LogicalPlan) bool {
-		for _, n := range p.Vars() {
-			leftVars[n] = struct{}{}
+		if !passesVarsOn(p) {
+			for _, n := range p.Vars() {
+				leftVars[n] = struct{}{}
+			}
 		}
 		return false
 	})
@@ -907,6 +939,10 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 		}
 		break
 	}
+	if pathOver(root, top) != nil {
+		// The path reads the hops in the order the split would undo.
+		return root, nil
+	}
 	rightVars := map[string]struct{}{}
 	for _, ex := range hops {
 		if ex.IntoVar != "" || ex.PathVar != "" || ex.RelVar == "" || ex.ToVar == "" {
@@ -939,8 +975,8 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 					continue
 				}
 			}
-			vars := exprVars(c)
-			right := len(vars) > 0
+			vars, ok := exprVars(c)
+			right := ok && len(vars) > 0
 			for n := range vars {
 				if _, in := rightVars[n]; !in {
 					right = false
@@ -978,8 +1014,8 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 	}
 	// The join key and the relationship uniqueness between the arms.
 	key := &ast.BinaryOp{Operator: "=",
-		Left:  &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: v}}},
-		Right: &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: vj}}}}
+		Left:  &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: v}}},
+		Right: &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: vj}}}}
 	conj := []ast.Expression{key}
 	for _, l := range leftRels {
 		if !userOrSynthRel(l) {
@@ -987,13 +1023,46 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 		}
 		for _, r := range builtRels {
 			conj = append(conj, &ast.BinaryOp{Operator: "<>",
-				Left:  &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: l}}},
-				Right: &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: r}}}})
+				Left:  &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: l}}},
+				Right: &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: r}}}})
 		}
 	}
 	conj = append(conj, topConj...)
-	join := newSel(conj, ir.NewApply(left, rp))
+	ap := ir.NewApply(left, rp)
+	if findPlanNode(left, func(p ir.LogicalPlan) bool { _, ok := p.(*ir.Argument); return ok }) != nil {
+		ap.Disjoint = outerSiblings(hops, leftRels, builtRels)
+	}
+	join := newSel(conj, ap)
 	return replaceInPlan(root, top, join), join
+}
+
+// outerSiblings returns the uniqueness check between the right arm's
+// relationships and the siblings its hops excluded that neither arm binds: the
+// relationships an outer row carries into the left arm's Argument leaf, which the
+// rebuilt right arm does not see. nil when there is none. A left arm without that
+// leaf holds no such column: a relationship bound earlier has there the column of the
+// hop that matched it again, which is among leftRels (rmp #4107).
+func outerSiblings(hops []*ir.Expand, leftRels, rightRels []string) *ir.RelDisjoint {
+	seen := make(map[string]struct{}, len(leftRels)+len(rightRels))
+	for _, s := range leftRels {
+		seen[s] = struct{}{}
+	}
+	for _, s := range rightRels {
+		seen[s] = struct{}{}
+	}
+	var outer []string
+	for _, ex := range hops {
+		for _, s := range ex.SiblingRelVars {
+			if _, known := seen[s]; !known {
+				seen[s] = struct{}{}
+				outer = append(outer, s)
+			}
+		}
+	}
+	if len(outer) == 0 {
+		return nil
+	}
+	return &ir.RelDisjoint{Outer: outer, Inner: slices.Clone(rightRels)}
 }
 
 // userOrSynthRel reports whether a relationship variable is named (a user or
@@ -1130,7 +1199,7 @@ func hintUnfulfilledReason(h *planHint) string {
 		if len(h.join) != 1 {
 			return "GoGraph plans a join on exactly one node variable"
 		}
-		return "the join needs " + h.join[0] + " to be interior to one path whose later hops are plain single hops, and the hash join enabled"
+		return "the join needs " + h.join[0] + " to be interior to one unnamed path whose later hops are plain single hops, and the hash join enabled"
 	case hintScan:
 		if h.rel {
 			return "no relationship type (LOOKUP) index can serve a type scan of " + h.v + ":" + h.label + " here"
@@ -1229,6 +1298,9 @@ func tryBuildNodeHashJoin(
 		op = exec.NewNodeHashJoin(outerOp, innerOp, outerFn, innerFn, true).WithByteBudget(mb, est)
 	} else {
 		op = exec.NewNodeHashJoin(innerOp, outerOp, innerFn, outerFn, false).WithByteBudget(mb, est)
+	}
+	if op, err = applyRelDisjoint(op, apply, schema, bopts); err != nil {
+		return nil, false, err
 	}
 	if len(conjuncts) > 1 {
 		// The join is built here, under the residual, so the single wrap point of

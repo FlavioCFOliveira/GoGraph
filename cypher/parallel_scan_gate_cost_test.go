@@ -13,8 +13,8 @@ package cypher
 // So every graph below the threshold paid a full bitmap clone for a verdict that
 // was fixed at "no" before the question was asked, then threw the clone away.
 // The multi-label sibling had already been fixed for exactly this reason;
-// [exactIntersectionCardinality] states the rule — "a gate must cost less than
-// the decision it informs" — and records +85.8% B/op on a query the gate then
+// its rule was — "a gate must cost less than
+// the decision it informs" — with a record of +85.8% B/op on a query the gate then
 // declined.
 //
 // # What it cost, measured
@@ -58,8 +58,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // gateNodes is comfortably below the threshold the test sets, so the gate's
@@ -69,7 +69,7 @@ const gateNodes = 4096
 // seedGateGraph builds n :P nodes with an int64 v property.
 func seedGateGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range n {
 		k := "n" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {
@@ -165,6 +165,7 @@ func TestParallelScanGate_StillAdmitsAboveThreshold(t *testing.T) {
 // TestParallelScanGate_ResultsAreIdenticalEitherSide pins the property that makes
 // the screen safe at all: it selects an execution strategy, never a result.
 func TestParallelScanGate_ResultsAreIdenticalEitherSide(t *testing.T) {
+	t.Parallel()
 	g := seedGateGraph(t, gateNodes)
 
 	below := collectV(t,

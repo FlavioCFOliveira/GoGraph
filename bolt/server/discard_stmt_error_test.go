@@ -10,8 +10,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestHandleDiscard_StatementError_RoutesFailure is the #1378 gate for the
@@ -27,7 +26,7 @@ func TestHandleDiscard_StatementError_RoutesFailure(t *testing.T) {
 
 	// Build an engine that caps results at 1 row; the query returns 3.
 	eng := cypher.NewEngineWithOptions(
-		lpg.New[string, float64](adjlist.Config{}),
+		lpgtest.StringFloat64(t),
 		// Materialised (MaxDeferredResults < 0): the defensive branch under test
 		// needs a cursor that already carries its error after RUN, which only a
 		// materialised result does. A streamed result meets the cap during the
@@ -97,7 +96,7 @@ func TestHandleDiscard_StatementError_RoutesFailure(t *testing.T) {
 func TestHandleDiscard_NoError_Succeeds(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	sess := newSession(eng, NoAuthHandler{}, "")
 

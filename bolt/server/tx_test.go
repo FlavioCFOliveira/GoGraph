@@ -6,8 +6,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -154,7 +154,7 @@ func TestTx_BeginRunRollback(t *testing.T) {
 func TestTx_NestedBeginRejected(t *testing.T) {
 	t.Parallel()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := newTestEngineFromGraph(t, g)
 	sess := newSession(eng, NoAuthHandler{}, "")
 	if _, err := sess.HandleMessage(context.Background(), helloMsg()); err != nil {

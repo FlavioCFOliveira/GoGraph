@@ -4,6 +4,9 @@ package cypher
 
 // in_transactions_crash_test.go — crash at every step of a CALL { … } IN
 // TRANSACTIONS statement (rmp #3201; docs/design-statement-lifecycle.md §B.3).
+// The old engine's crash points cypher.intx.batch-applied-pre-commit and
+// mvcc.commit.post-fsync-pre-publish do not exist on the paged engine (rmp
+// #3532); the WAL fsync and the post-commit points remain.
 //
 // A child re-executes this test binary, runs a 10-row statement in batches of 2,
 // and SIGKILLs itself at a crash point on the hit that falls in batch 3. The
@@ -37,7 +40,7 @@ func TestInTxCrashChild(t *testing.T) {
 	if dir == "" {
 		return
 	}
-	eng, _, _ := riOpen(t, dir)
+	eng, _ := riOpenPaged(t, dir)
 	if err := riRun(t, eng, itxCrashStmt); err != nil {
 		t.Fatalf("statement: %v", err)
 	}
@@ -50,23 +53,17 @@ func TestInTransactions_CrashAtEveryStep(t *testing.T) {
 		// want lists the admissible numbers of surviving batches.
 		want []int
 	}{
-		// Batch 3 applied in memory, not committed: batches 1 and 2 survive.
-		{"cypher.intx.batch-applied-pre-commit", []int{itxCrashBatch - 1}},
 		// Batch 3's WAL record written, its fsync not yet issued. A kill -9 loses
 		// no page cache, so the record may or may not be read back; either way
 		// batch 3 is whole or absent.
 		{"wal.sync.pre-datasync", []int{itxCrashBatch - 1, itxCrashBatch}},
-		// Batch 3 fsynced, not yet published: durable, so it survives.
-		{"mvcc.commit.post-fsync-pre-publish", []int{itxCrashBatch}},
 		// Batch 3 committed and visible, batch 4 not opened.
 		{"cypher.intx.batch-committed", []int{itxCrashBatch}},
 	} {
 		t.Run(sc.point, func(t *testing.T) {
-			dir := t.TempDir()
-			_, _, w := riOpen(t, dir)
-			if err := w.Close(); err != nil {
-				t.Fatal(err)
-			}
+			dir := filepath.Join(t.TempDir(), "db")
+			_, o := riOpenPaged(t, dir)
+			riClosePaged(t, o)
 			cmd := exec.Command(os.Args[0], "-test.run=^TestInTxCrashChild$", "-test.count=1") //nolint:gosec // G204: re-executes this test binary with a fixed -test.run
 			cmd.Env = append(os.Environ(),
 				itxCrashEnvDir+"="+dir,
@@ -84,8 +81,8 @@ func TestInTransactions_CrashAtEveryStep(t *testing.T) {
 				t.Fatal("child completed the statement before the kill")
 			}
 
-			eng, _, w2 := riOpen(t, dir)
-			defer func() { _ = w2.Close() }()
+			eng, o2 := riOpenPaged(t, dir)
+			defer riClosePaged(t, o2)
 			got := itxCount(t, eng, "MATCH (k:K) RETURN count(k)")
 			// The surviving nodes must be exactly the first batches, whole.
 			if prefix := itxCount(t, eng, "MATCH (k:K) WHERE k.i <= "+strconv.FormatInt(got, 10)+" RETURN count(k)"); prefix != got {

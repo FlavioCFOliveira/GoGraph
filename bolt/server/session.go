@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
@@ -16,12 +15,22 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/calendar"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
-// serverAgent is the agent string advertised in SUCCESS metadata after HELLO.
-const serverAgent = "GoGraph/1.0"
+// DefaultServerAgent is the agent of a server whose [Options.ServerAgent] is empty.
+//
+// The official Java driver ends the connection with an UntrustedServerException unless
+// the agent begins with "Neo4j/", and cypher-shell uses that driver. The first part
+// therefore names the release of Neo4j whose clients this server is compatible with,
+// and the suffix the server that answers; the whole has the form of a Neo4j version,
+// which older drivers parse. Memgraph does the same.
+const DefaultServerAgent = "Neo4j/5.26.0-GoGraph"
+
+// serverProduct is the product in the bolt_agent of the SUCCESS of HELLO.
+const serverProduct = "GoGraph/1.0"
 
 // Session holds all per-connection state for a single Bolt v5 client
 // connection.
@@ -70,6 +79,12 @@ type Session struct {
 	// TX_STREAMING states.
 	result *cypher.Result
 
+	// inbound is the server's inbound-memory budget, nil for a session without
+	// one. resultCharge is what the parameters of result hold of it; the streams
+	// in parked carry their own (inbound.go).
+	inbound      *packstream.InboundBudget
+	resultCharge int64
+
 	// resultStreamed reports that result is a STREAMED autocommit Result (rmp
 	// #1826): it holds a revocable read snapshot and its operator tree across
 	// PULL round trips. A materialised Result — a write, an explicit-transaction
@@ -93,6 +108,29 @@ type Session struct {
 	// been read ahead to determine has_more. It must be emitted before the next
 	// result.Next() call.
 	peeked *[]packstream.Value
+
+	// parked holds the open result streams of the explicit transaction other
+	// than the active one (result/peeked/columns), each with its qid (rmp
+	// #3716). RUN in TX_STREAMING parks the active stream; a PULL or DISCARD
+	// naming a parked qid swaps it back in ([Session.selectStream]). Always
+	// empty outside an explicit transaction. Its length is bounded by
+	// maxInFlight, since every stream is also one of tx.results.
+	parked []txStream
+
+	// resultQID is the qid of the active stream inside an explicit transaction;
+	// meaningless when result is nil or no transaction is open.
+	resultQID int64
+
+	// nextQID is the qid the next RUN of the open explicit transaction is
+	// assigned (0, 1, 2, … per transaction, as Neo4j's TransactionImpl#run),
+	// and latestQID the qid of the most recent one, which a PULL or DISCARD
+	// with qid -1 names; -1 when the transaction has run nothing.
+	nextQID, latestQID int64
+
+	// interrupt is the RESET jump-ahead state shared with the connection's
+	// reader goroutine (rmp #3718). It is the only part of a Session another
+	// goroutine touches, and every field of it is atomic.
+	interrupt resetInterrupt
 
 	// pendingTermErr, when non-nil, is a SERVER-INITIATED termination (the
 	// tx-timeout reaper) whose typed FAILURE has not yet reached the client. The
@@ -121,6 +159,8 @@ type Session struct {
 
 	// log is the session-scoped structured logger.
 	log *slog.Logger
+	// events writes to log what a client can cause any number of times.
+	events *clientLog
 
 	// id is a random hex string used in log messages to identify the connection.
 	id string
@@ -141,17 +181,36 @@ type Session struct {
 	// appear on the stream's terminal SUCCESS at all. Publishing it there
 	// unconditionally is how a stale token reached the wire (rmp #2563).
 	autocommitStmt bool
+	// stored records that the RUN of an autocommit write has succeeded, and with it its
+	// commit: from then on no answer may read as "nothing has happened" (stored.go). It
+	// lasts until the request after the one that ended the result.
+	stored bool
 
 	// localAddr is the listener address of the server that accepted this
-	// connection; used to populate the routing table in ROUTE responses.
-	localAddr string
+	// connection, connAddr the local address of the connection itself, and
+	// routingAddr the address the client gave in HELLO, "" without a usable one.
+	// [Session.advertisedAddr] chooses among them for ROUTE.
+	localAddr, connAddr, routingAddr string
+
+	// agent is the server agent of the SUCCESS of HELLO.
+	agent string
+
+	// connFilter is the notification filter of HELLO, and filter the one of the
+	// transaction or autocommit statement in progress.
+	connFilter, filter notificationFilter
+
+	// hadRows records that a row of the active stream was sent or discarded.
+	hadRows bool
+
+	// bookmarks mints the bookmarks this session sends: its Server's sequence
+	// (setBookmarkSeq), or a sequence of its own when constructed directly.
+	bookmarks *bookmarkSeq
+	// lineage names the store of eng in those bookmarks ([storePosition]).
+	lineage uint64
 
 	// columns holds the ordered column names of the current result, matching
 	// result.Columns() at the time RUN was processed.
 	columns []string
-
-	// stmtTimeout is extracted from RUN extra metadata ("timeout" key, ms).
-	stmtTimeout time.Duration
 
 	// maxStmtTimeout is the server-side cap applied to client-supplied timeouts.
 	// Zero means no cap.
@@ -178,7 +237,7 @@ type Session struct {
 
 	// defaultStmtTimeout is the bounded timeout applied to an AUTOCOMMIT
 	// statement (a bare RUN outside an explicit transaction) when the client
-	// supplies no per-statement "timeout" of its own. It is the autocommit
+	// supplies no timeout of its own (see [runClientTimeout]). It is the autocommit
 	// counterpart of defaultTxTimeout: a finite value guarantees an
 	// authenticated client cannot pin a CPU core indefinitely with a
 	// super-linear-runtime / single-row-result statement (a disconnected
@@ -307,11 +366,25 @@ func newSession(eng *cypher.Engine, auth AuthHandler, localAddr string) *Session
 		state:              StateNegotiation,
 		localAddr:          localAddr,
 		log:                slog.Default(),
+		events:             newClientLog(slog.Default()),
 		maxInFlight:        DefaultMaxInFlightPerConnection,
 		defaultTxTimeout:   DefaultTxTimeout,
 		defaultStmtTimeout: DefaultStatementTimeout,
 		clk:                clock.Real(),
 		serverDatabase:     DefaultDatabaseName,
+		agent:              DefaultServerAgent,
+		bookmarks:          &bookmarkSeq{},
+		lineage:            eng.StoreLineage(),
+	}
+}
+
+// setBookmarkSeq makes the session mint its bookmarks from q, the sequence of
+// its Server, so every session of one Server shares one numbering and no two
+// Servers share any. A nil q is ignored, leaving the session's own sequence
+// (a session constructed directly, as in unit tests).
+func (s *Session) setBookmarkSeq(q *bookmarkSeq) {
+	if q != nil {
+		s.bookmarks = q
 	}
 }
 
@@ -375,18 +448,14 @@ func (s *Session) failUnsupportedImpersonation() []any {
 			"the request was refused rather than executed with the connection's own identity")
 }
 
-// setLogger routes this session's events through log instead of the process
+// setLog routes this session's events through the logger of c instead of the process
 // default. The server bootstrap threads [Options.Logger] here: without it every
 // session-level event — a refused credential, a failed query, a failed commit,
 // a quota refusal — bypassed the configured logger and went to slog.Default(),
 // so an embedder that configured a logger still had the majority of the server's
-// own events written somewhere it did not choose (rmp #2481). A nil log is
-// ignored, leaving slog.Default() in place.
-func (s *Session) setLogger(log *slog.Logger) {
-	if log != nil {
-		s.log = log
-	}
-}
+// own events written somewhere it did not choose (rmp #2481). The sessions of a
+// Server share c, and with it the limits of what their clients can write.
+func (s *Session) setLog(c *clientLog) { s.log, s.events = c.log, c }
 
 // setClock overrides the session's wall-clock source for the
 // explicit-transaction deadline computation. A nil clock is ignored, leaving
@@ -429,7 +498,7 @@ func (s *Session) setDefaultTxTimeout(d time.Duration) {
 }
 
 // setDefaultStmtTimeout sets the wall-clock bound applied to an autocommit
-// statement when the client supplies no per-statement "timeout". Non-positive
+// statement when the client supplies no timeout (see [runClientTimeout]). Non-positive
 // values are ignored, leaving [DefaultStatementTimeout] in place — which since
 // rmp #2807 is 0, so the bound stays DISABLED unless an operator sets a positive
 // [Options.DefaultStatementTimeout]. Intended for the server bootstrap path.
@@ -467,6 +536,34 @@ func resolveStmtTimeout(client, def, hardCap time.Duration) time.Duration {
 	return effective
 }
 
+// runClientTimeout returns the timeout, in force for this statement only, that
+// an autocommit RUN asks for, or 0 when it asks for none. The key is
+// tx_timeout, in milliseconds (bolt/message.adoc, "Request message RUN": the
+// auto-commit extra carries bookmarks, tx_timeout, tx_metadata, mode, db,
+// imp_user and the notification filters), as the official drivers send it.
+// The key "timeout", which this server read before rmp #3771, is honoured
+// only when tx_timeout is absent. The value gets the checks BEGIN applies to
+// its tx_timeout: anything but a positive Integer that converts to a Duration
+// without overflow (#1484) is treated as unset, so the server default applies
+// — and a tx_timeout that is present but unusable still suppresses the
+// fallback key. Inside an explicit transaction the value is not used: the
+// transaction carries the deadline installed at BEGIN.
+func runClientTimeout(extra map[string]packstream.Value) time.Duration {
+	v, ok := extra["tx_timeout"]
+	if !ok {
+		v, ok = extra["timeout"]
+	}
+	if !ok {
+		return 0
+	}
+	ms, ok := v.(int64)
+	if !ok {
+		return 0
+	}
+	d, _ := clientMillisToDuration(ms)
+	return d
+}
+
 // maxClientTimeoutMillis is the largest client-supplied timeout, in
 // milliseconds, that converts to a positive [time.Duration] without overflowing
 // the underlying int64 nanosecond count. time.Duration is an int64 of
@@ -498,10 +595,12 @@ func (s *Session) setBoltVersion(v proto.Version) {
 }
 
 // recordSink consumes one RECORD message produced by [Session.handlePull],
-// encoding and writing it to the client connection immediately. A non-nil
-// error reports a failed or timed-out write; the failure is terminal for the
-// connection — a partially written chunked message cannot be resumed — so the
-// caller stops streaming and surfaces [errRecordWrite].
+// encoding and writing it to the client connection immediately. An [*encodeError]
+// reports a row that PackStream cannot carry: nothing of it was written, and the
+// caller ends the stream with FAILURE. Any other error reports a failed or timed-out
+// write; the failure is terminal for the connection — a partially written chunked
+// message cannot be resumed — so the caller stops streaming and surfaces
+// [errRecordWrite].
 //
 // Contract: a sink MUST consume the *proto.Record (and its Data slice)
 // synchronously and retain no reference to either past its return. handlePull
@@ -589,10 +688,27 @@ func (s *Session) HandleMessage(ctx context.Context, msg any) ([]any, error) {
 	// value-receiver call is open-coded and allocates nothing.
 	defer metrics.Time(msgLatencySeries[msgKindOf(msg)]).Stop()
 
+	if s.state == StateReady {
+		s.stored = false // the answer to the request before was sent
+	}
+	// A RESET that jumped the queue is pending (rmp #3718): every message ahead
+	// of it is answered without being executed, before the context check, since
+	// the jump-ahead may have cancelled ctx.
+	if s.interrupt.pending.Load() > 0 {
+		if resp, done := s.interruptedResponse(msg); done {
+			return resp, nil
+		}
+	}
+
 	// Propagate context cancellation before doing any work. failWith routes
 	// through enterFailed, which reclaims any open explicit transaction even on
-	// this early-return path that never reaches dispatch (#1312).
-	if err := ctx.Err(); err != nil {
+	// this early-return path that never reaches dispatch (#1312). A request for the
+	// result of a write that is committed is served all the same (stored.go). So is a
+	// RESET while another one waits: it needs no context, and the later one cancelled
+	// this one (rmp #4157).
+	_, isReset := msg.(*proto.Reset)
+	overtaken := isReset && s.interrupt.pending.Load() > 0
+	if err := ctx.Err(); err != nil && !overtaken && (!s.stored || s.state != StateStreaming) {
 		return s.failWith("Neo.TransientError.General.RequestInterrupted", err.Error()), nil
 	}
 
@@ -606,17 +722,30 @@ func (s *Session) HandleMessage(ctx context.Context, msg any) ([]any, error) {
 	// that set FAILED inline in a handler (the in-flight cap, a PULL cursor error,
 	// a failed COMMIT). RESET/GOODBYE and the connection-teardown Close roll the
 	// transaction back on their own idempotent paths.
-	return s.dispatch(ctx, msg)
+	resp, err := s.dispatch(ctx, msg)
+	s.syncInterruptArm()
+	return resp, err
 }
 
 // dispatch routes msg to the correct per-state handler. It is the inner switch
 // of [Session.HandleMessage].
 func (s *Session) dispatch(ctx context.Context, msg any) ([]any, error) {
+	// Before Bolt 5.4 TELEMETRY does not exist: answer as for any other message
+	// the negotiated version does not define, in every state. The serve loop
+	// never gets here — it refuses the message as undecodable (see
+	// telemetrySupported) — but HandleMessage is exported. (rmp #3710)
+	if _, ok := msg.(*proto.Telemetry); ok && !telemetrySupported(s.boltVersion) {
+		return s.failWith("Neo.ClientError.Request.Invalid",
+			fmt.Sprintf("unrecognised message type %T", msg)), nil
+	}
 	// Bolt v5: once an AUTHENTICATED connection is FAILED, a query/transaction
 	// message is answered with IGNORED — not executed, not re-failed — until the
 	// client RESETs (#1781). Scoped deliberately:
 	//   - Only the request-phase messages (RUN/PULL/DISCARD/BEGIN/COMMIT/
-	//     ROLLBACK/ROUTE) are ignored. The auth messages HELLO/LOGON/LOGOFF keep
+	//     ROLLBACK/ROUTE, and TELEMETRY on 5.4+) are ignored. The specification
+	//     is silent on TELEMETRY in FAILED; Neo4j's TelemetryMessage keeps the
+	//     RequestMessage#isIgnoredWhenFailed default (true), and the Python and
+	//     Java drivers pipeline TELEMETRY ahead of BEGIN/RUN (rmp #3710). The auth messages HELLO/LOGON/LOGOFF keep
 	//     their dedicated handlers, which enforce the pre-auth/re-auth security
 	//     gates (a failed HELLO / illegal LOGON in FAILED must FAIL, not be
 	//     IGNORED — see the auth-bypass regression tests). RESET/GOODBYE escape
@@ -628,7 +757,7 @@ func (s *Session) dispatch(ctx context.Context, msg any) ([]any, error) {
 	if s.state == StateFailed && s.authenticated {
 		switch msg.(type) {
 		case *proto.Run, *proto.Pull, *proto.Discard, *proto.Begin,
-			*proto.Commit, *proto.Rollback, *proto.Route:
+			*proto.Commit, *proto.Rollback, *proto.Route, *proto.Telemetry:
 			// A pending server-initiated termination (tx-timeout reap) is
 			// delivered ONCE as a typed FAILURE on the first request-phase
 			// message, so the client learns why the tx ended (#1784); subsequent
@@ -666,6 +795,8 @@ func (s *Session) dispatch(ctx context.Context, msg any) ([]any, error) {
 		return s.handleRollback()
 	case *proto.Route:
 		return s.handleRoute(m)
+	case *proto.Telemetry:
+		return s.handleTelemetry(m)
 	default:
 		return s.failWith("Neo.ClientError.Request.Invalid",
 			fmt.Sprintf("unrecognised message type %T", msg)), nil
@@ -794,7 +925,10 @@ func (s *Session) unregisterTx() {
 	s.txID = ""
 	s.txEnt = nil
 	// Drain any terminate request that arrived for the transaction just ended, so
-	// it cannot be observed against the NEXT one.
+	// it cannot be observed against the NEXT one. The drain is complete because
+	// txRegistry.terminate sends under the registry lock unregister just took: a
+	// request for the ended transaction is already in the channel here, or was
+	// never sent (rmp #3726).
 	if s.terminate != nil {
 		select {
 		case <-s.terminate:
@@ -832,11 +966,13 @@ func (s *Session) acquireTxQuota() error {
 		return nil
 	}
 	principal := s.identity.Principal
+	// Before acquire, which can take the slot and then panic in the metrics backend of
+	// the host: the teardown gives it back.
+	s.txQuotaHeld, s.txQuotaPrincipal = true, principal
 	if err := s.txQuota.acquire(principal); err != nil {
+		s.txQuotaHeld, s.txQuotaPrincipal = false, ""
 		return err
 	}
-	s.txQuotaHeld = true
-	s.txQuotaPrincipal = principal
 	return nil
 }
 
@@ -869,10 +1005,14 @@ func (s *Session) txClosed() {
 	// The quota slot, the registry entry and the idle deadline are released
 	// unconditionally, not under the txAccounted guard: they must be freed even on
 	// a path where the metric was already counted, and all three release
-	// operations are idempotent.
-	s.releaseTxQuota()
+	// operations are idempotent. The quota comes last: it reports to the metrics
+	// backend of the host, which can panic.
 	s.unregisterTx()
 	s.txIdleDeadline = time.Time{}
+	// The transaction's parked streams end with it; their cursors are closed by
+	// Tx.Commit/Rollback, which close every one of tx.results (rmp #3716).
+	s.resetTxStreams()
+	s.releaseTxQuota()
 	if !s.txAccounted {
 		return
 	}
@@ -887,18 +1027,25 @@ func (s *Session) txClosed() {
 // and rolling back an already-finished engine transaction returns promptly. After
 // abortTx the session holds no transaction and the engine writer serialisation is
 // released.
+//
+// Each step runs also when the one before panics: all three report to the metrics
+// backend of the host.
 func (s *Session) abortTx() {
+	defer func() {
+		// Count the transaction closed (idempotent: a no-op when a prior COMMIT/
+		// ROLLBACK/RESET/GOODBYE already counted it). This keeps the open-transaction
+		// gauge balanced when abortTx is the path that ends the transaction (a FAILED
+		// reclaim or a connection teardown that found the transaction still open).
+		s.txActive = false
+		s.txClosed()
+	}()
+	defer func() {
+		if tx := s.tx; tx != nil {
+			s.tx = nil
+			_ = tx.Rollback() // best-effort rollback on failure/teardown; error not actionable
+		}
+	}()
 	s.drainResult()
-	if s.tx != nil {
-		_ = s.tx.Rollback() // best-effort rollback on failure/teardown; error not actionable
-		s.tx = nil
-	}
-	// Count the transaction closed (idempotent: a no-op when a prior COMMIT/
-	// ROLLBACK/RESET/GOODBYE already counted it). This keeps the open-transaction
-	// gauge balanced when abortTx is the path that ends the transaction (a FAILED
-	// reclaim or a connection teardown that found the transaction still open).
-	s.txClosed()
-	s.txActive = false
 }
 
 // Close tears the session down on connection teardown: it drains any open cursor
@@ -918,10 +1065,10 @@ func (s *Session) abortTx() {
 // goes through [Session.abortTx] directly and is an in-session state change, not
 // a disconnect, so it is not counted abandoned.
 func (s *Session) Close() {
+	defer s.abortTx() // also when the metrics backend of the host panics
 	if s.tx != nil {
 		incCounter(metricTxAbandoned)
 	}
-	s.abortTx()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -932,6 +1079,17 @@ func (s *Session) handleHello(m *proto.Hello) ([]any, error) {
 	if s.state != StateNegotiation {
 		return s.failTransition(&proto.Hello{})
 	}
+
+	// What the client says of the connection, whoever logs in on it.
+	filter, err := notificationFilterOf(s.boltVersion, m.Extra, notificationFilter{})
+	if err != nil {
+		refused := s.failWith("Neo.ClientError.Request.Invalid", err.Error())
+		s.state = StateDefunct // as after a failed login: HELLO is not repeated
+		return refused, nil
+	}
+	s.connFilter = filter
+	routing, _ := m.Extra["routing"].(map[string]packstream.Value)
+	s.routingAddr = clientAddr(routing)
 
 	// Bolt >= 5.1 split authentication out of HELLO into a dedicated LOGON
 	// message: a 5.1+ driver sends a credential-less HELLO carrying only driver
@@ -956,6 +1114,7 @@ func (s *Session) handleHello(m *proto.Hello) ([]any, error) {
 	scheme, _ := extractString(m.Extra, "scheme")
 	principal, _ := extractString(m.Extra, "principal")
 	credentials, _ := extractString(m.Extra, "credentials")
+	m.Extra = nil // not kept while a slow handler runs: nobody is logged in yet
 
 	id, err := s.auth.Authenticate(scheme, principal, credentials)
 	if err != nil {
@@ -969,7 +1128,7 @@ func (s *Session) handleHello(m *proto.Hello) ([]any, error) {
 		// any BEGIN, so no transaction or cursor can be open here; a raw state
 		// set is correct (no enterFailed reclaim is needed). (task #1345)
 		s.state = StateDefunct
-		s.log.Error("bolt: authentication failed", slog.String("session", s.id), slog.String("err", err.Error()))
+		s.events.write(recordAuth, slog.LevelError, "bolt: authentication failed", err, slog.String("session", s.id))
 		return []any{&proto.Failure{Code: authErrorCode(err), Message: s.sanitiseErr(err)}}, nil
 	}
 	s.identity = id
@@ -988,10 +1147,10 @@ func (s *Session) handleHello(m *proto.Hello) ([]any, error) {
 // HELLO, identical for the inline-auth (<= 5.0) and deferred-auth (>= 5.1) paths.
 func (s *Session) helloSuccessMetadata() map[string]packstream.Value {
 	return map[string]packstream.Value{
-		"server":        serverAgent,
+		"server":        s.agent,
 		"connection_id": s.id,
 		"hints":         map[string]packstream.Value{},
-		"bolt_agent":    map[string]packstream.Value{"product": serverAgent},
+		"bolt_agent":    map[string]packstream.Value{"product": serverProduct},
 	}
 }
 
@@ -1007,6 +1166,7 @@ func (s *Session) handleLogon(m *proto.Logon) ([]any, error) {
 	scheme, _ := extractString(m.Auth, "scheme")
 	principal, _ := extractString(m.Auth, "principal")
 	credentials, _ := extractString(m.Auth, "credentials")
+	m.Auth = nil // as in handleHello
 
 	id, err := s.auth.Authenticate(scheme, principal, credentials)
 	if err != nil {
@@ -1020,7 +1180,7 @@ func (s *Session) handleLogon(m *proto.Logon) ([]any, error) {
 		s.identity = Identity{}
 		s.authenticated = false
 		s.state = StateDefunct
-		s.log.Error("bolt: authentication failed", slog.String("session", s.id), slog.String("err", err.Error()))
+		s.events.write(recordAuth, slog.LevelError, "bolt: authentication failed", err, slog.String("session", s.id))
 		return []any{&proto.Failure{Code: authErrorCode(err), Message: s.sanitiseErr(err)}}, nil
 	}
 	s.identity = id
@@ -1050,10 +1210,10 @@ func (s *Session) handleLogoff() ([]any, error) {
 		s.identity = Identity{}
 		s.authenticated = false
 		s.state = StateDefunct
-		return []any{&proto.Failure{
+		return []any{s.failure(&proto.Failure{
 			Code:    "Neo.ClientError.Request.Invalid",
 			Message: fmt.Sprintf("illegal message %T in state %s", m, origin),
-		}}, nil
+		})}, nil
 	}
 	next, err := Transition(s.state, m, true)
 	if err != nil {
@@ -1071,6 +1231,26 @@ func (s *Session) handleReset() ([]any, error) {
 	// RESET is valid from any non-DEFUNCT state.
 	if s.state == StateDefunct {
 		return s.failTransition(&proto.Reset{})
+	}
+
+	// RESET before the connection has reached READY — before HELLO
+	// (NEGOTIATION) or before LOGON (AUTHENTICATION, after a credential-less
+	// HELLO or a LOGOFF) — is refused: bolt/message.adoc, "Request message
+	// RESET", §Server response FAILURE: "If RESET message is received before
+	// the server enters a READY state, it should trigger a FAILURE followed by
+	// immediate closure of the connection." No transaction or cursor can be
+	// open in either state, and the connection is not authenticated there, so
+	// DEFUNCT is set directly; the serve loop writes the FAILURE and closes
+	// (the pattern of handleLogoff). (rmp #3713)
+	if s.state == StateNegotiation || s.state == StateAuthentication {
+		origin := s.state
+		s.identity = Identity{}
+		s.authenticated = false
+		s.state = StateDefunct
+		return []any{&proto.Failure{
+			Code:    "Neo.ClientError.Request.Invalid",
+			Message: fmt.Sprintf("illegal message %T in state %s", &proto.Reset{}, origin),
+		}}, nil
 	}
 
 	// A RESET before the pending termination FAILURE was delivered discards it:
@@ -1091,8 +1271,8 @@ func (s *Session) handleReset() ([]any, error) {
 	s.txActive = false
 
 	// RESET must never grant access that authentication has not. A connection
-	// that has not completed a successful HELLO/LOGON (RESET sent as the first
-	// message, or RESET after LOGOFF or a failed re-auth) returns to NEGOTIATION
+	// that has not completed a successful HELLO/LOGON and still reaches here —
+	// one that entered FAILED before authenticating — returns to NEGOTIATION
 	// — it awaits a successful HELLO and does NOT reach READY. Only an
 	// authenticated connection clears, via the state machine, to READY. This
 	// closes the pre-auth RESET authentication-bypass. (task #1345)
@@ -1128,12 +1308,15 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	// HELLO/LOGON (or was de-authorized by LOGOFF) must never execute a query,
 	// even if it has somehow reached a READY/TX_READY state. This is the
 	// defence-in-depth complement to the state-machine and RESET fixes for the
-	// pre-auth bypass (task #1345). failTransition moves the session to FAILED
-	// and emits a FAILURE, so the client is told the message was rejected.
+	// pre-auth bypass (task #1345). failTransition answers FAILURE and closes
+	// the connection, so the client is told the message was rejected.
 	if !s.authenticated {
 		return s.failTransition(m)
 	}
-	if s.state != StateReady && s.state != StateTxReady {
+	// RUN in TX_STREAMING opens a further stream of the transaction
+	// (bolt/server-state.adoc §TX_STREAMING; rmp #3709 DECISION 6625, rmp
+	// #3716). In STREAMING (autocommit) it stays a protocol error.
+	if s.state != StateReady && s.state != StateTxReady && s.state != StateTxStreaming {
 		return s.failTransition(m)
 	}
 
@@ -1141,7 +1324,8 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	// already prevents two auto-commit RUNs from co-existing (a
 	// second RUN is illegal in StateStreaming), but inside an
 	// explicit transaction every RUN appends a cursor to tx.results
-	// that is not closed until COMMIT/ROLLBACK. Without the cap a
+	// that is not closed until COMMIT/ROLLBACK — streams left open by a RUN
+	// in TX_STREAMING included. Without the cap a
 	// long-running transaction can accumulate an unbounded number
 	// of cursors, each holding operator state.
 	if n := s.inFlightCount(); n >= s.maxInFlight {
@@ -1155,27 +1339,16 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 		}}, nil
 	}
 
-	// Log any incoming bookmarks for observability; single-host server ignores
-	// them for causal consistency but they should not be silently dropped.
-	if bms := ExtractBookmarks(m.Extra); len(bms) > 0 {
-		s.log.Debug("bolt: RUN bookmarks received",
-			slog.String("session", s.id),
-			slog.Any("bookmarks", bms))
-	}
-
-	// Extract optional statement timeout from extra metadata and apply the
-	// server-side cap (maxStmtTimeout). When the client supplies no timeout
-	// but maxStmtTimeout is set, the cap is applied unconditionally.
-	if v, ok := m.Extra["timeout"]; ok {
-		if ms, ok := v.(int64); ok {
-			// Convert overflow-safely (#1484); a non-positive or overflowing
-			// per-statement timeout is ignored rather than wrapping to a
-			// non-positive duration.
-			if d, ok := clientMillisToDuration(ms); ok {
-				s.stmtTimeout = d
-			}
+	if !s.txActive {
+		if refused := s.checkBookmarks(m.Extra); refused != nil {
+			return refused, nil
 		}
 	}
+
+	// The client's timeout for this autocommit statement ([runClientTimeout]):
+	// it applies to this RUN only, and the server-side cap (maxStmtTimeout)
+	// clamps it. When the client supplies no timeout but maxStmtTimeout is set,
+	// the cap is applied unconditionally.
 	// Resolve the effective wall-clock bound for this autocommit statement. A
 	// client-supplied timeout wins; otherwise the server default applies, which
 	// since rmp #2807 is 0 — no bound. #1828 added that default as a mandatory
@@ -1187,15 +1360,23 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	// The bound here governs only the autocommit RunAny path below (an explicit
 	// transaction carries its own deadline installed at BEGIN and ignores
 	// runCtx).
-	effective := resolveStmtTimeout(s.stmtTimeout, s.defaultStmtTimeout, s.maxStmtTimeout)
+	effective := resolveStmtTimeout(runClientTimeout(m.Extra), s.defaultStmtTimeout, s.maxStmtTimeout)
 
-	// Record the client's database selection for this statement. Inside an
-	// explicit transaction BEGIN already recorded it and RUN carries no `db`
-	// extra, so only an autocommit RUN sets it here (rmp #2172).
+	// The access mode, the notification filter and the database of an autocommit
+	// statement. Inside an explicit transaction BEGIN already recorded them, and
+	// what a RUN says of them counts for nothing (rmp #2172, #4161).
+	readOnly := false
 	if !s.txActive {
-		if impersonationRequested(m.Extra) {
-			return s.failUnsupportedImpersonation(), nil
+		mode, err := accessModeOf(m.Extra)
+		if err != nil {
+			return s.failWith("Neo.ClientError.Request.Invalid", err.Error()), nil
 		}
+		readOnly = mode == boltAccessModeRead
+		filter, err := notificationFilterOf(s.boltVersion, m.Extra, s.connFilter)
+		if err != nil {
+			return s.failWith("Neo.ClientError.Request.Invalid", err.Error()), nil
+		}
+		s.filter = filter
 		if impersonationRequested(m.Extra) {
 			return s.failUnsupportedImpersonation(), nil
 		}
@@ -1204,11 +1385,11 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 
 	// Build execution context with optional deadline. The cancel is NOT deferred
 	// here: the deadline must remain armed through the subsequent PULL/DISCARD
-	// drain (an autocommit write or DDL commits during the drain, not on RUN), so
-	// it is stored on the session and fired by drainResult when the cursor
-	// closes. Cancelling at handleRun return — as a defer would — kills the
-	// context before a deferred-commit statement can complete, surfacing a
-	// spurious "context canceled" on PULL (#1828 follow-up).
+	// drain, because a streamed read runs there, so it is stored on the session and
+	// fired by drainResult when the cursor closes. Cancelling at handleRun return —
+	// as a defer would — ends the read early, surfacing a spurious "context
+	// canceled" on PULL (#1828 follow-up). An autocommit write has ended by the
+	// time its RUN is answered (stored.go).
 	runCtx := ctx
 	var cancel context.CancelFunc
 	if effective > 0 {
@@ -1224,11 +1405,27 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	// goroutine, so there is no aliasing or concurrency hazard. The explicit
 	// conversion fails to compile (flagging the maintainer) if Value ever stops
 	// being an alias.
+	// The parameters stay charged to the inbound budget until the result ends.
+	charge := runCharge(m)
+	if !s.inbound.TryReserve(charge) {
+		if cancel != nil {
+			cancel()
+		}
+		f := inboundFailure(s.inbound, charge)
+		return s.failWith(f.Code, f.Message), nil
+	}
+	defer func() { s.inbound.Release(charge) }() // 0 once the open result has it
+	if isShowDefaultDatabase(m.Query) {
+		m.Query, m.Parameters = showDefaultDatabaseQuery, s.showDefaultDatabaseParams()
+	}
 	params := map[string]any(m.Parameters)
 	// Temporal parameters arrive as PackStream Structs, which BindParams does not
 	// know; convert them to expr temporals first (rmp #2200). In place, for the
 	// same ownership reasons as above.
 	decodeTemporalParams(m.Parameters)
+	// The engine converts the parameters; nothing here may keep the original
+	// reachable while the statement runs.
+	m.Parameters = nil
 
 	var (
 		result   *cypher.Result
@@ -1253,7 +1450,13 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 		// statement's snapshot and operator tree open across PULL round trips and
 		// produces rows as they are pulled, so a large result is never held in
 		// memory whole. A writing statement is materialised as before.
-		result, runErr = s.csess.RunAnyStreamed(runCtx, m.Query, params)
+		// In access mode "r" a statement that writes is refused before it runs
+		// (rmp #4161).
+		if readOnly {
+			result, runErr = s.csess.RunAnyReadStreamed(runCtx, m.Query, params)
+		} else {
+			result, runErr = s.csess.RunAnyStreamed(runCtx, m.Query, params)
+		}
 		if runErr == nil {
 			// Encode nodes and relationships straight from the statement's
 			// snapshot instead of boxing them per row (rmp #1825); every row is
@@ -1261,6 +1464,24 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 			// It reports whether the Result is streamed, which decides whether
 			// MaxTxIdleTime bounds it (design decision D4).
 			streamed = result.ReadEntitiesDirectly()
+		}
+	}
+
+	// A statement a RESET interrupted mid-pipeline carries the cancellation in
+	// its Result, which would surface only at the PULL the RESET makes IGNORED;
+	// it answers FAILURE here instead (rmp #3718).
+	if runErr == nil {
+		if err := s.interruptedRun(result); err != nil {
+			_ = result.Close() // the statement was stopped; nothing will be pulled
+			result, runErr = nil, err
+		}
+	}
+	// So does an autocommit write that failed: it has ended, and nothing of it is stored but the
+	// batches that its error names. The SUCCESS of its RUN therefore says that it is stored (stored.go).
+	if runErr == nil && s.autocommitStmt && !streamed {
+		if err := result.Err(); err != nil && cypher.QueryHasWritingClause(m.Query) {
+			_ = result.Close() // nothing will be pulled
+			result, runErr = nil, err
 		}
 	}
 
@@ -1284,30 +1505,46 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 		if cancel != nil {
 			cancel() // statement failed; no PULL will follow, release the deadline
 		}
-		s.log.Error("bolt: query execution failed", slog.String("session", s.id), slog.String("err", runErr.Error()))
-		return []any{&proto.Failure{
-			Code:    FailureCode(runErr),
-			Message: s.sanitiseErr(runErr),
-		}}, nil
+		s.events.write(recordStatement, slog.LevelError, "bolt: query execution failed", runErr, slog.String("session", s.id))
+		return []any{s.errFailure(runErr)}, nil
 	}
 
+	// Inside an explicit transaction a stream still open from an earlier RUN is
+	// parked, and the new one gets the transaction's next qid (rmp #3716).
+	if s.txActive {
+		if s.result != nil {
+			s.parkActive()
+		}
+		s.resultQID = s.nextQID
+		s.latestQID = s.nextQID
+		s.nextQID++
+	}
 	s.result = result
+	s.resultCharge, charge = charge, 0
 	s.resultStreamed = streamed
 	s.columns = result.Columns()
+	s.hadRows = false
+	// A statement with counters is a write, or a schema change, and has ended.
+	s.stored = s.autocommitStmt && result.Counters() != nil
 	// Hand the deadline's cancel to the session so it stays armed across the
 	// PULL/DISCARD drain and is fired by drainResult when the cursor closes.
 	s.resultCancel = cancel
 
-	return []any{&proto.Success{
-		Metadata: map[string]packstream.Value{
-			"fields": stringsToValues(s.columns),
-			"qid":    int64(-1),
-			// The driver reads `db` from the RUN SUCCESS to pin the connection's
-			// home database, and from the terminal PULL/DISCARD SUCCESS to build
-			// ResultSummary.Database(). Both are sent (rmp #2172).
-			"db": s.databaseName(),
-		},
-	}}, nil
+	meta := map[string]packstream.Value{
+		"fields": stringsToValues(s.columns),
+		// The driver reads `db` from the RUN SUCCESS to pin the connection's
+		// home database, and from the terminal PULL/DISCARD SUCCESS to build
+		// ResultSummary.Database(). Both are sent (rmp #2172).
+		"db": s.databaseName(),
+	}
+	// qid is the server-assigned statement id of an explicit transaction
+	// (bolt/message.adoc RUN §SUCCESS). An autocommit RUN omits it, as Neo4j
+	// does (AbstractMetadataAwareResponseHandler#onStatementPrepared): -1 is a
+	// PULL/DISCARD argument, not an id (rmp #3709 FINDING 6633).
+	if s.txActive {
+		meta["qid"] = s.resultQID
+	}
+	return []any{&proto.Success{Metadata: meta}}, nil
 }
 
 // pull loop has context cancellation, cursor error, has_more peek, and state transition branches; complexity is irreducible.
@@ -1315,10 +1552,10 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 	if s.state != StateStreaming && s.state != StateTxStreaming {
 		return s.failTransition(m)
 	}
-	// The single open stream always has qid -1 (RUN reports qid=-1, and a new RUN
-	// is rejected while streaming). An explicit qid >= 0 names a stream that does
-	// not exist and must FAIL rather than be served against the current one (#1783).
-	if m.QID >= 0 {
+	// qid -1 names the latest stream; any other qid the stream RUN assigned it
+	// (rmp #3716). A qid naming no open stream must FAIL rather than be served
+	// against another one (#1783).
+	if !s.selectStream(m.QID) {
 		return s.failWith("Neo.ClientError.Request.Invalid",
 			fmt.Sprintf("no such query: qid %d", m.QID)), nil
 	}
@@ -1353,8 +1590,8 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 	// Streaming per row adds no write amplification — the buffered path also
 	// issued one chunked write per RECORD after the handler returned; only the
 	// timing changes — and the blocking write is the backpressure that keeps a
-	// slow reader from forcing the whole page into memory. A sink error is
-	// terminal: the wire may hold a partial chunk.
+	// slow reader from forcing the whole page into memory. See failRecord for
+	// what a sink error means.
 	emit := func(row []packstream.Value) error {
 		if streaming {
 			streamRec.Data = row
@@ -1380,21 +1617,19 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		row := *s.peeked
 		s.peeked = nil
 		if err := emit(row); err != nil {
-			return s.abortStream(err)
+			return s.failRecord(err)
 		}
 		fetched++
 	}
 
 	for n <= 0 || fetched < n {
-		if ctx.Err() != nil {
+		// The rows of a write that is committed are in memory; only a RESET of the client
+		// itself stops them (stored.go).
+		if ctx.Err() != nil && (!s.stored || s.interrupt.pending.Load() > 0) {
 			// enterFailed drains the cursor and rolls back any open explicit
 			// transaction (TX_STREAMING), releasing the writer serialisation (#1312).
 			s.enterFailed()
-			//nolint:nilerr // the cancellation is reported to the peer as a RequestInterrupted FAILURE inside the returned responses slice, which serve.go:1354 writes to the wire; handlePull's error return is reserved for internal failures (serve.go:1321)
-			return []any{&proto.Failure{
-				Code:    "Neo.TransientError.General.RequestInterrupted",
-				Message: ctx.Err().Error(),
-			}}, nil
+			return []any{s.failure(&proto.Failure{Code: codeRequestInterrupted, Message: ctx.Err().Error()})}, nil
 		}
 		if !s.result.Next() {
 			break
@@ -1404,13 +1639,19 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// directly and never builds the per-row map that Record() would. row is
 		// the reused streaming buffer or a fresh slice (#1520, see newRow).
 		row := newRow()
+		var fillErr error
 		if streaming {
 			// The sink consumes each row synchronously and retains nothing, so
 			// an all-scalar row is stored raw and encoded via the typed writers,
 			// skipping the per-cell any re-box (#1838; see fillRowRawScalar).
-			fillRowRawScalar(row, s.result, s.boltVersion.Major)
+			fillErr = fillRowRawScalar(row, s.result, s.boltVersion.Major)
 		} else {
-			fillPackRow(row, s.result, s.boltVersion.Major)
+			fillErr = fillPackRow(row, s.result, s.boltVersion.Major)
+		}
+		if fillErr != nil {
+			// An entity's properties could not be read (rmp #3471): the row is
+			// incomplete, so it is not sent and the stream ends with FAILURE.
+			return s.streamFailure(fillErr), nil
 		}
 		// The row's entities were read after Next validated the snapshot;
 		// validate again before the row leaves (rmp #1825). A failure ends the
@@ -1419,7 +1660,7 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 			break
 		}
 		if err := emit(row); err != nil {
-			return s.abortStream(err)
+			return s.failRecord(err)
 		}
 		fetched++
 	}
@@ -1428,11 +1669,8 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// enterFailed drains the cursor and rolls back any open explicit
 		// transaction (TX_STREAMING), releasing the writer serialisation (#1312).
 		s.enterFailed()
-		s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
-		return []any{&proto.Failure{
-			Code:    FailureCode(err),
-			Message: s.sanitiseErr(err),
-		}}, nil
+		s.events.write(recordStream, slog.LevelError, "bolt: result stream error", err, slog.String("session", s.id))
+		return []any{s.errFailure(err)}, nil
 	}
 
 	// Peek ahead to determine has_more: attempt to read one more row from the
@@ -1444,7 +1682,9 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// early-termination (fetched < n) are always exhausted.
 		if s.result.Next() {
 			row := make([]packstream.Value, len(s.columns))
-			fillPackRow(row, s.result, s.boltVersion.Major)
+			if err := fillPackRow(row, s.result, s.boltVersion.Major); err != nil {
+				return s.streamFailure(err), nil
+			}
 			if s.result.CheckRow() == nil {
 				s.peeked = &row
 				hasMore = true
@@ -1455,22 +1695,23 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// stream with FAILURE, not with a SUCCESS that says nothing remains.
 		if err := s.result.Err(); err != nil {
 			s.enterFailed()
-			s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
-			return []any{&proto.Failure{
-				Code:    FailureCode(err),
-				Message: s.sanitiseErr(err),
-			}}, nil
+			s.events.write(recordStream, slog.LevelError, "bolt: result stream error", err, slog.String("session", s.id))
+			return []any{s.errFailure(err)}, nil
 		}
 	}
+
+	s.hadRows = s.hadRows || fetched > 0
 
 	// Capture any plan-time notifications (e.g. a Cartesian-product warning,
 	// #1483) before draining the cursor; they are reported in the terminal PULL
 	// SUCCESS metadata, as Neo4j does.
-	var notifications []packstream.Value
+	meta := map[string]packstream.Value{
+		"has_more": hasMore,
+	}
 	var stats map[string]packstream.Value
 	var planMeta, profileMeta map[string]packstream.Value
 	if !hasMore && s.result != nil {
-		notifications = notificationsToValues(s.result.Notifications())
+		s.notificationMeta(meta)
 		// Capture the write statistics BEFORE drainResult nils the cursor (#2190).
 		// This is the SUCCESS the driver turns into the ResultSummary, so it is the
 		// only place the counters can reach the client.
@@ -1487,15 +1728,13 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 	if transErr != nil {
 		return s.failTransition(m)
 	}
+	next = s.afterStreamEnd(next)
 	if !hasMore {
 		s.drainResult() // close and nil the cursor
 		s.peeked = nil
 	}
 	s.state = next
 
-	meta := map[string]packstream.Value{
-		"has_more": hasMore,
-	}
 	if !hasMore {
 		// The bookmark is minted HERE for an autocommit statement, and OMITTED
 		// inside an explicit transaction (rmp #2563).
@@ -1513,16 +1752,13 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// is written — csess.RunAny commits internally — so a token minted here
 		// names work that is durable, not work in flight.
 		if s.autocommitStmt {
-			s.bookmark = NextBookmark()
+			s.bookmark = s.nextBookmark()
 			meta["bookmark"] = s.bookmark
 		}
 		// This is the SUCCESS the driver turns into the ResultSummary, so `db`
 		// must be here or ResultSummary.Database() hands back a nil
 		// DatabaseInfo and summary.Database().Name() panics (rmp #2172).
 		meta["db"] = s.databaseName()
-		if len(notifications) > 0 {
-			meta["notifications"] = notifications
-		}
 		// Omit stats entirely when the statement changed nothing, as Neo4j does: the
 		// driver's successStats returns nil for an empty map, so a read-only query's
 		// SUCCESS is unchanged by #2190.
@@ -1547,8 +1783,9 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 	if s.state != StateStreaming && s.state != StateTxStreaming {
 		return s.failTransition(m)
 	}
-	// As in handlePull: an explicit qid >= 0 names a non-existent stream (#1783).
-	if m.QID >= 0 {
+	// As in handlePull: qid -1 names the latest stream, any other qid the
+	// stream RUN assigned it; a qid naming no open stream fails (#1783, #3716).
+	if !s.selectStream(m.QID) {
 		return s.failWith("Neo.ClientError.Request.Invalid",
 			fmt.Sprintf("no such query: qid %d", m.QID)), nil
 	}
@@ -1561,10 +1798,7 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 		if stmtErr := s.result.Err(); stmtErr != nil {
 			s.drainResult()
 			s.enterFailed()
-			return []any{&proto.Failure{
-				Code:    FailureCode(stmtErr),
-				Message: s.sanitiseErr(stmtErr),
-			}}, nil
+			return []any{s.errFailure(stmtErr)}, nil
 		}
 	}
 
@@ -1588,11 +1822,8 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 	}
 	if err := s.result.Err(); err != nil {
 		s.enterFailed()
-		s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
-		return []any{&proto.Failure{
-			Code:    FailureCode(err),
-			Message: s.sanitiseErr(err),
-		}}, nil
+		s.events.write(recordStream, slog.LevelError, "bolt: result stream error", err, slog.String("session", s.id))
+		return []any{s.errFailure(err)}, nil
 	}
 
 	// Peek ahead to determine has_more only when we stopped at the n limit
@@ -1602,7 +1833,9 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 	if n > 0 && discarded == n {
 		if s.result.Next() {
 			row := make([]packstream.Value, len(s.columns))
-			fillPackRow(row, s.result, s.boltVersion.Major)
+			if err := fillPackRow(row, s.result, s.boltVersion.Major); err != nil {
+				return s.streamFailure(err), nil
+			}
 			if s.result.CheckRow() == nil {
 				s.peeked = &row
 				hasMore = true
@@ -1611,24 +1844,29 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 		// As in handlePull: an error met by the peek ends the stream with FAILURE.
 		if err := s.result.Err(); err != nil {
 			s.enterFailed()
-			s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
-			return []any{&proto.Failure{
-				Code:    FailureCode(err),
-				Message: s.sanitiseErr(err),
-			}}, nil
+			s.events.write(recordStream, slog.LevelError, "bolt: result stream error", err, slog.String("session", s.id))
+			return []any{s.errFailure(err)}, nil
 		}
 	}
+
+	s.hadRows = s.hadRows || discarded > 0
 
 	next, transErr := StreamingTransition(s.state, hasMore)
 	if transErr != nil {
 		return s.failTransition(m)
 	}
+	next = s.afterStreamEnd(next)
+	meta := map[string]packstream.Value{"has_more": hasMore}
 	// Capture the write statistics BEFORE drainResult nils the cursor (#2190). A
 	// DISCARD still applied the statement's writes — it only discards the ROWS — so its
 	// terminal SUCCESS must report them, exactly as a PULL's does.
 	var stats map[string]packstream.Value
 	var planMeta, profileMeta map[string]packstream.Value
 	if !hasMore && s.result != nil {
+		// A DISCARD before Bolt 5.6 never carried `notifications`.
+		if statusesSupported(s.boltVersion) {
+			s.notificationMeta(meta)
+		}
 		stats = resultStats(s.result.Counters())
 		// A DISCARD terminates the stream, so the driver builds its ResultSummary
 		// from this SUCCESS: the captured plan must reach it here too, or a client
@@ -1642,11 +1880,10 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 	}
 	s.state = next
 
-	meta := map[string]packstream.Value{"has_more": hasMore}
 	if !hasMore {
 		// Same contract as the PULL terminal SUCCESS; see the note there (rmp #2563).
 		if s.autocommitStmt {
-			s.bookmark = NextBookmark()
+			s.bookmark = s.nextBookmark()
 			meta["bookmark"] = s.bookmark
 		}
 		// A DISCARD terminates the stream just as a PULL does, and the driver
@@ -1685,11 +1922,8 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 			"nested transactions are not supported"), nil
 	}
 
-	// Log incoming bookmarks for observability.
-	if bms := ExtractBookmarks(m.Extra); len(bms) > 0 {
-		s.log.Debug("bolt: BEGIN bookmarks received",
-			slog.String("session", s.id),
-			slog.Any("bookmarks", bms))
+	if refused := s.checkBookmarks(m.Extra); refused != nil {
+		return refused, nil
 	}
 
 	// Determine the effective transaction timeout. Precedence: the
@@ -1743,18 +1977,15 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 	// Compatibility risk is low by construction: the official drivers send
 	// exactly "r" or "w", so a refusal can only reach a client that is today
 	// receiving write authority it did not ask for.
-	mode := "w"
-	if v, ok := m.Extra["mode"]; ok {
-		modeStr, isStr := v.(string)
-		switch {
-		case isStr && modeStr == boltAccessModeRead:
-			mode = boltAccessModeRead
-		case isStr && modeStr == boltAccessModeWrite:
-			mode = boltAccessModeWrite
-		default:
-			return s.failWith("Neo.ClientError.Request.Invalid", unsupportedAccessModeMessage(v)), nil
-		}
+	mode, err := accessModeOf(m.Extra)
+	if err != nil {
+		return s.failWith("Neo.ClientError.Request.Invalid", err.Error()), nil
 	}
+	filter, err := notificationFilterOf(s.boltVersion, m.Extra, s.connFilter)
+	if err != nil {
+		return s.failWith("Neo.ClientError.Request.Invalid", err.Error()), nil
+	}
+	s.filter = filter
 
 	// Record the client's database selection for the whole transaction: inside an
 	// explicit transaction the driver sends `db` on BEGIN only, never on the
@@ -1779,12 +2010,14 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 		// enterFailed has no transaction to reclaim here; it is used for the single
 		// FAILED-entry invariant (#1312).
 		s.enterFailed()
-		s.log.Error("bolt: begin transaction failed", slog.String("session", s.id), slog.String("err", err.Error()))
+		s.events.write(recordBegin, slog.LevelError, "bolt: begin transaction failed", err, slog.String("session", s.id))
 		return []any{&proto.Failure{
 			Code:    FailureCode(err),
 			Message: s.sanitiseErr(err),
 		}}, nil
 	}
+
+	s.tx = tx // from here on Close ends it, also after a panic of a hook of the host
 
 	// Reserve this principal's open-transaction slot now that the transaction is
 	// genuinely OPEN. The order matters: reserving BEFORE newTx would count BEGINs
@@ -1794,9 +2027,10 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 	// slot is released by txClosed, which every teardown path reaches.
 	if qerr := s.acquireTxQuota(); qerr != nil {
 		_ = tx.Rollback() // best-effort cleanup; error not actionable
+		s.tx = nil
 		incCounter(metricTxQuotaRejected)
-		s.log.Warn("bolt: BEGIN refused; principal is at its open-transaction cap",
-			slog.String("session", s.id), slog.String("err", qerr.Error()))
+		s.events.write(recordTxQuota, slog.LevelWarn, "bolt: BEGIN refused; principal is at its open-transaction cap", qerr,
+			slog.String("session", s.id))
 		// The refusal ENTERS FAILED, like every other BEGIN refusal (rmp #3187,
 		// superseding rmp #2561's READY). A driver pipelines BEGIN, RUN and PULL; a
 		// refusal that left the session in READY let the RUN execute and commit in
@@ -1821,12 +2055,14 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 		// leaked on the (unreachable in practice) illegal-transition path, and give
 		// back the quota slot with it.
 		_ = tx.Rollback() // best-effort cleanup; error not actionable
+		s.tx = nil
 		s.releaseTxQuota()
 		return s.failTransition(m)
 	}
 	s.state = next
 	s.txActive = true
-	s.tx = tx
+	// qids restart at 0 in every transaction (rmp #3716).
+	s.resetTxStreams()
 	// Record the transaction's absolute wall-clock deadline so the serve loop can
 	// reap an idle-but-open transaction at the timeout even if the client keeps
 	// the connection alive with no-op messages (task #1346). A non-positive
@@ -1872,17 +2108,15 @@ func (s *Session) handleCommit() ([]any, error) {
 	// Commit the transaction if one is active.
 	if s.tx != nil {
 		if err := s.tx.Commit(); err != nil {
-			// A failed Commit already released the engine writer serialisation and
-			// finished the engine transaction (cypher.ExplicitTx.Commit defers
-			// release even on error). enterFailed clears the now-finished s.tx; its
-			// abortTx→Rollback is a clean ErrTxFinished no-op, never a double
+			// A failed Commit has already ended the engine transaction: a
+			// commit failure rolls it back, and so does a Commit of a poisoned
+			// transaction (cypher.ExplicitTx.Commit, task 3557). enterFailed
+			// clears the finished s.tx; its abortTx→Rollback is a no-op
+			// (ErrTxFinished, or nil after a poisoned Commit), never a double
 			// rollback (#1312).
 			s.enterFailed()
-			s.log.Error("bolt: commit failed", slog.String("session", s.id), slog.String("err", err.Error()))
-			return []any{&proto.Failure{
-				Code:    FailureCode(err),
-				Message: s.sanitiseErr(err),
-			}}, nil
+			s.events.write(recordCommit, slog.LevelError, "bolt: commit failed", err, slog.String("session", s.id))
+			return []any{s.errFailure(err)}, nil
 		}
 		s.tx = nil
 		// Orderly end: count the transaction closed (the closed side of the
@@ -1896,7 +2130,7 @@ func (s *Session) handleCommit() ([]any, error) {
 	}
 	s.state = next
 	s.txActive = false
-	s.bookmark = NextBookmark()
+	s.bookmark = s.nextBookmark()
 	return []any{&proto.Success{Metadata: map[string]packstream.Value{
 		"bookmark": s.bookmark,
 	}}}, nil
@@ -1930,12 +2164,48 @@ func (s *Session) handleRollback() ([]any, error) {
 	return []any{&proto.Success{Metadata: map[string]packstream.Value{}}}, nil
 }
 
+// handleTelemetry answers TELEMETRY on a Bolt 5.4+ connection
+// (bolt/message.adoc, "Request message TELEMETRY"). It is legal only in READY,
+// where a valid api value answers SUCCESS {} and leaves the state unchanged.
+// GoGraph records no telemetry: the specification obliges the server to accept
+// the message, not to store it. An api value outside the four the
+// specification defines answers FAILURE and enters FAILED. The message in any
+// other state is a protocol error (FAILURE, then the connection closes) —
+// except FAILED on an authenticated connection, where dispatch answers IGNORED
+// before this handler runs. (rmp #3710, rmp #3717)
+func (s *Session) handleTelemetry(m *proto.Telemetry) ([]any, error) {
+	next, err := Transition(s.state, m, true)
+	if err != nil {
+		return s.failTransition(m)
+	}
+	if m.API < telemetryAPIMin || m.API > telemetryAPIMax {
+		return s.failWith("Neo.ClientError.Request.Invalid",
+			fmt.Sprintf("invalid TELEMETRY api value %d", m.API)), nil
+	}
+	s.state = next
+	return []any{&proto.Success{Metadata: map[string]packstream.Value{}}}, nil
+}
+
+// telemetryAPIMin and telemetryAPIMax bound the TELEMETRY api values the
+// specification defines: 0 managed transaction, 1 explicit transaction,
+// 2 implicit transaction, 3 driver-level execute_query.
+const (
+	telemetryAPIMin = 0
+	telemetryAPIMax = 3
+)
+
 func (s *Session) handleRoute(m *proto.Route) ([]any, error) {
 	// ROUTE is valid only once the session has completed HELLO (and LOGON on
-	// Bolt >= 5.1), i.e. from READY or TX_READY. An unauthenticated client in
-	// StateNegotiation must not elicit any server response beyond the
-	// handshake/auth exchange; ROUTE in StateNegotiation is rejected as an
-	// illegal transition (Neo.ClientError.Request.Invalid via failTransition).
+	// Bolt >= 5.1), and only in READY: bolt/message.adoc, "Request message
+	// ROUTE", allows it "after successful authentication and outside of
+	// transactions", and the state table lists it in READY alone. In TX_READY
+	// or TX_STREAMING it is a protocol error — FAILURE, the transaction rolled
+	// back, the connection closed — as in Neo4j, whose IN_TRANSACTION state has
+	// no RouteStateTransition (rmp #3714, rmp #3709 FINDING 6636). An
+	// unauthenticated client in StateNegotiation must not elicit any server
+	// response beyond the handshake/auth exchange; ROUTE in StateNegotiation is
+	// rejected as an illegal transition (Neo.ClientError.Request.Invalid via
+	// failTransition).
 	//
 	// This is wire-compatible with the official Neo4j Go driver: in routing
 	// mode it completes HELLO (and LOGON for Bolt >= 5.1) before issuing ROUTE.
@@ -1950,16 +2220,42 @@ func (s *Session) handleRoute(m *proto.Route) ([]any, error) {
 	if !s.authenticated {
 		return s.failTransition(m)
 	}
-	if s.state != StateReady && s.state != StateTxReady {
+	if s.state != StateReady {
 		return s.failTransition(m)
 	}
-	rt := RoutingTable(s.localAddr)
-	return []any{&proto.Success{Metadata: rt}}, nil
+	meta := RoutingTable(s.advertisedAddr(m.Routing))
+	if rt, ok := meta["rt"].(map[string]packstream.Value); ok {
+		rt["db"] = s.routedDatabase(m.DB)
+	}
+	return []any{&proto.Success{Metadata: meta}}, nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+// failRecord ends a PULL whose record sink failed. A row that PackStream cannot carry
+// is a statement that failed: FAILURE, and FAILED until RESET; the records before it
+// have been delivered (rmp #4067). A failed write ends the connection
+// ([Session.abortStream]).
+func (s *Session) failRecord(err error) ([]any, error) {
+	var enc *encodeError
+	if errors.As(err, &enc) {
+		return s.streamFailure(enc.err), nil
+	}
+	return s.abortStream(err)
+}
+
+// unencodable answers in the place of a response that PackStream cannot carry: err is
+// the error of the encoder. The request failed, so the session enters FAILED, unless
+// the message was the last one of a session that is over.
+func (s *Session) unencodable(err error) *proto.Failure {
+	s.events.write(recordEncode, slog.LevelError, "bolt: response not encodable", err, slog.String("session", s.id))
+	if s.state != StateDefunct {
+		s.enterFailed()
+	}
+	return s.errFailure(err)
+}
 
 // abortStream handles a record-sink write failure mid-PULL: the client
 // connection can no longer carry a well-formed message (the failed write may
@@ -1976,19 +2272,27 @@ func (s *Session) abortStream(err error) ([]any, error) {
 // drainResult closes and nils the current result cursor if one is open. It
 // also discards any pre-fetched peek row.
 func (s *Session) drainResult() {
+	defer func() { // also when Close panics in the metrics backend of the host
+		charge := s.resultCharge
+		s.resultCharge = 0 // first: the release can panic, and is not repeated
+		defer s.inbound.Release(charge)
+		// Fire the autocommit statement's deadline cancel now that the cursor is
+		// closed (the statement — RUN plus its drain/commit — is complete). Idempotent
+		// and safe when nil (explicit-tx statements install no per-statement cancel).
+		if s.resultCancel != nil {
+			s.resultCancel()
+			s.resultCancel = nil
+		}
+	}()
 	s.peeked = nil
 	if s.result != nil {
 		_ = s.result.Close() // best-effort drain; error is not actionable here
+		if s.tx != nil {
+			s.tx.forget(s.result)
+		}
 		s.result = nil
 		s.resultStreamed = false
 		s.columns = nil
-	}
-	// Fire the autocommit statement's deadline cancel now that the cursor is
-	// closed (the statement — RUN plus its drain/commit — is complete). Idempotent
-	// and safe when nil (explicit-tx statements install no per-statement cancel).
-	if s.resultCancel != nil {
-		s.resultCancel()
-		s.resultCancel = nil
 	}
 }
 
@@ -2015,9 +2319,10 @@ func (s *Session) drainResult() {
 // transition into FAILED is routed through this one helper, so "entering FAILED
 // reclaims any open transaction" is an invariant of the state machine rather
 // than a property of a single call site. The routes are:
-//   - the two failure helpers [Session.failTransition] and [Session.failWith]
-//     (illegal messages, the context-cancellation early return, an unrecognised
-//     message);
+//   - the failure helper [Session.failWith] (the context-cancellation early
+//     return, an unrecognised message, a legal request refused on its own
+//     terms), and [Session.failTransition] on its way to DEFUNCT for a protocol
+//     error;
 //   - the handler-inline FAILED entries (the in-flight cursor cap, a PULL cursor
 //     error or context-cancellation, a failed LOGON re-authentication, a failed
 //     COMMIT);
@@ -2137,28 +2442,73 @@ func (s *Session) transitionTo(next State) {
 	s.state = next
 }
 
-// failTransition moves the session to FAILED (reclaiming any open transaction)
-// and returns a FAILURE response for an illegal state transition. The FAILURE
-// message reports the state the message was illegal IN (captured before the
-// FAILED transition), not the post-transition FAILED state: reporting the
-// originating state is the actionable diagnostic for a client that sent, say, a
-// PULL with no active stream (the message then reads "in state READY", telling
-// the client what it should have sent instead, rather than the uninformative
-// "in state FAILED" the session lands in for every illegal transition alike).
+// failTransition answers a protocol error: a request the state table does not
+// define in the current state. bolt/message.adoc, §"Protocol errors": "Protocol
+// errors are fatal and should immediately transition the server state to
+// DEFUNCT, closing any open connections." It rolls back any open transaction and
+// drains any cursor (through [Session.enterFailed], as on GOODBYE) and enters
+// StateDefunct, which no message leaves; the serve loop writes the returned
+// FAILURE Neo.ClientError.Request.Invalid, flushes it, and closes the
+// connection. Neo4j does the same: IllegalTransitionException is
+// ConnectionTerminating, so StateMachineImpl#process sends FAILURE and
+// AtomicSchedulingConnection#executeJob closes (rmp #3709 DECISION 6626,
+// rmp #3717).
+//
+// A legal request that fails on its own terms — a query error, a bad BEGIN
+// mode, imp_user, the open-transaction quota, an unknown qid, an invalid
+// TELEMETRY api — is not a protocol error: it goes through [Session.failWith]
+// and enters FAILED, which RESET recovers.
+//
+// The FAILURE message reports the state the message was illegal IN (captured
+// before the transition): reporting the originating state is the actionable
+// diagnostic for a client that sent, say, a PULL with no active stream (the
+// message then reads "in state READY").
 func (s *Session) failTransition(msg any) ([]any, error) {
 	origin := s.state
 	s.enterFailed()
-	return []any{&proto.Failure{
+	s.state = StateDefunct
+	return []any{s.failure(&proto.Failure{
 		Code:    "Neo.ClientError.Request.Invalid",
 		Message: fmt.Sprintf("illegal message %T in state %s", msg, origin),
-	}}, nil
+	})}, nil
 }
 
 // failWith moves the session to FAILED (reclaiming any open transaction) and
 // returns a FAILURE response.
 func (s *Session) failWith(code, message string) []any {
 	s.enterFailed()
-	return []any{&proto.Failure{Code: code, Message: message}}
+	return []any{s.failure(&proto.Failure{Code: code, Message: message})}
+}
+
+// refuse returns the answer to a request that was refused before it could be
+// dispatched: too large, no memory for it, or not decodable. What it asked for is
+// not known.
+//
+// On an authenticated connection it is a request that failed: f, and FAILED, so
+// that the requests the driver sent behind it, a PULL behind a RUN, are IGNORED
+// until RESET and an open transaction can only be rolled back (rmp #4051). In
+// FAILED, and ahead of a RESET that jumped the queue, it is IGNORED like any other.
+// Before a login the answer is f, and the serve loop ends the connection when the
+// message was at fault (rmp #4129).
+func (s *Session) refuse(f *proto.Failure) any {
+	if !s.authenticated {
+		return f
+	}
+	if s.interrupt.pending.Load() > 0 {
+		return &proto.Ignored{}
+	}
+	if s.state == StateFailed {
+		if t := s.pendingTermErr; t != nil { // why the transaction ended, told once (#1784)
+			s.pendingTermErr = nil
+			return t
+		}
+		return &proto.Ignored{}
+	}
+	if s.state == StateReady {
+		s.stored = false // as in HandleMessage
+	}
+	s.enterFailed()
+	return s.failure(f)
 }
 
 // authErrorCode maps an auth error to a Neo4j-compatible error code string.
@@ -2184,13 +2534,14 @@ func authErrorCode(err error) string {
 //   - A serialization conflict → the conflict's own message.
 //   - A [cypher.InTransactionsError] → its prefix (failed batch, committed
 //     batches), ": ", and its cause sanitised by these same rules (rmp #3364).
-//   - All other errors → a generic message with a session ID for log correlation.
+//   - All other errors → a generic message with a session ID for log correlation, after
+//     what became of the writes when they are stored, or may be.
 func (s *Session) sanitiseErr(err error) string {
 	if err == nil {
 		return ""
 	}
 	// Auth errors: never reveal the underlying cause to the client.
-	if errors.Is(err, ErrSchemeUnknown) || errors.Is(err, ErrAuthFailed) {
+	if isAuthRefusal(err) {
 		return "Authentication failed."
 	}
 	// Client-fault errors carry diagnostics about the client's own request
@@ -2219,8 +2570,15 @@ func (s *Session) sanitiseErr(err error) string {
 	if errors.As(err, &ite) {
 		return ite.Prefix() + ": " + s.sanitiseErr(ite.Err)
 	}
-	// All other errors (internal engine, storage, unexpected): generic + session ID.
-	return fmt.Sprintf("An internal error occurred. See server logs for details (session: %s).", s.id)
+	// All other errors (internal engine, storage, unexpected): generic + session ID, after
+	// what became of the writes (rmp #4147).
+	fate := ""
+	for _, e := range []error{cypher.ErrCommitted, cypher.ErrCommitUnknown} {
+		if errors.Is(err, e) {
+			fate = e.Error() + ". "
+		}
+	}
+	return fate + fmt.Sprintf("An internal error occurred. See server logs for details (session: %s).", s.id)
 }
 
 // extractString retrieves a string value from a packstream map by key.
@@ -2292,30 +2650,51 @@ func isFastScalar(v any) bool {
 // cell aliases the value owned by the materialised result, which is immutable
 // for the result's lifetime. The buffered and peeked paths, which retain rows,
 // keep calling [exprToPackstream] and never use this helper.
-func fillRowRawScalar(dst []packstream.Value, r *cypher.Result, boltMajor uint8) {
+//
+// The error is [fillPackRow]'s.
+func fillRowRawScalar(dst []packstream.Value, r *cypher.Result, boltMajor uint8) error {
 	for i := range dst {
 		if _, entity := r.EntityAt(i); entity || !isFastScalar(r.ValueAt(i)) {
-			fillPackRow(dst, r, boltMajor)
-			return
+			return fillPackRow(dst, r, boltMajor)
 		}
 	}
 	for i := range dst {
 		dst[i] = r.ValueAt(i)
 	}
+	return nil
 }
 
 // fillPackRow fills dst with the current result row as self-contained
 // packstream values: an entity of a result switched to direct entity reads is
 // encoded straight from the statement's snapshot ([entityToStruct]), every other
 // cell through [exprToPackstream].
-func fillPackRow(dst []packstream.Value, r *cypher.Result, boltMajor uint8) {
+//
+// The error is an entity's storage read failure ([entityToStruct]); dst is
+// then incomplete and must not be sent.
+func fillPackRow(dst []packstream.Value, r *cypher.Result, boltMajor uint8) error {
 	for i := range dst {
 		if e, ok := r.EntityAt(i); ok {
-			dst[i] = entityToStruct(e, boltMajor)
+			st, err := entityToStruct(e, boltMajor)
+			if err != nil {
+				return err
+			}
+			dst[i] = st
 			continue
 		}
 		dst[i] = exprToPackstream(r.ValueAt(i), boltMajor)
 	}
+	return nil
+}
+
+// streamFailure ends a result stream that failed while a row was being read:
+// it fails the session (draining the cursor and rolling back an open explicit
+// transaction, as every other stream failure does), logs err server-side, and
+// returns the FAILURE response, classified by [FailureCode] and with the
+// client-visible message filtered by [Session.sanitiseErr].
+func (s *Session) streamFailure(err error) []any {
+	s.enterFailed()
+	s.events.write(recordStream, slog.LevelError, "bolt: result stream error", err, slog.String("session", s.id))
+	return []any{s.errFailure(err)}
 }
 
 // encodeRecordFast encodes a RECORD message into enc. When every cell is a raw
@@ -2410,8 +2789,9 @@ func exprToPackstream(v any, boltMajor uint8) packstream.Value {
 // structurally under both negotiated versions. Nesting is NOT bounded here:
 // [expr.MaxValueDepth] caps construction at 1000 levels while the wire caps
 // encoding at packstream.maxValueDepth (128), so an over-deep value is refused
-// by [packstream.Encoder.WriteValue] with the typed packstream.ErrNestingTooDeep
-// — a clean per-query error — rather than being silently truncated here.
+// by [packstream.Encoder.WriteValue] with the typed packstream.ErrNestingTooDeep,
+// which ends the stream with FAILURE ([Session.failRecord]), rather than being
+// silently truncated here.
 //
 // dispatch over all expr.Value kinds; complexity is irreducible
 func exprValueToPackstream(v expr.Value, boltMajor uint8) packstream.Value {
@@ -2515,15 +2895,20 @@ func exprValueToPackstream(v expr.Value, boltMajor uint8) packstream.Value {
 // the negotiated Bolt version expects. Bolt v5.0+ uses the UTC convention (the
 // epoch second is the true UTC instant); Bolt v4.4 uses the legacy convention
 // (the seconds field is the wall-clock instant expressed as if UTC). A zone
-// carrying an IANA name (detected the same way as [expr.DateTimeValue.String],
-// i.e. the location name contains "/") is encoded as a named-zone Struct; any
-// other zone (UTC or fixed offset) is encoded as an offset Struct (task #1434).
+// carrying an IANA name ([calendar.ZoneName], the rule of
+// [expr.DateTimeValue.String] and of the store) is encoded as a named-zone
+// Struct; any other zone (UTC or fixed offset) is encoded as an offset Struct
+// (task #1434).
+//
+// The legacy named-zone Struct carries no offset, so it cannot tell the two
+// instants of an hour that the zone repeats apart. That is a limit of the
+// protocol (Bolt structure semantics, "Known Limitations"), which v5 lifts.
 func dateTimeToPackstream(x expr.DateTimeValue, boltMajor uint8) packstream.Value {
 	utcEpochSec := x.T.Unix()
 	nano := int64(x.T.Nanosecond())
 	_, offsetSec := x.T.Zone()
-	locName := x.T.Location().String()
-	named := strings.Contains(locName, "/")
+	locName := calendar.ZoneName(x.T)
+	named := locName != ""
 
 	if boltMajor >= 5 {
 		// UTC mode: the seconds field is the true UTC epoch second.
@@ -2541,7 +2926,7 @@ func dateTimeToPackstream(x expr.DateTimeValue, boltMajor uint8) packstream.Valu
 	return packstream.Struct{Tag: 0x46, Fields: []packstream.Value{localEpochSec, nano, int64(offsetSec)}}
 }
 
-// The two access-mode tokens the Bolt BEGIN `mode` extra accepts. They are named
+// The two access-mode tokens the `mode` extra of a Bolt BEGIN or RUN accepts. They are named
 // rather than spelled inline so the accepted spelling lives in one place; rmp
 // #2564 was reachable partly because the comparison and the default were written
 // as separate literals.
@@ -2550,7 +2935,20 @@ const (
 	boltAccessModeWrite = "w"
 )
 
-// unsupportedAccessModeMessage renders the refusal for a BEGIN whose `mode` extra
+// accessModeOf returns the access mode in the extras of a BEGIN or an autocommit RUN,
+// "w" when there is none, or an error for a value that is neither mode.
+func accessModeOf(extra map[string]packstream.Value) (string, error) {
+	v, ok := extra["mode"]
+	if !ok {
+		return boltAccessModeWrite, nil
+	}
+	if mode, _ := v.(string); mode == boltAccessModeRead || mode == boltAccessModeWrite {
+		return mode, nil
+	}
+	return "", errors.New(unsupportedAccessModeMessage(v))
+}
+
+// unsupportedAccessModeMessage renders the refusal for a BEGIN or RUN whose `mode` extra
 // the server does not recognise.
 //
 // It NAMES the offending value, so a client can fix its own request without
@@ -2559,9 +2957,9 @@ const (
 // The value is the client's own input, so echoing it discloses nothing internal.
 func unsupportedAccessModeMessage(v any) string {
 	if s, ok := v.(string); ok {
-		return fmt.Sprintf("unsupported access mode %q: the BEGIN `mode` extra accepts only %q or %q",
+		return fmt.Sprintf("unsupported access mode %q: the `mode` extra accepts only %q or %q",
 			s, boltAccessModeRead, boltAccessModeWrite)
 	}
-	return fmt.Sprintf("unsupported access mode of type %T: the BEGIN `mode` extra accepts only "+
+	return fmt.Sprintf("unsupported access mode of type %T: the `mode` extra accepts only "+
 		"the strings %q or %q", v, boltAccessModeRead, boltAccessModeWrite)
 }

@@ -259,8 +259,10 @@ func (e *txEntry) loadStatus() (state, query string) {
 //
 // r.mu covers the MEMBERSHIP of the map — which transactions are open — and the
 // id sequence. It is taken on BEGIN (nextID, register), on transaction end
-// (unregister) and by a listing, so at most three times per transaction plus
-// once per operator query.
+// (unregister), by a listing and by an operator's terminate, so at most three
+// times per transaction plus once per operator query or termination. terminate
+// also delivers its signal under it, which is what binds the signal to the
+// transaction it targets: see [txRegistry.terminate].
 //
 // It is NOT taken to refresh a transaction's state or current statement. That
 // happens after every inbound Bolt message while a transaction is open, and
@@ -283,8 +285,14 @@ type txRegistry struct {
 	// which Options.MaxConnections and the per-principal quota bound — and
 	// cleared after every use so it never keeps an ended entry alive.
 	order []*txEntry
-	mu    sync.Mutex
-	seq   uint64
+	// beforeSignalForTest, when non-nil, runs inside [txRegistry.terminate]
+	// after the entry is found and before its signal is delivered. It is the
+	// seam the regression test for rmp #3726 uses to try to end the transaction
+	// at exactly that point. Production code never sets it; a test sets it
+	// before the terminate call that reads it.
+	beforeSignalForTest func()
+	mu                  sync.Mutex
+	seq                 uint64
 }
 
 // newTxRegistry returns an empty registry using clk for start and elapsed times.
@@ -382,12 +390,33 @@ func (r *txRegistry) list() []TransactionInfo {
 // session's own goroutine, because a Session is not safe for concurrent use. The
 // entry is left in place for that goroutine to remove, so a second terminate for
 // the same id is harmless.
+//
+// # Why the signal is delivered under r.mu
+//
+// The signal is a token on the session's one-slot channel, and the session
+// drains that channel in [Session.unregisterTx] AFTER [txRegistry.unregister]
+// returns. Releasing r.mu between the lookup and the send let the transaction
+// end, and the drain run, in that gap; the token then landed after the drain
+// and the message loop rolled back whatever transaction the client had opened
+// next (rmp #3726). Holding r.mu across the send means either this call finds
+// the entry and the token is in the channel before unregister can return — so
+// the drain removes it if the loop has not consumed it against the right
+// transaction — or unregister ran first and nothing is sent.
+//
+// Holding the lock across the callback is safe: [Session.requestTerminate] only
+// calls the transaction's stdlib context.CancelFunc, which runs no caller code
+// synchronously and takes no lock that is ever held while r.mu is acquired, and
+// sends without blocking. The lock is held for that span on an operator-only
+// call.
 func (r *txRegistry) terminate(id string) error {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	e, ok := r.entries[id]
-	r.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrNoSuchTransaction, id)
+	}
+	if h := r.beforeSignalForTest; h != nil {
+		h()
 	}
 	if e.terminate != nil {
 		e.terminate()

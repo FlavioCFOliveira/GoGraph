@@ -14,7 +14,7 @@ v
 step s1e: MATCH (n:Item {name:'x'}) RETURN n.v / 0 AS boom
 ERROR: exec: Project item "boom" eval: eval: ArithmeticError: / by zero
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1dr: <vacuum drain>
 step s1b2: BEGIN
 step s1w2: MATCH (n:Item {name:'x'}) SET n.v = n.v + 10 RETURN n.v AS v
@@ -43,7 +43,7 @@ v
 step s1e: MATCH (n:Item {name:'x'}) RETURN n.v / 0 AS boom
 ERROR: exec: Project item "boom" eval: eval: ArithmeticError: / by zero
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1dr: <vacuum drain>
 step s1b2: BEGIN
 step s1w2: MATCH (n:Item {name:'x'}) SET n.v = n.v + 10 RETURN n.v AS v
@@ -72,7 +72,7 @@ v
 step s1e: MATCH (n:Item {name:'x'}) RETURN n.v / 0 AS boom
 ERROR: exec: Project item "boom" eval: eval: ArithmeticError: / by zero
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1dr: <vacuum drain>
 step s1b2: BEGIN
 step s2r: MATCH (n:Item {name:'x'}) RETURN n.v AS v
@@ -101,7 +101,7 @@ v
 step s1e: MATCH (n:Item {name:'x'}) RETURN n.v / 0 AS boom
 ERROR: exec: Project item "boom" eval: eval: ArithmeticError: / by zero
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1dr: <vacuum drain>
 step s2r: MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
@@ -135,7 +135,7 @@ v
 0
 (1 row)
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1dr: <vacuum drain>
 step s1b2: BEGIN
 step s1w2: MATCH (n:Item {name:'x'}) SET n.v = n.v + 10 RETURN n.v AS v
@@ -164,7 +164,7 @@ v
 step s1e: MATCH (n:Item {name:'x'}) RETURN n.v / 0 AS boom
 ERROR: exec: Project item "boom" eval: eval: ArithmeticError: / by zero
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1dr: <vacuum drain>
 step s1b2: BEGIN
 step s1w2: MATCH (n:Item {name:'x'}) SET n.v = n.v + 10 RETURN n.v AS v
@@ -193,7 +193,7 @@ v
 step s1e: MATCH (n:Item {name:'x'}) RETURN n.v / 0 AS boom
 ERROR: exec: Project item "boom" eval: eval: ArithmeticError: / by zero
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1dr: <vacuum drain>
 step s1b2: BEGIN
 step s1w2: MATCH (n:Item {name:'x'}) SET n.v = n.v + 10 RETURN n.v AS v

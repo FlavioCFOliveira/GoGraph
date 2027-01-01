@@ -51,7 +51,7 @@ func seedFriendGraph(b *testing.B, eng *cypher.Engine, nNodes int) {
 // BenchmarkRelPresenceIsNotNull binds r and reads since ONLY via IS NOT NULL, so
 // the presence fast path applies and no property value is materialised.
 func BenchmarkRelPresenceIsNotNull(b *testing.B) {
-	g := newBenchGraph()
+	g := newBenchGraph(b)
 	eng := cypher.NewEngine(g)
 	seedFriendGraph(b, eng, 2000)
 	const q = "MATCH ()-[r:FRIEND]->() WHERE r.since IS NOT NULL RETURN count(r)"
@@ -75,7 +75,7 @@ func BenchmarkRelPresenceIsNotNull(b *testing.B) {
 // so C1 forces the full EdgeProperties materialisation. It is the value-path
 // baseline against which the presence path's allocation reduction is read.
 func BenchmarkRelValueComparison(b *testing.B) {
-	g := newBenchGraph()
+	g := newBenchGraph(b)
 	eng := cypher.NewEngine(g)
 	seedFriendGraph(b, eng, 2000)
 	const q = "MATCH ()-[r:FRIEND]->() WHERE r.since >= 0 RETURN count(r)"

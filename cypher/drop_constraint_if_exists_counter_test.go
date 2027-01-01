@@ -9,7 +9,7 @@ package cypher_test
 // THE PREMISE DOES NOT REPRODUCE. The two paths are built differently:
 //
 //   - DROP INDEX cannot decide the outcome before the operator runs, because
-//     exec.DropIndexOp absorbs IF EXISTS itself. runDropIndex therefore probes
+//     exec.DropIndexOp absorbs IF EXISTS itself. DROP INDEX therefore probes
 //     the manager separately and hands runDDLOpCounted a recorder that #2818 had
 //     to teach to return nil (dropIndexCounter).
 //   - DROP CONSTRAINT must resolve the NAME to its (kind, label, property) before
@@ -23,24 +23,18 @@ package cypher_test
 // Every counter assertion is cross-checked against the SHOW CONSTRAINTS listing,
 // so it reports what the schema actually LOST rather than agreeing with itself.
 //
-// Both engine flavours run, because runDropConstraint splits in two before
-// dropConstraintLocked: the store-less engine and the WAL-backed one, whose
-// branch additionally appends the durable drop op.
+// Both engine flavours run: the store-less engine and the one on a store.
 //
 // Layer: short.
 
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // showConstraintCount returns how many constraints SHOW CONSTRAINTS lists, so a
@@ -93,10 +87,10 @@ var dropConstraintCounterSteps = []dropConstraintStep{
 }
 
 // TestDropConstraintIfExists_CounterIsAppliedNotAttempted_InMemory drives the
-// store-less branch of runDropConstraint.
+// store-less engine.
 func TestDropConstraintIfExists_CounterIsAppliedNotAttempted_InMemory(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	runDropConstraintSteps(t, cypher.NewEngine(g))
 }
 
@@ -104,18 +98,8 @@ func TestDropConstraintIfExists_CounterIsAppliedNotAttempted_InMemory(t *testing
 // store-backed branch, which additionally appends a durable drop op.
 func TestDropConstraintIfExists_CounterIsAppliedNotAttempted_WALStore(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	w, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = w.Close() })
-	g := lpg.New[string, float64](adjlist.Config{})
-	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	runDropConstraintSteps(t, cypher.NewEngineWithStore(store))
+	_, eng := portIOpenTemp(t, nil)
+	runDropConstraintSteps(t, eng)
 }
 
 // runDropConstraintSteps drives [dropConstraintCounterSteps] against eng,

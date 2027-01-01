@@ -35,6 +35,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -70,7 +71,8 @@ type SortKey struct {
 	// must not borrow storage that the caller recycles per row: no pooled
 	// RowContext map, no pooled lazy node, no partially materialised entity.
 	//
-	// An error is treated as NULL; see [sortKeyValue].
+	// An error ends the statement, whatever becomes of the row: [Sort] and [Top] call
+	// Eval for every row that reaches them, one row and LIMIT 0 included (rmp #3916).
 	Eval func(Row) (expr.Value, error)
 	// ColIdx is the zero-based index of the column within each Row.
 	// Ignored when Eval is non-nil.
@@ -112,12 +114,18 @@ type Sort struct {
 	// ir.LogicalPlan, and the physical operator tree is rebuilt on every execution,
 	// so a re-executed cached query gets a fresh Sort whose buffers start nil.
 	//
-	// keyBuf is NOT charged against budget, which estimates the retained size of
-	// the ROWS only. It is bounded by maxRows all the same: at most one
-	// [expr.Value] per row per key, cleared as soon as the sort completes and
-	// released entirely by [Sort.Close].
+	// keyBuf is NOT charged against maxBytes, which bounds the ROWS only. The values
+	// that evaluators return are charged to the statement ([byteBudget.keyBytes]) until
+	// the sort completes, which clears keyBuf; [Sort.Close] releases it entirely.
 	keyBuf  []expr.Value
 	permBuf []int
+
+	// keysOnArrival makes the operator evaluate the keys of a row when the row arrives, not
+	// once all rows are there: the nodes of the row are then still at hand and are not read
+	// again. The plan sets it only for a statement that reads at one snapshot, whose keys have
+	// the same values at both times; one that writes evaluates them after its writes.
+	keysOnArrival bool
+	arrivedBytes  int64 // charged for keyBuf then
 
 	maxRows int
 	emitIdx int
@@ -211,6 +219,8 @@ func (op *Sort) collectAndSort() error {
 		hint, hinted = h.rowCountHint()
 	}
 
+	early := op.keysOnArrival && !sortseam.KeyDecorationDisabled()
+	op.keyBuf, op.arrivedBytes = op.keyBuf[:0], 0
 	var row Row
 	iter := 0
 	for {
@@ -239,6 +249,9 @@ func (op *Sort) collectAndSort() error {
 			// Presize once, on the first row, so the byte bound can use that
 			// row's estimate (rmp #2733).
 			op.presize(hint)
+			if early {
+				op.keyBuf = slices.Grow(op.keyBuf, cap(op.rows)*len(op.keys))
+			}
 		}
 
 		// The copy is REQUIRED and cannot be elided (rmp #2702): op.rows is
@@ -253,20 +266,48 @@ func (op *Sort) collectAndSort() error {
 		cp := make(Row, len(row))
 		copy(cp, row)
 		op.rows = append(op.rows, cp)
+		if early {
+			if err := op.keysOf(cp); err != nil {
+				clear(op.keyBuf)
+				op.keyBuf = op.keyBuf[:0]
+				return err
+			}
+		}
 	}
 
 	// The control is read ONCE per blocking phase, never per row.
 	if sortseam.KeyDecorationDisabled() {
 		// Legacy arm: evaluate both operands of every comparison. Retained as
 		// the differential test's control and as the profiler's A/B arm; see
-		// [sortseam].
+		// [sortseam]. A comparator cannot return the error of a key, so every
+		// key is evaluated once before.
+		for i, row := range op.rows {
+			if err := checkSortKeys(op.ctx, op.keys, row, i); err != nil {
+				return err
+			}
+		}
 		sort.SliceStable(op.rows, func(i, j int) bool {
 			return op.rowLess(op.rows[i], op.rows[j])
 		})
 		return nil
 	}
-	op.sortDecorated()
-	return nil
+	return op.sortDecorated()
+}
+
+// keysOf evaluates the keys of row, the last of op.rows, into keyBuf, and charges them.
+func (op *Sort) keysOf(row Row) error {
+	at, k := len(op.keyBuf), len(op.keys)
+	op.keyBuf = slices.Grow(op.keyBuf, k)[:at+k]
+	block := op.keyBuf[at:]
+	if err := decorateRow(op.ctx, op.keys, row, len(op.rows)-1, block); err != nil {
+		return err
+	}
+	n := op.budget.keyBytes(op.keys, block)
+	if n == 0 {
+		return nil
+	}
+	op.arrivedBytes += n
+	return op.budget.mem.Grow(n)
 }
 
 // presize reserves op.rows for the child's row-count hint (rmp #2733). Without
@@ -358,12 +399,20 @@ func (op *Sort) presize(hint int) {
 // of once per comparison. That is strictly more defined than the legacy path,
 // under which an unstable key makes sort.SliceStable's comparator inconsistent
 // and the resulting order arbitrary.
-func (op *Sort) sortDecorated() {
+func (op *Sort) sortDecorated() error {
 	n := len(op.rows)
-	if n < 2 {
-		return // nothing to order, and nothing to decorate it with
-	}
 	k := len(op.keys)
+	arrived := n > 0 && len(op.keyBuf) == n*k // [Sort.keysOnArrival]
+	if n < 2 {
+		// Nothing to order, but the keys of a row are evaluated all the same.
+		if n == 0 || arrived {
+			clear(op.keyBuf)
+			op.keyBuf = op.keyBuf[:0]
+			op.budget.mem.Shrink(op.arrivedBytes)
+			return nil
+		}
+		return checkSortKeys(op.ctx, op.keys, op.rows[0], 0)
+	}
 
 	// DECORATE — one evaluation per row per key.
 	kv := op.keyBuf
@@ -372,10 +421,13 @@ func (op *Sort) sortDecorated() {
 	} else {
 		kv = kv[:n*k]
 	}
-	for r, row := range op.rows {
-		base := r * k
-		for j := range op.keys {
-			kv[base+j] = sortKeyValue(op.keys[j], row)
+	op.keyBuf = kv[:0]
+	keyBytes := op.arrivedBytes
+	if !arrived {
+		var err error
+		if keyBytes, err = decorateRows(op.ctx, op.keys, op.rows, kv, &op.budget); err != nil {
+			clear(kv)
+			return err
 		}
 	}
 
@@ -389,9 +441,10 @@ func (op *Sort) sortDecorated() {
 	for i := range perm {
 		perm[i] = i
 	}
-	sort.SliceStable(perm, func(a, b int) bool {
-		return keysLess(op.keys, kv[perm[a]*k:], kv[perm[b]*k:])
-	})
+	if err := sortDecoratedPerm(op.ctx, op.keys, kv, perm); err != nil {
+		clear(kv)
+		return err
+	}
 
 	// UNDECORATE — apply the permutation to the rows.
 	permuteRows(op.rows, perm)
@@ -400,8 +453,98 @@ func (op *Sort) sortDecorated() {
 	// are still being emitted, then keep both buffers' capacity for the next
 	// execution. clear compiles to a memclr, so this is not a per-value loop.
 	clear(kv)
-	op.keyBuf = kv[:0]
+	if keyBytes != 0 {
+		op.budget.mem.Shrink(keyBytes)
+	}
 	op.permBuf = perm[:0]
+	return nil
+}
+
+// sortDecoratedPerm orders perm, the indexes of rows whose keys are the blocks of kv, by
+// those keys, keeping the order of equal rows. A comparison of lists or maps can be long
+// (rmp #3987), so with one among the keys the sort also ends with ctx.
+func sortDecoratedPerm(ctx context.Context, keys []SortKey, kv []expr.Value, perm []int) error {
+	k := len(keys)
+	if !slices.ContainsFunc(kv, expr.IsNested) {
+		sort.SliceStable(perm, func(a, b int) bool {
+			return keysLess(keys, kv[perm[a]*k:], kv[perm[b]*k:])
+		})
+		return nil
+	}
+	w := expr.NewWork(ctx)
+	sort.SliceStable(perm, func(a, b int) bool {
+		x, y := kv[perm[a]*k:], kv[perm[b]*k:]
+		for j := range keys {
+			if w.Stopped(1) {
+				return false
+			}
+			if c := expr.CompareWork(w, x[j], y[j]); c != 0 {
+				return (c < 0) == keys[j].Ascending
+			}
+		}
+		return false
+	})
+	return w.Err()
+}
+
+// decorateRows materialises the keys of rows into kv, which holds len(rows)*len(keys)
+// values: the key j of row r is kv[r*len(keys)+j]. It charges the keys to the statement of
+// budget, and returns what it charged and the first error of a key.
+func decorateRows(ctx context.Context, keys []SortKey, rows []Row, kv []expr.Value, budget *byteBudget) (keyBytes int64, err error) {
+	k := len(keys)
+	for r, row := range rows {
+		block := kv[r*k : (r+1)*k]
+		if err := decorateRow(ctx, keys, row, r, block); err != nil {
+			return keyBytes, err
+		}
+		if n := budget.keyBytes(keys, block); n != 0 {
+			if err := budget.mem.Grow(n); err != nil {
+				return keyBytes, err
+			}
+			keyBytes += n
+		}
+	}
+	return keyBytes, nil
+}
+
+// decorateRow materialises the keys of row, the one at index i of its input, into kv.
+// Every 4096th row checks ctx, and every row with a list or map among its keys, whose
+// comparisons are long.
+func decorateRow(ctx context.Context, keys []SortKey, row Row, i int, kv []expr.Value) error {
+	if i%4096 == 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	for j := range keys {
+		v, err := sortKeyValue(keys[j], row)
+		if err != nil {
+			return err
+		}
+		kv[j] = v
+		if expr.IsNested(v) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkSortKeys evaluates the keys of row, the one at index i of its input, for their
+// errors alone.
+func checkSortKeys(ctx context.Context, keys []SortKey, row Row, i int) error {
+	if i%4096 == 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	for j := range keys {
+		if _, err := sortKeyValue(keys[j], row); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // keysLess compares two DECORATED key blocks under the given key sequence,
@@ -519,12 +662,9 @@ func permuteRows[T any](s []T, perm []int) {
 // negate the comparison result, which naturally puts NULL first.
 func (op *Sort) rowLess(a, b Row) bool {
 	for _, key := range op.keys {
-		av := sortKeyValue(key, a)
-		bv := sortKeyValue(key, b)
-
-		c := expr.Compare(av, bv)
+		c := compareKey(key, a, b)
 		if !key.Ascending {
-			// Reverse: DESC. NULL sort first because Compare returns +1 for
+			// Reverse: DESC. NULL sorts first because Compare returns +1 for
 			// NULL vs non-null; negating gives -1, i.e. NULL < non-null.
 			c = -c
 		}
@@ -540,20 +680,22 @@ func (op *Sort) rowLess(a, b Row) bool {
 	return false // equal
 }
 
+// compareKey compares two rows by key, for the comparators of the control arm. Every
+// key of both rows has been evaluated without an error before ([checkSortKeys]).
+func compareKey(key SortKey, a, b Row) int {
+	av, _ := sortKeyValue(key, a)
+	bv, _ := sortKeyValue(key, b)
+	return expr.Compare(av, bv)
+}
+
 // sortKeyValue extracts the sort key value from a row. When key.Eval is set
-// it calls the evaluator; otherwise it reads row[key.ColIdx]. Evaluation
-// errors are treated as NULL so sort order remains defined under any runtime
-// fault.
-func sortKeyValue(key SortKey, row Row) expr.Value {
+// it calls the evaluator, whose error it returns; otherwise it reads row[key.ColIdx].
+func sortKeyValue(key SortKey, row Row) (expr.Value, error) {
 	if key.Eval != nil {
-		v, err := key.Eval(row)
-		if err != nil {
-			return expr.Null
-		}
-		return v
+		return key.Eval(row)
 	}
 	if key.ColIdx < len(row) {
-		return row[key.ColIdx]
+		return row[key.ColIdx], nil
 	}
-	return expr.Null
+	return expr.Null, nil
 }

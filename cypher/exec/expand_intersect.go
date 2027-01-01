@@ -152,8 +152,7 @@ type ExpandIntersect struct {
 	r2Cur                    uint64
 	r3Lo, r3Hi, r3Pos        uint64
 
-	emitCount int
-	done      bool
+	done bool
 
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
@@ -210,7 +209,6 @@ func (op *ExpandIntersect) Init(ctx context.Context) error {
 	op.done = false
 	op.haveInput, op.haveC, op.haveR2 = false, false, false
 	op.inputRow = nil
-	op.emitCount = 0
 	return nil
 }
 
@@ -257,11 +255,16 @@ func (op *ExpandIntersect) inRange(v int64) (uint64, uint64) {
 
 // Next advances by one row.
 func (op *ExpandIntersect) Next(out *Row) (bool, error) {
+	if op.ctx != nil {
+		if err := op.ctx.Err(); err != nil {
+			return false, err
+		}
+	}
 	if op.done {
 		return false, nil
 	}
-	for {
-		if op.emitCount&4095 == 0 && op.ctx != nil {
+	for tried := 1; ; tried++ {
+		if tried&4095 == 0 && op.ctx != nil {
 			if err := op.ctx.Err(); err != nil {
 				return false, err
 			}
@@ -289,7 +292,6 @@ func (op *ExpandIntersect) Next(out *Row) (bool, error) {
 			continue
 		}
 		op.buildRow(out, op.bID, op.emittedEdgeID(op.r2Cur), op.cID, op.emittedEdgeID(pos), op.aID)
-		op.emitCount++
 		return true, nil
 	}
 }

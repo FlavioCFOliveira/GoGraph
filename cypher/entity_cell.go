@@ -15,15 +15,21 @@ package cypher
 //     from the snapshot, then calls [Result.CheckRow] before it uses the row, so
 //     the per-row box and its maps are never built.
 //
-// A cell is valid only until the next Next: the projection rewrites it.
+// A cell is valid only until the next Next: the projection rewrites it. So no operator that
+// compares, hashes or keeps a row may stand between the projection and the Result; the plan
+// builder gives cells only to a projection for which that holds ([buildPlanEngine], rmp #4098).
 
 import (
+	"context"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // entityCell is one RETURN column's current entity. It implements expr.Value so
@@ -31,6 +37,10 @@ import (
 // [Entity].
 type entityCell struct {
 	g *lpg.ReadView[string, float64]
+	// reads are the node reads of the build, and bound is that an integer in the column
+	// is known to name a node ([nodeReads.bindsNode]).
+	reads *nodeReads
+	bound bool
 	// rel is false for a node.
 	rel bool
 	// id is the node id, or the relationship handle.
@@ -57,7 +67,8 @@ func (c *entityCell) setNode(v expr.Value) expr.Value {
 	if !ok || c.g == nil {
 		return v
 	}
-	if !c.g.AdjList().Mapper().Exists(graph.NodeID(iv)) {
+	// The node must exist at the snapshot (task 3456).
+	if iv < 0 || !c.bound && !c.reads.reader(pagedOf(c.g)).checkNode(uint64(iv)) {
 		return v
 	}
 	c.rel, c.id = false, uint64(iv)
@@ -65,23 +76,36 @@ func (c *entityCell) setNode(v expr.Value) expr.Value {
 }
 
 // setRel points the cell at a relationship resolved by the projection.
+//
+// On the paged engine id is the relationship-record id (D6b): the stored
+// endpoints and the type are read from the record, so the projection's
+// orientation and type recovery is not needed, and resolved reports whether
+// the record exists at the snapshot. A record that does not exist keeps the
+// projection's values and has no properties, as in the eager projection.
 func (c *entityCell) setRel(id, start, end uint64, typ, propSrc, propDst string, resolved bool) *entityCell {
 	c.rel, c.id, c.start, c.end, c.typ = true, id, start, end, typ
 	c.propSrc, c.propDst, c.resolved = propSrc, propDst, resolved
+	if ps := pagedOf(c.g); ps != nil {
+		r := pagedReader(ps)
+		rv, ok, err := r.rel(id, propsNone, nil)
+		if err != nil {
+			_ = r.fail(err) // recorded on the view, which fails the statement
+		}
+		c.resolved = err == nil && ok
+		if c.resolved {
+			c.start, c.end = rv.StartID, rv.EndID
+			if rv.Type != "" {
+				c.typ = rv.Type
+			}
+		}
+	}
 	return c
 }
 
 // box returns the eager value the projection used to emit.
 func (c *entityCell) box() expr.Value {
-	if !c.rel {
-		id := graph.NodeID(c.id)
-		return expr.NodeValue{ID: c.id, Labels: c.g.NodeLabelsByID(id), Properties: nodePropsToExprMap(c.g, id)}
-	}
-	var props expr.MapValue
-	if c.resolved {
-		props = buildEdgeProps(c.g, c.propSrc, c.propDst, c.id, false, nil)
-	}
-	return expr.RelationshipValue{ID: c.id, StartID: c.start, EndID: c.end, Type: c.typ, Properties: props}
+	ps := pagedOf(c.g)
+	return c.pagedBox(ps)
 }
 
 // Kind implements expr.Value.
@@ -93,7 +117,12 @@ func (c *entityCell) Kind() expr.Kind {
 }
 
 // Equal implements expr.Value on entity identity, like the boxed forms.
-func (c *entityCell) Equal(other expr.Value) expr.Value { return c.box().Equal(other) }
+func (c *entityCell) Equal(other expr.Value) expr.Value {
+	if o, ok := other.(*entityCell); ok {
+		other = o.box()
+	}
+	return c.box().Equal(other)
+}
 
 // Hash implements expr.Value, matching the boxed forms.
 func (c *entityCell) Hash() uint64 { return c.id ^ (c.id >> 32) }
@@ -138,11 +167,19 @@ func (e Entity) Type() string { return e.c.typ }
 
 // Labels returns a node's labels, in the order NodeValue.Labels reports them;
 // nil for a relationship.
+//
+// On the paged engine a read failure is recorded on the statement's view,
+// which fails the statement, and nil is returned.
 func (e Entity) Labels() []string {
 	if e.c.rel {
 		return nil
 	}
-	labels := e.c.g.NodeLabelsByID(graph.NodeID(e.c.id))
+	r := e.c.reads.reader(pagedOf(e.c.g))
+	labels, _, err := r.nodeLabels(e.c.id)
+	if err != nil {
+		_ = r.fail(err) // recorded on the view, which fails the statement
+		return nil
+	}
 	for _, l := range labels {
 		e.c.charge(int64(len(l)))
 	}
@@ -153,19 +190,107 @@ func (e Entity) Labels() []string {
 // stored. A relationship may visit a key more than once; the last visit wins,
 // as it does in RelationshipValue.Properties. Convert a value with
 // [PropertyToValue] to obtain what the boxed form holds.
-func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) {
+//
+// The error is a storage read failure of the paged engine (I/O, corruption,
+// cancellation, a revoked snapshot), wrapped; it is also recorded on the
+// statement's view, which fails the statement and forbids its transaction's
+// commit. The properties visited before it are not a complete map. On the
+// old engine Properties never fails.
+func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) error {
 	c := e.c
 	sized := func(key string, v lpg.PropertyValue) {
-		c.charge(int64(len(key)) + estimatePropertySize(v))
+		c.charge(int64(len(key)) + streamedPropertySize(v))
 		visit(key, v)
 	}
+	ps := pagedOf(c.g)
+	if c.rel && !c.resolved {
+		return nil
+	}
+	var err error
+	if c.rel {
+		err = c.visitRel(ps, sized)
+	} else {
+		err = c.visitNode(ps, sized)
+	}
+	if err != nil {
+		ps.PagedReadFailed(err)
+		return storeerr.Map(err)
+	}
+	return nil
+}
+
+// pagedBox is [entityCell.box] on the paged engine: the whole node, or the
+// relationship's record with its properties; an entity absent at the
+// snapshot boxes as the eager projection does.
+func (c *entityCell) pagedBox(ps exec.PagedSource) expr.Value {
 	if !c.rel {
-		c.g.NodePropertiesByIDFunc(graph.NodeID(c.id), sized)
-		return
+		return c.reads.reader(ps).nodeValue(graph.NodeID(c.id))
 	}
-	if c.resolved {
-		forEachRelProperty(c.g, c.propSrc, c.propDst, c.id, sized)
+	if !c.resolved {
+		return expr.RelationshipValue{ID: c.id, StartID: c.start, EndID: c.end, Type: c.typ}
 	}
+	r := pagedReader(ps)
+	rv, ok, err := r.rel(c.id, propsAll, nil)
+	if err != nil {
+		_ = r.fail(err) // recorded on the view, which fails the statement
+	}
+	if err != nil || !ok {
+		return expr.RelationshipValue{ID: c.id, StartID: c.start, EndID: c.end, Type: c.typ}
+	}
+	return rv
+}
+
+// visitRel calls visit with every property of the relationship of the cell at ps's
+// snapshot, with the value as stored. One absent at the snapshot has none.
+func (c *entityCell) visitRel(ps exec.PagedSource, visit func(string, lpg.PropertyValue)) error {
+	ctx := pagedReadContext(ps)
+	pc := ps.PagedKernel().PropertyCursor()
+	defer pc.Close()
+	exists, err := pc.InitRel(ctx, ps.PagedSnapshot(), c.id)
+	if err != nil {
+		return fmt.Errorf("cypher: paged properties of entity %d: %w", c.id, err)
+	}
+	if !exists {
+		return nil
+	}
+	return pagedVisitCursor(ctx, ps.PagedTokens(), pc, c.id, visit)
+}
+
+// visitNode is [entityCell.visitRel] for a node, whose labels are then at hand for
+// [Entity.Labels] ([nodeReads]).
+func (c *entityCell) visitNode(ps exec.PagedSource, visit func(string, lpg.PropertyValue)) error {
+	r := c.reads.reader(ps)
+	pc, k := r.propertyCursor(c.id)
+	defer r.doneWith(pc, k)
+	exists, err := r.nodeProperties(pc, k, c.id)
+	if err != nil || !exists {
+		return err
+	}
+	return pagedVisitCursor(r.ctx, ps.PagedTokens(), pc, c.id, visit)
+}
+
+// pagedVisitCursor visits every property pc is positioned on, resolving each
+// key token to its name; a token without a name is skipped, as the
+// materialisers skip it.
+func pagedVisitCursor(ctx context.Context, ts *record.TokenStore, pc *kernel.PropertyCursor, id uint64, visit func(string, lpg.PropertyValue)) error {
+	for pc.Next() {
+		name, ok, err := ts.Resolve(ctx, record.TokenPropKey, pc.Key())
+		if err != nil {
+			return fmt.Errorf("cypher: resolve property key token %d: %w", pc.Key(), err)
+		}
+		if !ok {
+			continue
+		}
+		pv, err := pc.Value()
+		if err != nil {
+			return fmt.Errorf("cypher: paged property %q of entity %d: %w", name, id, err)
+		}
+		visit(name, pv)
+	}
+	if err := pc.Err(); err != nil {
+		return fmt.Errorf("cypher: paged properties of entity %d: %w", id, err)
+	}
+	return nil
 }
 
 // PropertyToValue converts a stored property value to the Cypher value the
@@ -173,9 +298,9 @@ func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) {
 // RelationshipValue properties hold it.
 func PropertyToValue(v lpg.PropertyValue) expr.Value { return lpgPropToExpr(v) }
 
-// estimatePropertySize is [estimateValueSize] of [lpgPropToExpr](v), computed
-// without converting v.
-func estimatePropertySize(v lpg.PropertyValue) int64 {
+// streamedPropertySize is [streamedValueSize] of [lpgPropToExpr](v), computed without
+// converting v.
+func streamedPropertySize(v lpg.PropertyValue) int64 {
 	switch v.Kind() {
 	case lpg.PropString:
 		if s, ok := v.String(); ok {
@@ -185,25 +310,10 @@ func estimatePropertySize(v lpg.PropertyValue) int64 {
 		if elems, ok := v.List(); ok {
 			total := perValueOverhead
 			for _, el := range elems {
-				total += estimatePropertySize(el)
+				total += streamedPropertySize(el)
 			}
 			return total
 		}
 	}
 	return perValueOverhead
-}
-
-// forEachRelProperty visits the properties of the relationship with handle
-// between stKey and enKey along the routing [buildEdgeProps] applies: the bound
-// edge's own slot when a slot carries its handle, the per-pair store otherwise.
-func forEachRelProperty(g *lpg.ReadView[string, float64], stKey, enKey string, handle uint64, visit func(string, lpg.PropertyValue)) {
-	if handle != 0 {
-		m := g.AdjList().Mapper()
-		srcID, ok1 := m.Lookup(stKey)
-		dstID, ok2 := m.Lookup(enKey)
-		if ok1 && ok2 && edgepropseam.ForEachEdgePropertyByHandle(g, srcID, dstID, handle, visit) {
-			return
-		}
-	}
-	g.ForEachEdgeProperty(stKey, enKey, visit)
 }

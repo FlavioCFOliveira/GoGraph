@@ -12,9 +12,9 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // updateGoldens flips the local golden-write mode used by every test
@@ -54,32 +54,27 @@ const goldenDir = "testdata/shapegen/trivial"
 // trivially diffable. T58.22 will likely fold it into a richer
 // representation; until then this is the contract every golden in
 // testdata/shapegen/trivial obeys.
-func formatAdjacency(g *lpg.Graph[int, int64]) string {
+func formatAdjacency(t fataler, g *lpg.Graph[int, int64]) string {
+	t.Helper()
+	return formatAdjacencyFrom(t, g, 0)
+}
+
+// formatAdjacencyFrom is [formatAdjacency] for a graph whose canonical keys
+// start at first (see [nodeKeys]).
+func formatAdjacencyFrom(t fataler, g *lpg.Graph[int, int64], first int) string {
+	t.Helper()
 	type edge struct {
 		u, v int
 		w    int64
 	}
-	adj := g.AdjList()
-	mapper := adj.Mapper()
-
-	// Collect node values in ascending order.
-	maxID := uint64(adj.MaxNodeID())
-	nodes := make([]int, 0, maxID)
-	for id := uint64(0); id < maxID; id++ {
-		v, ok := mapper.Resolve(graph.NodeID(id))
-		if !ok {
-			continue
-		}
-		nodes = append(nodes, v)
-	}
-	sort.Ints(nodes)
+	nodes := nodeKeys(t, g, first)
 
 	// Collect every edge as (u, v, w), preserving multiplicity in
 	// multigraphs (Neighbours iterates over every parallel entry).
 	var edges []edge
 	hasOutgoing := make(map[int]bool, len(nodes))
 	for _, u := range nodes {
-		for v, w := range adj.Neighbours(u) {
+		for v, w := range mustNeighbours(t, g, u) {
 			edges = append(edges, edge{u: u, v: v, w: w})
 			hasOutgoing[u] = true
 		}
@@ -166,16 +161,17 @@ func TestTrivial_EmptyGraph(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want empty", got)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != 0 {
+	if got := mustOrder(t, g); got != 0 {
 		t.Fatalf("Order = %d, want 0", got)
 	}
-	if got := g.AdjList().Size(); got != 0 {
+	if got := mustSize(t, g); got != 0 {
 		t.Fatalf("Size = %d, want 0", got)
 	}
-	assertGolden(t, "empty.txt", formatAdjacency(g))
+	assertGolden(t, "empty.txt", formatAdjacency(t, g))
 }
 
 func TestTrivial_SingleNode(t *testing.T) {
@@ -189,20 +185,21 @@ func TestTrivial_SingleNode(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want empty", got)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != 1 {
+	if got := mustOrder(t, g); got != 1 {
 		t.Fatalf("Order = %d, want 1", got)
 	}
-	if got := g.AdjList().Size(); got != 0 {
+	if got := mustSize(t, g); got != 0 {
 		t.Fatalf("Size = %d, want 0", got)
 	}
 	// HasEdge(0,0) must be false: SingleNode never inserts a loop.
-	if g.AdjList().HasEdge(0, 0) {
+	if mustHasEdge(t, g, 0, 0) {
 		t.Fatal("HasEdge(0,0) = true, want false")
 	}
-	assertGolden(t, "k1.txt", formatAdjacency(g))
+	assertGolden(t, "k1.txt", formatAdjacency(t, g))
 }
 
 // TestTrivial_SingleEdge enumerates the constructor matrix of
@@ -244,22 +241,23 @@ func TestTrivial_SingleEdge(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want empty", got)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			if got := g.AdjList().Order(); got != c.wantOrder {
+			if got := mustOrder(t, g); got != c.wantOrder {
 				t.Fatalf("Order = %d, want %d", got, c.wantOrder)
 			}
-			if got := g.AdjList().Size(); got != c.wantSize {
+			if got := mustSize(t, g); got != c.wantSize {
 				t.Fatalf("Size = %d, want %d", got, c.wantSize)
 			}
-			if got := g.AdjList().HasEdge(0, 1); got != c.wantHas01 {
+			if got := mustHasEdge(t, g, 0, 1); got != c.wantHas01 {
 				t.Fatalf("HasEdge(0,1) = %v, want %v", got, c.wantHas01)
 			}
-			if got := g.AdjList().HasEdge(1, 0); got != c.wantHas10 {
+			if got := mustHasEdge(t, g, 1, 0); got != c.wantHas10 {
 				t.Fatalf("HasEdge(1,0) = %v, want %v", got, c.wantHas10)
 			}
-			if got := g.AdjList().HasEdge(0, 0); got != c.wantHas00 {
+			if got := mustHasEdge(t, g, 0, 0); got != c.wantHas00 {
 				t.Fatalf("HasEdge(0,0) = %v, want %v", got, c.wantHas00)
 			}
 		})
@@ -274,18 +272,20 @@ func TestTrivial_SingleEdge(t *testing.T) {
 	t.Run("golden_directed_weighted", func(t *testing.T) {
 		t.Parallel()
 		g, err := SingleEdge(true, false).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		assertGolden(t, "k2-directed-weighted.txt", formatAdjacency(g))
+		assertGolden(t, "k2-directed-weighted.txt", formatAdjacency(t, g))
 	})
 	t.Run("golden_self_loop", func(t *testing.T) {
 		t.Parallel()
 		g, err := SingleEdge(false, true).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		assertGolden(t, "k2-self-loop.txt", formatAdjacency(g))
+		assertGolden(t, "k2-self-loop.txt", formatAdjacency(t, g))
 	})
 }
 
@@ -301,25 +301,26 @@ func TestTrivial_ParallelDigon(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want exactly one k:[1,1000] default 2", knobs)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != 2 {
+	if got := mustOrder(t, g); got != 2 {
 		t.Fatalf("Order = %d, want 2", got)
 	}
-	if got := g.AdjList().Size(); got != 3 {
+	if got := mustSize(t, g); got != 3 {
 		t.Fatalf("Size = %d, want 3", got)
 	}
-	if !g.AdjList().HasEdge(0, 1) {
+	if !mustHasEdge(t, g, 0, 1) {
 		t.Fatal("HasEdge(0,1) = false, want true")
 	}
-	if g.AdjList().HasEdge(1, 0) {
+	if mustHasEdge(t, g, 1, 0) {
 		t.Fatal("HasEdge(1,0) = true, want false (directed by definition)")
 	}
 
 	// Count parallel edges out of node 0 to confirm Size accounting.
 	var seen int
-	for v := range g.AdjList().Neighbours(0) {
+	for v := range mustNeighbours(t, g, 0) {
 		if v == 1 {
 			seen++
 		}
@@ -328,7 +329,7 @@ func TestTrivial_ParallelDigon(t *testing.T) {
 		t.Fatalf("parallel edges 0->1 = %d, want 3", seen)
 	}
 
-	assertGolden(t, "parallel-digon-k3.txt", formatAdjacency(g))
+	assertGolden(t, "parallel-digon-k3.txt", formatAdjacency(t, g))
 }
 
 // TestTrivial_ParallelDigon_PanicsOnZero locks in the panic contract
@@ -356,23 +357,24 @@ func TestTrivial_IsolatedOnly(t *testing.T) {
 		t.Fatalf("Knobs = %#v, want exactly one n:[0,1000] default 5", knobs)
 	}
 	g, err := s.Build(defaultCfg)
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != 5 {
+	if got := mustOrder(t, g); got != 5 {
 		t.Fatalf("Order = %d, want 5", got)
 	}
-	if got := g.AdjList().Size(); got != 0 {
+	if got := mustSize(t, g); got != 0 {
 		t.Fatalf("Size = %d, want 0", got)
 	}
 	for i := 0; i < 5; i++ {
 		for j := 0; j < 5; j++ {
-			if g.AdjList().HasEdge(i, j) {
+			if mustHasEdge(t, g, i, j) {
 				t.Fatalf("HasEdge(%d,%d) = true, want false (no edges allowed)", i, j)
 			}
 		}
 	}
-	assertGolden(t, "isolated-n5.txt", formatAdjacency(g))
+	assertGolden(t, "isolated-n5.txt", formatAdjacency(t, g))
 }
 
 // TestTrivial_IsolatedOnly_PanicsOnNegative covers the negative-n
@@ -411,21 +413,22 @@ func TestTrivial_UniversalSelfLoops(t *testing.T) {
 				t.Fatalf("Knobs = %#v, want exactly one n:[0,1000] default 4", knobs)
 			}
 			g, err := s.Build(defaultCfg)
+			lpgtest.Own(t, g)
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			if got := g.AdjList().Order(); got != 4 {
+			if got := mustOrder(t, g); got != 4 {
 				t.Fatalf("Order = %d, want 4", got)
 			}
-			if got := g.AdjList().Size(); got != 4 {
+			if got := mustSize(t, g); got != 4 {
 				t.Fatalf("Size = %d, want 4", got)
 			}
 			for v := 0; v < 4; v++ {
-				if !g.AdjList().HasEdge(v, v) {
+				if !mustHasEdge(t, g, v, v) {
 					t.Fatalf("HasEdge(%d,%d) = false, want true", v, v)
 				}
 				// Confirm the weight matches the chosen variant.
-				for nbr, w := range g.AdjList().Neighbours(v) {
+				for nbr, w := range mustNeighbours(t, g, v) {
 					if nbr == v && w != c.want {
 						t.Fatalf("self-loop weight at v=%d = %d, want %d", v, w, c.want)
 					}
@@ -437,7 +440,7 @@ func TestTrivial_UniversalSelfLoops(t *testing.T) {
 					if i == j {
 						continue
 					}
-					if g.AdjList().HasEdge(i, j) {
+					if mustHasEdge(t, g, i, j) {
 						t.Fatalf("HasEdge(%d,%d) = true, want false", i, j)
 					}
 				}
@@ -448,10 +451,11 @@ func TestTrivial_UniversalSelfLoops(t *testing.T) {
 	t.Run("golden_n4_weighted", func(t *testing.T) {
 		t.Parallel()
 		g, err := UniversalSelfLoops(4, true).Build(defaultCfg)
+		lpgtest.Own(t, g)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		assertGolden(t, "self-loop-universe-n4-weighted.txt", formatAdjacency(g))
+		assertGolden(t, "self-loop-universe-n4-weighted.txt", formatAdjacency(t, g))
 	})
 }
 
@@ -484,19 +488,20 @@ func TestTrivial_Properties_RapidSweep(t *testing.T) {
 			k := rapid.IntRange(1, 1000).Draw(r, "k")
 			s := ParallelDigon(k)
 			g, err := s.Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("ParallelDigon(%d).Build: %v", k, err)
 			}
-			if got := g.AdjList().Order(); got != 2 {
+			if got := mustOrder(t, g); got != 2 {
 				t.Fatalf("k=%d: Order = %d, want 2", k, got)
 			}
-			if got := g.AdjList().Size(); got != uint64(k) {
+			if got := mustSize(t, g); got != uint64(k) {
 				t.Fatalf("k=%d: Size = %d, want %d", k, got, k)
 			}
-			if !g.AdjList().HasEdge(0, 1) {
+			if !mustHasEdge(t, g, 0, 1) {
 				t.Fatalf("k=%d: HasEdge(0,1) = false, want true", k)
 			}
-			if g.AdjList().HasEdge(1, 0) {
+			if mustHasEdge(t, g, 1, 0) {
 				t.Fatalf("k=%d: HasEdge(1,0) = true, want false", k)
 			}
 		})
@@ -508,13 +513,14 @@ func TestTrivial_Properties_RapidSweep(t *testing.T) {
 			n := rapid.IntRange(0, 1000).Draw(r, "n")
 			s := IsolatedOnly(n)
 			g, err := s.Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("IsolatedOnly(%d).Build: %v", n, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("n=%d: Order = %d, want %d", n, got, n)
 			}
-			if got := g.AdjList().Size(); got != 0 {
+			if got := mustSize(t, g); got != 0 {
 				t.Fatalf("n=%d: Size = %d, want 0", n, got)
 			}
 		})
@@ -527,64 +533,21 @@ func TestTrivial_Properties_RapidSweep(t *testing.T) {
 			weighted := rapid.Bool().Draw(r, "weighted")
 			s := UniversalSelfLoops(n, weighted)
 			g, err := s.Build(defaultCfg)
+			defer lpgtest.Close(r, g)
 			if err != nil {
 				t.Fatalf("UniversalSelfLoops(%d,%v).Build: %v", n, weighted, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("n=%d: Order = %d, want %d", n, got, n)
 			}
-			if got := g.AdjList().Size(); got != uint64(n) {
+			if got := mustSize(t, g); got != uint64(n) {
 				t.Fatalf("n=%d: Size = %d, want %d", n, got, n)
 			}
 			for v := 0; v < n; v++ {
-				if !g.AdjList().HasEdge(v, v) {
+				if !mustHasEdge(t, g, v, v) {
 					t.Fatalf("n=%d: HasEdge(%d,%d) = false, want true", n, v, v)
 				}
 			}
 		})
 	})
-}
-
-// TestTrivial_PreservesMaxShardCapacity asserts that the topology
-// overrides applied by every generator in this file do not clobber
-// the caller-supplied cfg.MaxShardCapacity. A non-zero cap is
-// observable through the underlying adjlist: AddEdge into a saturated
-// shard returns adjlist.ErrShardFull. We probe this by giving each
-// generator a cap that is large enough to admit its own construction
-// but small enough that we can then add one more node and observe
-// the error.
-//
-// The test exists primarily as documentation of the override policy.
-// It also exercises EmptyGraph and SingleNode in cfg-preserving
-// paths that the other tests do not touch.
-func TestTrivial_PreservesMaxShardCapacity(t *testing.T) {
-	t.Parallel()
-
-	// A generous cap that every generator in this file fits under.
-	cfg := adjlist.Config{MaxShardCapacity: 16}
-
-	for _, tc := range []struct {
-		name string
-		s    Shape[int, int64]
-	}{
-		{"empty", EmptyGraph()},
-		{"k1", SingleNode()},
-		{"k2", SingleEdge(true, false)},
-		{"k1.selfloop", SingleEdge(true, true)},
-		{"parallel-digon", ParallelDigon(2)},
-		{"isolated", IsolatedOnly(3)},
-		{"self-loop-universe", UniversalSelfLoops(3, true)},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g, err := tc.s.Build(cfg)
-			if err != nil {
-				t.Fatalf("Build: %v", err)
-			}
-			if g == nil {
-				t.Fatal("Build returned nil graph")
-			}
-		})
-	}
 }

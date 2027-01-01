@@ -37,8 +37,9 @@ k
 ---
 "a"
 (1 row)
-step s2ddl: CREATE CONSTRAINT k_unique FOR (n:K) REQUIRE n.k IS UNIQUE
+step s2ddl: CREATE CONSTRAINT k_unique FOR (n:K) REQUIRE n.k IS UNIQUE <waiting ...>
 step s1rb: ROLLBACK
+step s2ddl: <... completed>
 final fa: MATCH (n:K {k:'a'}) RETURN n.v AS v ORDER BY v
 v     
 ------
@@ -57,10 +58,14 @@ constraint|k_unique   |UNIQUE (:K).k
 (2 rows)
 
 starting permutation: s2ddl s1w s1rb
-step s2ddl: CREATE CONSTRAINT k_unique FOR (n:K) REQUIRE n.k IS UNIQUE
+step s2ddl: CREATE CONSTRAINT k_unique FOR (n:K) REQUIRE n.k IS UNIQUE <waiting ...>
 step s1w: CREATE (n:K {k:'a', v:'dup'}) RETURN n.k AS k
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
+k  
+---
+"a"
+(1 row)
 step s1rb: ROLLBACK
+step s2ddl: <... completed>
 final fa: MATCH (n:K {k:'a'}) RETURN n.v AS v ORDER BY v
 v     
 ------

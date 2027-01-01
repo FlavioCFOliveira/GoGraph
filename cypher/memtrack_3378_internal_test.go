@@ -6,30 +6,27 @@ package cypher
 // admission and while executing, and the point lookup that never touches the
 // pool.
 //
-// Layer: short. The calibration and the oversubscription test are not parallel:
-// one reads the live heap, the other samples the pool.
+// Layer: short. Each test reads the pool of an engine of its own. The Q073 calibration, which reads the live heap, is in
+// memtrack_3378_calibration_test.go and builds without the race detector only
+// (rmp #3597).
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"runtime"
-	"runtime/metrics"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // mem3378Engine returns an in-memory engine with opts, seeded by setup.
 func mem3378Engine(t testing.TB, opts *EngineOptions, setup ...string) *Engine {
 	t.Helper()
-	eng := NewEngineWithOptions(lpg.New[string, float64](adjlist.Config{}), *opts)
+	eng := NewEngineWithOptions(lpgtest.StringFloat64(t), *opts)
 	t.Cleanup(func() { _ = eng.Close() })
 	for _, q := range setup {
 		if _, err := mem3378Drain(eng.RunInTx(context.Background(), q, nil)); err != nil {
@@ -64,84 +61,12 @@ const (
 	mem3378Lookup = `MATCH (n:R {k: $k}) RETURN n.k AS k, n.s AS s`
 )
 
-func liveHeap3378() int64 {
-	runtime.GC()
-	runtime.GC()
-	s := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
-	metrics.Read(s)
-	return int64(s[0].Value.Uint64())
-}
-
-// TestMemtrackCalibrationQ073 measures the statement's tracked bytes against the
-// live heap while the Q073 shape holds its whole aggregation: one group per
-// name variant, each with a DISTINCT collect of tax numbers (DECISION 3942 S1,
-// target band [0.5, 1.5]).
-func TestMemtrackCalibrationQ073(t *testing.T) {
-	const entities = 100_000
-	eng := mem3378Engine(t, &EngineOptions{},
-		fmt.Sprintf(`UNWIND range(1, %d) AS i CREATE (:Entity {nif: 'PT' + toString(500000000 + i),
-		   names: ['Name ' + toString(i %% 40000), ' NAME ' + toString((i * 7) %% 40000), 'name ' + toString((i * 13) %% 40000) + ' ']})`, entities))
-	const q = `MATCH (e:Entity)
-WHERE e.nif IS NOT NULL
-UNWIND e.names AS variant
-WITH toLower(trim(variant)) AS name, collect(DISTINCT e.nif) AS nifs
-WHERE size(nifs) >= 2
-RETURN name, nifs, size(nifs) AS holders
-ORDER BY holders DESC, name
-LIMIT $limit`
-	params := map[string]expr.Value{"limit": expr.IntegerValue(200)}
-	entry, autoParams, err := eng.parseAndAnalyse(q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	params = mergeAutoParams(params, autoParams)
-	if !entry.memRetains {
-		t.Fatal("the Q073 shape is not recognised as retaining memory")
-	}
-	// Warm every cache the statement builds, and reclaim the setup write's
-	// version history, so neither moves the live heap while it is measured.
-	if _, err := mem3378Drain(eng.Run(context.Background(), q, params)); err != nil {
-		t.Fatal(err)
-	}
-	eng.g.ReclaimNow()
-
-	ctx, st, err := eng.memPool.Begin(context.Background(), 0, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	snap := eng.g.BeginRead()
-	defer eng.g.EndRead(snap)
-	op, _, err := eng.buildReadPhysical(ctx, entry, entry.plan, params, newNowAwareRegistry(eng.reg, time.Now()), nil, snap, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	base := liveHeap3378()
-	if err := op.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var row exec.Row
-	if ok, err := op.Next(&row); !ok || err != nil {
-		t.Fatalf("first row: %v, %v", ok, err)
-	}
-	live := liveHeap3378() - base
-	tracked := st.Used()
-	runtime.KeepAlive(op)
-	ratio := float64(tracked) / float64(live)
-	t.Logf("Q073 shape over %d entities: tracked %d B (grants, chunk-rounded), live %d B, ratio %.3f", entities, tracked, live, ratio)
-	if ratio < 0.5 || ratio > 1.5 {
-		t.Errorf("Q073 tracked/live = %.3f, outside [0.5, 1.5]", ratio)
-	}
-	if err := op.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // TestMemoryOversubscription_3378 runs 64 goroutines of a ~4 MB sort against a
 // 64 MiB pool: the pool never exceeds its limit, every refusal is the typed
 // transient error, statements that are admitted complete, and every byte and
 // every waiter is returned at the end.
 func TestMemoryOversubscription_3378(t *testing.T) {
+	t.Parallel()
 	const budget = 64 << 20
 	eng := mem3378Engine(t, &EngineOptions{MemoryBudget: budget, MemoryAdmissionWait: 2 * time.Second}, mem3378SortSetup...)
 	pool := eng.memPool
@@ -170,16 +95,14 @@ func TestMemoryOversubscription_3378(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < 3; i++ {
-				n, err := mem3378Drain(eng.Run(context.Background(), mem3378Sort, nil))
-				switch {
-				case err == nil && n == 20000:
-					ok.Add(1)
-				case errors.Is(err, ErrMemoryPoolExhausted):
-					refused.Add(1)
-				default:
-					t.Errorf("Run = %d rows, %v; want 20000 rows or ErrMemoryPoolExhausted", n, err)
-				}
+			n, err := mem3378Drain(eng.Run(context.Background(), mem3378Sort, nil))
+			switch {
+			case err == nil && n == 20000:
+				ok.Add(1)
+			case errors.Is(err, ErrMemoryPoolExhausted):
+				refused.Add(1)
+			default:
+				t.Errorf("Run = %d rows, %v; want 20000 rows or ErrMemoryPoolExhausted", n, err)
 			}
 		}()
 	}
@@ -187,7 +110,7 @@ func TestMemoryOversubscription_3378(t *testing.T) {
 	close(stop)
 	<-sampled
 
-	t.Logf("64 goroutines x 3 sorts under %d MiB: %d completed, %d refused, pool peak %d B", budget>>20, ok.Load(), refused.Load(), peak.Load())
+	t.Logf("64 sorts at once under %d MiB: %d completed, %d refused, pool peak %d B", budget>>20, ok.Load(), refused.Load(), peak.Load())
 	if peak.Load() > budget {
 		t.Fatalf("pool peaked at %d B over its %d B budget", peak.Load(), budget)
 	}

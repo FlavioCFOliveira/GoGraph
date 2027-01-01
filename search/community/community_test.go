@@ -6,6 +6,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -74,10 +75,11 @@ func BenchmarkLabelPropagation_RandomGraph(b *testing.B) {
 // cost of the two rules is compared on equal work (rmp #3269).
 func BenchmarkLabelPropagation_LFR(b *testing.B) {
 	g, err := shapegen.LFR(2000, 250, 150, 20, 80, 20, 100, 10, 42).Build(adjlist.Config{})
+	lpgtest.Own(b, g)
 	if err != nil {
 		b.Fatalf("LFR Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(b, g).BuildSymmetric()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

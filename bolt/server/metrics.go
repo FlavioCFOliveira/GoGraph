@@ -53,6 +53,15 @@ const (
 	// cleanup, which runs on every exit path.
 	metricConnClosed = "bolt.server.conn.closed"
 
+	// metricConnClosures counts the same endings as metricConnClosed, labelled
+	// with the reason (closeReason in peerconn.go).
+	metricConnClosures = "bolt.server.conn.closures"
+
+	// metricAcceptErrors counts transient Accept errors, after each of which the
+	// accept loop waited and tried again. A rising count under load is the sign
+	// that the process has run out of file descriptors.
+	metricAcceptErrors = "bolt.server.accept.errors"
+
 	// metricTxOpened counts explicit transactions opened by a BEGIN that
 	// successfully acquired the engine writer serialisation. Paired with
 	// [metricTxClosed] it derives the number of open transactions

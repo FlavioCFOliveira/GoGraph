@@ -18,12 +18,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // TestReadTx_RejectsWriteAndDDL verifies that every writing clause and every
 // DDL statement is refused with [cypher.ErrWriteInReadOnlyTx] BEFORE any state
 // change, leaving the graph unchanged.
 func TestReadTx_RejectsWriteAndDDL(t *testing.T) {
+	t.Parallel()
 	eng, g := storelessEngineWithGraph(t)
 
 	// Seed one node via an autocommit write so there is a known baseline.
@@ -34,7 +36,7 @@ func TestReadTx_RejectsWriteAndDDL(t *testing.T) {
 	if err := drainExec(t, seed); err != nil {
 		t.Fatalf("seed drain: %v", err)
 	}
-	baseline := liveNodeCount(g)
+	baseline := liveNodeCount(t, g)
 	if baseline != 1 {
 		t.Fatalf("baseline node count = %d, want 1", baseline)
 	}
@@ -63,7 +65,7 @@ func TestReadTx_RejectsWriteAndDDL(t *testing.T) {
 			if res != nil {
 				t.Fatalf("Exec(%q) returned non-nil Result on rejection", q)
 			}
-			if got := liveNodeCount(g); got != baseline {
+			if got := liveNodeCount(t, g); got != baseline {
 				t.Fatalf("after rejected %q node count = %d, want %d (no state change)", q, got, baseline)
 			}
 			if err := tx.Rollback(); err != nil {
@@ -76,6 +78,7 @@ func TestReadTx_RejectsWriteAndDDL(t *testing.T) {
 // TestReadTx_PermitsReads verifies a MATCH ... RETURN runs and yields the
 // correct result inside a read-only transaction.
 func TestReadTx_PermitsReads(t *testing.T) {
+	t.Parallel()
 	eng, _ := storelessEngineWithGraph(t)
 
 	seed, err := eng.RunInTx(context.Background(), "CREATE (:N {v:7})", nil)
@@ -129,6 +132,7 @@ func TestReadTx_PermitsReads(t *testing.T) {
 // The companion gate, with the reclamation-horizon and exit-path coverage, is
 // in readtx_snapshot_test.go.
 func TestReadTx_SnapshotIsolatedAcrossStatements(t *testing.T) {
+	t.Parallel()
 	eng, _ := storelessEngineWithGraph(t)
 
 	tx, err := eng.BeginReadTx(context.Background())
@@ -185,6 +189,7 @@ func readCount(t *testing.T, tx *cypher.ExplicitTx, query string) int64 {
 // transaction are no-ops that never panic, never leak a lock, and that a second
 // finishing call returns ErrTxFinished.
 func TestReadTx_CommitRollbackNoOps(t *testing.T) {
+	t.Parallel()
 	eng, _ := storelessEngineWithGraph(t)
 
 	// Commit then a second Commit/Rollback are idempotent/rejected.
@@ -344,4 +349,40 @@ func readCountNoFatal(rtx *cypher.ExplicitTx) int64 {
 		return -1
 	}
 	return int64(c)
+}
+
+// TestReadTxDecidesByThePlan_4161: a read transaction accepts a read that uses a writing word as a name, and
+// an EXPLAIN of a write, as an autocommit statement does. It refuses every write, however it is written.
+func TestReadTxDecidesByThePlan_4161(t *testing.T) {
+	testfw.Begin(t)
+	eng, _ := storelessEngineWithGraph(t)
+	tx, err := eng.BeginReadTx(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		"MATCH (n) RETURN n.set", "MATCH (n) RETURN n.create AS merge", "MATCH (n:Delete) RETURN count(n)",
+		"EXPLAIN CREATE (:Q)", "PROFILE MATCH (n) RETURN n.set",
+	} {
+		res, err := tx.Exec(q, nil)
+		if err != nil {
+			t.Errorf("%s: %v", q, err)
+			continue
+		}
+		for res.Next() {
+		}
+		if err := errors.Join(res.Err(), res.Close()); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+	for _, q := range []string{
+		"CREATE (:Q)", "MATCH (n) SET n.x = 1", "MERGE (:Q)", "MATCH (n) DETACH DELETE n", "MATCH (n) REMOVE n.x",
+		"FOREACH (x IN [1] | CREATE (:Q))", "CALL { CREATE (q:Q) RETURN q } RETURN q", "PROFILE CREATE (:Q)",
+		"CREATE INDEX i FOR (n:Q) ON (n.p)",
+	} {
+		if _, err := tx.Exec(q, nil); !errors.Is(err, cypher.ErrWriteInReadOnlyTx) {
+			t.Errorf("%s: %v, want ErrWriteInReadOnlyTx", q, err)
+		}
+	}
 }

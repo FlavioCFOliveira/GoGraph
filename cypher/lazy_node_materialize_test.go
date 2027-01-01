@@ -16,15 +16,15 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newLazyGraph builds a single Person node carrying three properties and two
 // labels, the fixture for the lazy-materialisation guards.
 func newLazyGraph(tb testing.TB) *lpg.Graph[string, float64] {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(tb)
 	if err := g.AddNode("n0"); err != nil {
 		tb.Fatalf("AddNode: %v", err)
 	}
@@ -76,6 +76,7 @@ func firstRecord(t *testing.T, g *lpg.Graph[string, float64], query string, want
 // TestLazy_ScalarProjection_ReadsCorrectValue is the happy path: a scalar
 // projection after a scalar filter must return the exact stored value.
 func TestLazy_ScalarProjection_ReadsCorrectValue(t *testing.T) {
+	t.Parallel()
 	g := newLazyGraph(t)
 	rec := firstRecord(t, g, "MATCH (n:Person) WHERE n.age > 18 RETURN n.name AS name", 1)
 	sv, ok := rec["name"].(expr.StringValue)
@@ -87,6 +88,7 @@ func TestLazy_ScalarProjection_ReadsCorrectValue(t *testing.T) {
 // TestLazy_MissingProperty_IsNull confirms missing-key access yields null
 // regardless of partial materialisation.
 func TestLazy_MissingProperty_IsNull(t *testing.T) {
+	t.Parallel()
 	g := newLazyGraph(t)
 	rec := firstRecord(t, g, "MATCH (n:Person) WHERE n.age > 18 RETURN n.absent AS x", 1)
 	xv, _ := rec["x"].(expr.Value)
@@ -122,6 +124,7 @@ func TestLazy_WholeNodeProjection_FullProperties(t *testing.T) {
 // accessor must observe the full property map even when the predicate only read
 // a single scalar (the needsWholeNode fail-safe).
 func TestLazy_PropertiesFunc_AfterScalarFilter(t *testing.T) {
+	t.Parallel()
 	g := newLazyGraph(t)
 	rec := firstRecord(t, g, "MATCH (n:Person) WHERE n.age > 18 RETURN properties(n) AS p", 1)
 	mv, ok := rec["p"].(expr.MapValue)
@@ -135,6 +138,7 @@ func TestLazy_PropertiesFunc_AfterScalarFilter(t *testing.T) {
 
 // TestLazy_KeysFunc_AfterScalarFilter is the analogous guard for keys(n).
 func TestLazy_KeysFunc_AfterScalarFilter(t *testing.T) {
+	t.Parallel()
 	g := newLazyGraph(t)
 	rec := firstRecord(t, g, "MATCH (n:Person) WHERE n.name = 'Alice' RETURN keys(n) AS k", 1)
 	lv, ok := rec["k"].(expr.ListValue)
@@ -148,6 +152,7 @@ func TestLazy_KeysFunc_AfterScalarFilter(t *testing.T) {
 
 // TestLazy_LabelsFunc_AfterScalarFilter is the guard for labels(n).
 func TestLazy_LabelsFunc_AfterScalarFilter(t *testing.T) {
+	t.Parallel()
 	g := newLazyGraph(t)
 	rec := firstRecord(t, g, "MATCH (n:Person) WHERE n.age > 18 RETURN labels(n) AS l", 1)
 	lv, ok := rec["l"].(expr.ListValue)
@@ -162,6 +167,7 @@ func TestLazy_LabelsFunc_AfterScalarFilter(t *testing.T) {
 // TestLazy_LabelPredicate matches a node on a label predicate that requires only
 // the label set, not properties.
 func TestLazy_LabelPredicate(t *testing.T) {
+	t.Parallel()
 	g := newLazyGraph(t)
 	firstRecord(t, g, "MATCH (n) WHERE n:Employee RETURN 1 AS x", 1)
 	// A non-matching label must exclude the row.
@@ -172,6 +178,7 @@ func TestLazy_LabelPredicate(t *testing.T) {
 // cannot be statically enumerated, so the whole node must be materialised and
 // the read must still resolve correctly.
 func TestLazy_DynamicSubscript(t *testing.T) {
+	t.Parallel()
 	g := newLazyGraph(t)
 	rec := firstRecord(t, g, "MATCH (n:Person) WHERE n['na' + 'me'] = 'Alice' RETURN n.city AS c", 1)
 	sv, ok := rec["c"].(expr.StringValue)
@@ -183,6 +190,7 @@ func TestLazy_DynamicSubscript(t *testing.T) {
 // TestLazy_NodeIdentityEquality forces eager materialisation via node identity
 // equality (a whole-node use), confirming the result is unaffected.
 func TestLazy_NodeIdentityEquality(t *testing.T) {
+	t.Parallel()
 	g := newLazyGraph(t)
 	firstRecord(t, g, "MATCH (n:Person), (m:Person) WHERE n = m RETURN n.name AS name", 1)
 }
@@ -192,6 +200,7 @@ func TestLazy_NodeIdentityEquality(t *testing.T) {
 // the deferred read escaped the query's visibility barrier (an Isolation
 // violation).
 func TestLazy_SnapshotConsistency(t *testing.T) {
+	t.Parallel()
 	g := newLazyGraph(t)
 	rec := firstRecord(t, g, "MATCH (n:Person) WHERE n.age = 30 RETURN n.age AS a", 1)
 	iv, ok := rec["a"].(expr.IntegerValue)
@@ -206,7 +215,8 @@ func TestLazy_SnapshotConsistency(t *testing.T) {
 // 2). A type or value divergence here would mean the on-demand fetch decodes a
 // property differently from the full materialiser.
 func TestLazy_PropertyTypeFidelity(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("v"); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -246,6 +256,7 @@ func TestLazy_PropertyTypeFidelity(t *testing.T) {
 // (cypher-expert item 3). A node with both labels matches the conjunction; a
 // node missing one label does not; a label-less node yields false, never null.
 func TestLazy_LabelPredicateConjunction(t *testing.T) {
+	t.Parallel()
 	g := newLazyGraph(t) // n0 carries both Person and Employee
 	if err := g.AddNode("bare"); err != nil {
 		t.Fatalf("AddNode bare: %v", err)
@@ -269,7 +280,8 @@ func TestLazy_LabelPredicateConjunction(t *testing.T) {
 // Deleted-flag check fires. This proves the lazy path cannot smuggle a stale
 // read past an in-statement deletion.
 func TestLazy_DeletedEntityViaScalarPath(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	t.Parallel()
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

@@ -14,10 +14,10 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/query"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // buildLDBCProxy builds a synthetic 1000-node graph that mimics the
@@ -37,7 +37,7 @@ func buildLDBCProxy(tb testing.TB) (
 	tb.Helper()
 
 	const n = 1000
-	g = lpg.New[int, int64](adjlist.Config{})
+	g = lpgtest.IntInt64(tb)
 
 	for i := range n {
 		if err := g.AddNode(i); err != nil {
@@ -64,10 +64,10 @@ func buildLDBCProxy(tb testing.TB) (
 		}
 	}
 
-	c = csr.BuildFromAdjList(g.AdjList())
+	c = lpgtest.CSR(tb, g)
 
 	keyToNodeID = make(map[int]graph.NodeID, n)
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key int) bool {
+	lpgtest.Project(tb, g).Walk(func(id graph.NodeID, key int) bool {
 		keyToNodeID[key] = id
 		return true
 	})
@@ -86,7 +86,7 @@ func TestQuery_LabelProperty_LDBC(t *testing.T) {
 	t.Parallel()
 
 	g, c, keyToNodeID := buildLDBCProxy(t)
-	e := query.New(g, c)
+	e := query.New(t, g, c)
 
 	// Engine query.
 	rawResult := e.Match().

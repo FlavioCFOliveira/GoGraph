@@ -2,7 +2,7 @@ package ir_test
 
 // aggregation_test.go — tests for aggregate-function detection (task-223).
 //
-// detectAggregation is an internal function exercised indirectly through the
+// translator.aggregate is an internal method exercised indirectly through the
 // WITH and RETURN translation paths. Direct unit tests call FromAST with
 // queries containing aggregate projections and verify the EagerAggregation
 // operator is emitted with the correct grouping keys and aggregate descriptors.

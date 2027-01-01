@@ -38,8 +38,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // entityPropSeed is the fixture every case below starts from: three :X nodes
@@ -51,7 +50,7 @@ const entityPropSeed = `CREATE (a:X {key:'a'})-[:R]->(c:X {key:'c'}), (b:X {key:
 // [entityPropSeed].
 func newEntityPropEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	if _, err := runEntityProp(eng, entityPropSeed); err != nil {
 		t.Fatalf("seed: %v", err)

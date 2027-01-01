@@ -40,8 +40,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -50,7 +51,7 @@ import (
 // seeder is O(n²) and dominates the measurement at n ≥ 4000.
 func newEng(tb testing.TB, n int) *cypher.Engine {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestSeedStringGraph(tb)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
@@ -74,10 +75,9 @@ func newEng(tb testing.TB, n int) *cypher.Engine {
 		src := fmt.Sprintf("n%d", i)
 		for k := 1; k <= 4; k++ {
 			dst := fmt.Sprintf("n%d", (i+k*stride)%n)
-			if err := g.AddEdge(src, dst, 0); err != nil {
-				tb.Fatalf("AddEdge: %v", err)
+			if err := g.AddEdgeLabeled(src, dst, 0, "K"); err != nil {
+				tb.Fatalf("AddEdgeLabeled: %v", err)
 			}
-			g.SetEdgeLabel(src, dst, "K")
 		}
 	}
 	return cypher.NewEngine(g)

@@ -25,8 +25,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // queryNames runs a parameterised name equality MATCH for label and returns
@@ -78,7 +77,7 @@ func mustExplainSeek(t *testing.T, eng *cypher.Engine, q string, params map[stri
 // NodeByIndexSeek so the assertion exercises the index, not the scan.
 func TestCreateIndexBackfill_PreExistingData(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	mustWrite(t, eng, `CREATE (n:Person {name: 'Alice'})`)
@@ -102,7 +101,7 @@ func TestCreateIndexBackfill_PreExistingData(t *testing.T) {
 // the same parameterised query (the change fan-out maintains the index).
 func TestCreateIndexBackfill_PostCreationInsert(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	drainResult(t, mustRun(t, context.Background(), eng,
@@ -141,7 +140,7 @@ func TestCreateIndexBackfill_WALBackedEngine(t *testing.T) {
 // move the node from the old value to the new one.
 func TestCreateIndexBackfill_UpdateMovesEntry(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	mustWrite(t, eng, `CREATE (n:Person {name: 'Alice'})`)
@@ -161,7 +160,7 @@ func TestCreateIndexBackfill_UpdateMovesEntry(t *testing.T) {
 // served by the index again.
 func TestCreateIndexBackfill_DeleteRemovesEntry(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	mustWrite(t, eng, `CREATE (n:Person {name: 'Alice'})`)
@@ -178,7 +177,7 @@ func TestCreateIndexBackfill_DeleteRemovesEntry(t *testing.T) {
 // detaches the node from the index; re-adding the label re-attaches it.
 func TestCreateIndexBackfill_RemoveLabelDropsEntry(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	mustWrite(t, eng, `CREATE (n:Person {name: 'Alice'})`)
@@ -201,7 +200,7 @@ func TestCreateIndexBackfill_RemoveLabelDropsEntry(t *testing.T) {
 // (silent zero rows) nor leaking the person (wrong-label rows).
 func TestCreateIndexBackfill_WrongLabelNotServed(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	mustWrite(t, eng, `CREATE (n:Person {name: 'Acme'})`)
@@ -235,7 +234,7 @@ func TestCreateIndexBackfill_WrongLabelNotServed(t *testing.T) {
 // left to the scan path and equality still answers correctly.
 func TestCreateIndexBackfill_NonStringValuesSkipped(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	mustWrite(t, eng, `CREATE (n:Person {name: 'Alice'})`)
@@ -264,7 +263,7 @@ func TestCreateIndexBackfill_NonStringValuesSkipped(t *testing.T) {
 // entries for the rolled-back node (the buffered changes are discarded).
 func TestCreateIndexBackfill_FailedWriteNotIndexed(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	drainResult(t, mustRun(t, context.Background(), eng,
@@ -297,7 +296,7 @@ func TestCreateIndexBackfill_FailedWriteNotIndexed(t *testing.T) {
 // this also pins the writer-serialised backfill (no torn scan/registration).
 func TestCreateIndexBackfill_ConcurrentWrites(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -370,7 +369,7 @@ func TestCreateIndexBackfill_ConcurrentWrites(t *testing.T) {
 // surface: a duplicate CREATE INDEX errors, IF NOT EXISTS absorbs it.
 func TestCreateIndexBackfill_DuplicateAndIfNotExists(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

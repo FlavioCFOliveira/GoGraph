@@ -18,8 +18,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // mlNode is one node in a min-label test graph: a unique key property "k" and
@@ -35,7 +35,7 @@ type mlNode struct {
 // deterministic tie-break) by ordering the labels they present.
 func buildMinLabelGraph(t *testing.T, nodes []mlNode) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, n := range nodes {
 		key := fmt.Sprintf("n%d", n.k)
 		if err := g.AddNode(key); err != nil {
@@ -184,6 +184,7 @@ func TestMinLabelScan_Differential_ZeroPopulationLabel(t *testing.T) {
 }
 
 func TestMinLabelScan_Differential_CardinalityTie(t *testing.T) {
+	t.Parallel()
 	// Two disjoint labels of EQUAL cardinality; their intersection is empty, so
 	// the result is empty. The point is result-identity and a stable, reproducible
 	// plan under the deterministic tie-break — asserted separately below.
@@ -313,6 +314,7 @@ func TestMinLabelScan_IndexSeekStillWins(t *testing.T) {
 }
 
 func TestMinLabelScan_Explain_TargetsSmallerLabel(t *testing.T) {
+	t.Parallel()
 	// EXPLAIN must show the NodeByLabelScan anchored on the smaller label.
 	g := nestedLabelGraph(t, []string{"Big", "Small"}, []int{100, 5})
 	e := NewEngine(g)

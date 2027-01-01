@@ -73,13 +73,13 @@ func TestMessagesRoundTrip(t *testing.T) {
 // openAll runs BoltServer.open — BoltRoundTrip's Setup connection step — n
 // times at once, keeping every connection open, and returns the connections
 // and how many opens failed.
-func openAll(t *testing.T, s *BoltServer, transport string, n int) ([]conn, int) {
+func openAll(t *testing.T, s *BoltServer, n int) ([]conn, int) {
 	t.Helper()
 	cs := make([]conn, n)
 	errs := make([]error, n)
 	var wg sync.WaitGroup
 	for i := range n {
-		wg.Go(func() { cs[i], errs[i] = s.open(context.Background(), transport) })
+		wg.Go(func() { cs[i], errs[i] = s.open(context.Background()) })
 	}
 	wg.Wait()
 	failed := 0
@@ -97,30 +97,6 @@ func closeAll(t *testing.T, cs []conn) {
 		if err := c.close(context.Background()); err != nil {
 			t.Error(err)
 		}
-	}
-}
-
-// TestSimTransportHoldsBeyondTopLevel: the sim transport BoltRoundTrip starts
-// accepts twice the published top level (1024 workers) of concurrent
-// connections. At the server default, roundtrip.bench failed in Setup at 1024
-// workers with "sim: handshake read: EOF" (rmp #3276).
-func TestSimTransportHoldsBeyondTopLevel(t *testing.T) {
-	s, err := NewBoltServer(8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := s.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	if s.sim, err = startSim(s.eng); err != nil {
-		t.Fatal(err)
-	}
-	cs, failed := openAll(t, s, TransportSim, 2048)
-	closeAll(t, cs)
-	if failed != 0 {
-		t.Fatalf("%d of 2048 concurrent sim connections were refused", failed)
 	}
 }
 
@@ -149,7 +125,7 @@ func TestTCPConnectsInSetup(t *testing.T) {
 	}
 	const width = 8
 	for pass := range 2 {
-		cs, failed := openAll(t, s, TransportTCP, width)
+		cs, failed := openAll(t, s, width)
 		if failed != 0 {
 			t.Fatalf("pass %d: %d of %d opens failed", pass, failed, width)
 		}
@@ -204,7 +180,7 @@ func TestTCPSetupBurstAtTopLevel(t *testing.T) {
 	if s.tcp, err = startTCP(ctx, s.eng); err != nil {
 		t.Fatal(err)
 	}
-	cs, failed := openAll(t, s, TransportTCP, 1024)
+	cs, failed := openAll(t, s, 1024)
 	closeAll(t, cs)
 	if failed != 0 {
 		t.Fatalf("%d of 1024 concurrent tcp Setups failed to connect", failed)

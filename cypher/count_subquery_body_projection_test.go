@@ -93,9 +93,8 @@ package cypher
 import (
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	lpg "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // bodyProjectionFixture builds the graph every case in this file runs on.
@@ -121,8 +120,7 @@ import (
 // (no rows).
 func bodyProjectionFixture(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 
 	addNode := func(key, label string, props map[string]int64) {
 		t.Helper()
@@ -145,11 +143,8 @@ func bodyProjectionFixture(t *testing.T) *lpg.Graph[string, float64] {
 	addNode("t2", "Target", map[string]int64{"v": 1, "ord": 1})
 
 	for _, dst := range []string{"t1", "t2"} {
-		if err := g.AddEdge("a", dst, 1); err != nil {
-			t.Fatalf("AddEdge(a, %s): %v", dst, err)
-		}
-		if err := g.SetEdgeLabel("a", dst, "K"); err != nil {
-			t.Fatal(err)
+		if err := g.AddEdgeLabeled("a", dst, 1, "K"); err != nil {
+			t.Fatalf("AddEdgeLabeled(a, %s, K): %v", dst, err)
 		}
 	}
 	return g
@@ -477,8 +472,7 @@ func TestBodyProjection_CorrelationSurvivesTheProjection(t *testing.T) {
 // distinguishable, which is what makes this a test of the nested evaluation and
 // not only of the projection.
 func TestBodyProjection_NestedSubqueryInsideTheBodysReturn(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	g := lpgtest.StringFloat64(t)
 	for i, key := range []string{"a", "b", "c", "d"} {
 		if err := g.AddNode(key); err != nil {
 			t.Fatalf("AddNode(%s): %v", key, err)
@@ -492,11 +486,8 @@ func TestBodyProjection_NestedSubqueryInsideTheBodysReturn(t *testing.T) {
 	}
 	// a has three :K targets; of those only b has one of its own.
 	for _, e := range [][2]string{{"a", "b"}, {"a", "c"}, {"a", "d"}, {"b", "c"}} {
-		if err := g.AddEdge(e[0], e[1], 1); err != nil {
-			t.Fatalf("AddEdge(%s, %s): %v", e[0], e[1], err)
-		}
-		if err := g.SetEdgeLabel(e[0], e[1], "K"); err != nil {
-			t.Fatal(err)
+		if err := g.AddEdgeLabeled(e[0], e[1], 1, "K"); err != nil {
+			t.Fatalf("AddEdgeLabeled(%s, %s, K): %v", e[0], e[1], err)
 		}
 	}
 	on, off := adjacencyCountEngines(g)

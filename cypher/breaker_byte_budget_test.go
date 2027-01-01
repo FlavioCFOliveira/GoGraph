@@ -24,6 +24,7 @@ import (
 // fires during collectAndSort with ErrSortMemoryExceeded, proving MaxResultBytes
 // reached the breaker.
 func TestEngine_SortByteBudget_TripsBeforeDrain(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes   = 20
 		blobLen = 4096
@@ -49,6 +50,7 @@ func TestEngine_SortByteBudget_TripsBeforeDrain(t *testing.T) {
 // ORDER BY query with the byte budget disabled returns every row with no error,
 // proving the trip above is attributable to the budget, not the row cap.
 func TestEngine_SortByteBudget_UnlimitedCompletes(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes   = 20
 		blobLen = 4096

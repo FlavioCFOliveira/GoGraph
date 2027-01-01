@@ -28,8 +28,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -70,7 +71,7 @@ func buildPrefixSeekBenchEngine(tb testing.TB, disablePrefix bool) *cypher.Engin
 	// the engine from logging its non-directed / non-multigraph warnings, which
 	// would interleave with the benchmark output and make benchstat silently
 	// discard the affected samples.
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(tb)
 	for i := 0; i < pfxBenchPop; i++ {
 		key := fmt.Sprintf("p%05d", i)
 		_ = g.AddNode(key)

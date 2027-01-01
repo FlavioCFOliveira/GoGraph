@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
@@ -18,10 +18,11 @@ func TestPageRank_BarabasiAlbert(t *testing.T) {
 	t.Parallel()
 
 	g, err := shapegen.BarabasiAlbert(2000, 3, 42).Build(adjlist.Config{})
+	lpgtest.Own(t, g)
 	if err != nil {
 		t.Fatalf("BarabasiAlbert.Build: %v", err)
 	}
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
+	c := lpgtest.CSR(t, g).BuildSymmetric()
 
 	opts := PageRankOptions{
 		Damping:       0.85,

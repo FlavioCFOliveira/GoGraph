@@ -111,7 +111,7 @@ func (c *streamedComponent) stream(decodeApply func(br *bufio.Reader) (decodeErr
 		if decodeErr != nil {
 			// Keep the component's typed sentinel (ErrPropertiesCorrupted,
 			// ErrEdgeHandlesCorrupted) in the chain, as the materialising reader
-			// did: callers and the simulator's corruption scenario match it.
+			// did: callers match it.
 			return fmt.Errorf("%w: %s crc32c=%d want=%d: %w", ErrCorrupted, c.name, got, c.crc, decodeErr)
 		}
 		return fmt.Errorf("%w: %s crc32c=%d want=%d", ErrCorrupted, c.name, got, c.crc)
@@ -127,25 +127,9 @@ func (c *streamedComponent) stream(decodeApply func(br *bufio.Reader) (decodeErr
 	return nil
 }
 
-// init registers the streamed restore and the streamed verification with
-// internal/snaprestore, the module-private route by which store/recovery and
-// the simulator reach them (rmp #3134, #3139, #3140).
-func init() {
-	snaprestore.Register(
-		func(fsys any, dir string) (any, error) { return loadSnapshotStreamedWith(seamFS(fsys), dir) },
-		func(fsys any, dir string) (any, error) { return verifyPublishedWith(seamFS(fsys), dir) },
-		func(ls any, sink snaprestore.PropertySink) (int, error) {
-			return restoreProperties(mustLoaded(ls), sink)
-		},
-		func(ls any, sink snaprestore.EdgeHandleSink) error {
-			return restoreEdgeHandles(mustLoaded(ls), sink)
-		},
-	)
-}
-
 // seamFS returns the fileSystem a caller of internal/snaprestore passed: nil
 // selects the OS backend; any other value must implement this package's
-// fileSystem seam (the simulator's in-memory disk does), and anything else is a
+// fileSystem seam (an in-memory test disk may), and anything else is a
 // programming error and panics.
 func seamFS(fsys any) fileSystem {
 	if fsys == nil {
@@ -158,16 +142,6 @@ func seamFS(fsys any) fileSystem {
 	return f
 }
 
-// mustLoaded returns ls as the *LoadedSnapshot every caller of
-// internal/snaprestore passes; anything else is a programming error and panics.
-func mustLoaded(ls any) *LoadedSnapshot {
-	p, ok := ls.(*LoadedSnapshot)
-	if !ok {
-		panic(fmt.Sprintf("snapshot: snaprestore passed %T, want *snapshot.LoadedSnapshot", ls))
-	}
-	return p
-}
-
 // loadSnapshotStreamedWith is [LoadSnapshotFullFS] for a caller that restores
 // the snapshot into a graph: it reads through fsys and verifies and decodes every component except
 // properties.bin and edgehandles.bin, which it leaves on disk. Its
@@ -175,7 +149,7 @@ func mustLoaded(ls any) *LoadedSnapshot {
 // empty; [restoreProperties] and [restoreEdgeHandles] stream those components
 // into the graph. The snapshot directory must stay unchanged until both have
 // returned. It is the loader store/recovery opens a store with, through
-// internal/snaprestore (the simulator passes its own fileSystem there).
+// internal/snaprestore (a test may pass its own fileSystem there).
 func loadSnapshotStreamedWith(fsys fileSystem, dir string) (LoadedSnapshot, error) {
 	return loadSnapshotFullWith(fsys, dir, true)
 }
@@ -272,7 +246,7 @@ func restoreProperties(ls *LoadedSnapshot, sink snaprestore.PropertySink) (int, 
 // [ReadEdgeHandles] checks it, but nothing is applied (the published-snapshot
 // verification, [verifyPublishedWith]).
 //
-// Errors are those of [ApplyEdgeHandlesToGraph], plus [ErrCorrupted] for a
+// Errors are those of the deleted ApplyEdgeHandlesToGraph, plus [ErrCorrupted] for a
 // malformed or mismatching file. After any error the graph behind sink must be
 // discarded, as for [restoreProperties].
 func restoreEdgeHandles(ls *LoadedSnapshot, sink snaprestore.EdgeHandleSink) error {

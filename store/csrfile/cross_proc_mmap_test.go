@@ -1,4 +1,4 @@
-package csrfile
+package csrfile_test
 
 import (
 	"fmt"
@@ -10,8 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
@@ -30,9 +31,9 @@ func init() {
 		}
 		path := args[0]
 
-		r, err := Open(path)
+		r, err := csrfile.Open(path)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "csrfile-mmap-readers: Open: %v\n", err)
+			fmt.Fprintf(os.Stderr, "csrfile-mmap-readers: csrfile.Open: %v\n", err)
 			return 1
 		}
 		defer func() {
@@ -91,15 +92,11 @@ func TestCSRFile_CrossProc_MmapNeighbours(t *testing.T) {
 
 	// Build the csrfile.
 	shape := shapegen.BarabasiAlbert(200, 3, 42)
-	g, err := shape.Build(adjlist.Config{})
-	if err != nil {
-		t.Fatalf("shapegen.Build: %v", err)
-	}
-	c := csr.BuildFromAdjList(g.AdjList())
+	c := csr.BuildFromAdjList(shapeAdj(t, shape))
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "graph.csrfile")
-	if _, err := WriteToFile[int64](path, c); err != nil {
+	if _, err := csrfile.WriteToFile[int64](path, c); err != nil {
 		t.Fatalf("WriteToFile: %v", err)
 	}
 

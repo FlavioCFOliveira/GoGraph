@@ -317,6 +317,7 @@ func (op *OptionalApply) Close() error {
 	innerErr := op.inner.Close()
 	op.outerRow = nil
 	op.outBuf = nil
+	op.pull = nil // the row of a child that was not read to its end
 	if outerErr != nil {
 		return outerErr
 	}

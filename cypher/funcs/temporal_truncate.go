@@ -19,310 +19,273 @@ package funcs
 //   - Source kinds: DateValue, LocalDateTimeValue, DateTimeValue, TimeValue,
 //     LocalTimeValue.
 //   - Fields overrides: every numeric/string component the constructor maps
-//     accept. Unknown keys are ignored.
+//     accept, in the range they accept; any other key is an error.
 
 import (
 	"strings"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/calendar"
 )
 
-// truncateUnit truncates t to the start of the named unit, preserving the
-// original location. Unknown units leave t unchanged.
-//
-// wide unit switch is uniform and the alternative (a lookup table) trades clarity for indirection
-func truncateUnit(t time.Time, unit string) time.Time {
-	loc := t.Location()
-	switch strings.ToLower(unit) {
-	case "millennium":
-		y := (t.Year() / 1000) * 1000
-		return time.Date(y, 1, 1, 0, 0, 0, 0, loc)
-	case "century":
-		y := (t.Year() / 100) * 100
-		return time.Date(y, 1, 1, 0, 0, 0, 0, loc)
-	case "decade":
-		y := (t.Year() / 10) * 10
-		return time.Date(y, 1, 1, 0, 0, 0, 0, loc)
-	case "year":
-		return time.Date(t.Year(), 1, 1, 0, 0, 0, 0, loc)
-	case "weekyear":
-		// Truncate to the Monday of ISO week 1 of the source's ISO year.
-		// ISO year may differ from calendar year at the boundaries
-		// (e.g. 1984-01-01 is in ISO year 1983).
-		isoYear, _ := t.ISOWeek()
-		jan4 := time.Date(isoYear, 1, 4, 0, 0, 0, 0, loc)
-		wd := int(jan4.Weekday())
-		if wd == 0 {
-			wd = 7
-		}
-		monday := jan4.AddDate(0, 0, -(wd - 1))
-		return time.Date(monday.Year(), monday.Month(), monday.Day(), 0, 0, 0, 0, loc)
-	case "quarter":
-		m := ((int(t.Month())-1)/3)*3 + 1
-		return time.Date(t.Year(), time.Month(m), 1, 0, 0, 0, 0, loc)
-	case "month":
-		return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, loc)
-	case "week":
-		// ISO 8601 week starts on Monday.
-		wd := int(t.Weekday())
-		if wd == 0 {
-			wd = 7
-		}
-		return time.Date(t.Year(), t.Month(), t.Day()-(wd-1), 0, 0, 0, 0, loc)
-	case "day":
-		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
-	case "hour":
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, loc)
-	case "minute":
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, loc)
-	case "second":
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, loc)
-	case "millisecond":
-		ns := (t.Nanosecond() / 1_000_000) * 1_000_000
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), ns, loc)
-	case "microsecond":
-		ns := (t.Nanosecond() / 1_000) * 1_000
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), ns, loc)
-	case "nanosecond":
-		return t
-	}
-	return t
+// truncateUnits are the units of truncation. A unit of the date needs a source with a
+// date, and one below the day a source with a time of day; a day needs either.
+var truncateUnits = map[string]struct{ ofDate, ofTime bool }{
+	"millennium": {ofDate: true}, "century": {ofDate: true}, "decade": {ofDate: true},
+	"year": {ofDate: true}, "weekyear": {ofDate: true}, "quarter": {ofDate: true},
+	"month": {ofDate: true}, "week": {ofDate: true},
+	"day":  {ofDate: true, ofTime: true},
+	"hour": {ofTime: true}, "minute": {ofTime: true}, "second": {ofTime: true},
+	"millisecond": {ofTime: true}, "microsecond": {ofTime: true}, "nanosecond": {ofTime: true},
 }
 
-// sourceToTime converts a temporal value to a [time.Time]. The returned
-// location matches the source kind: DateTimeValue and TimeValue carry their
-// own zone offset; every other kind is anchored to UTC. Time-only kinds
-// (TimeValue, LocalTimeValue) project their nanoseconds onto a synthetic
-// 1970-01-01 epoch date so the same time.Time-based truncation machinery
-// applies uniformly.
-//
-// TimeValue.Nanos is a wall-clock count (nanoseconds since midnight in the
-// value's own offset zone), not a UTC instant — so we decompose it into
-// h/m/s/ns and place those components directly in the FixedZone, otherwise
-// time.Unix(0, nanos).In(loc) would shift the wall clock by the offset and
-// localtime/time.truncate('hour', time(...timezone:+01:00), {}) would return
-// 13:00 instead of 12:00 (Temporal9 [4]/[5]).
-func sourceToTime(v expr.Value) (time.Time, bool) {
+// truncateWall truncates t, a date and time without zone held in UTC, to the start of
+// the unit, a key of [truncateUnits].
+func truncateWall(t time.Time, unit string) time.Time {
+	y, m, d := t.Date()
+	day := func(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 0, 0, 0, 0, time.UTC) }
+	switch unit {
+	case "millennium":
+		return day(y/1000*1000, 1, 1)
+	case "century":
+		return day(y/100*100, 1, 1)
+	case "decade":
+		return day(y/10*10, 1, 1)
+	case "year":
+		return day(y, 1, 1)
+	case "weekyear": // Monday of week 1, which holds 4 January
+		isoYear, _ := t.ISOWeek()
+		return day(isoYear, 1, 5-calendar.ISOWeekday(day(isoYear, 1, 4)))
+	case "quarter":
+		return day(y, (m-1)/3*3+1, 1)
+	case "month":
+		return day(y, m, 1)
+	case "week":
+		return day(y, m, d+1-calendar.ISOWeekday(t))
+	case "day":
+		return day(y, m, d)
+	case "hour":
+		return t.Add(-time.Duration(t.Minute())*time.Minute - time.Duration(t.Second())*time.Second - time.Duration(t.Nanosecond()))
+	case "minute":
+		return t.Add(-time.Duration(t.Second())*time.Second - time.Duration(t.Nanosecond()))
+	case "second":
+		return t.Add(-time.Duration(t.Nanosecond()))
+	case "millisecond":
+		return t.Add(-time.Duration(t.Nanosecond() % 1_000_000))
+	case "microsecond":
+		return t.Add(-time.Duration(t.Nanosecond() % 1_000))
+	}
+	return t // nanosecond
+}
+
+// truncateSource splits a temporal value into the date and time that it shows, held in
+// UTC, and its zone, UTC for a value without one. A value without a date is on
+// 1970-01-01, and one without a time is at midnight.
+func truncateSource(v expr.Value) (wall time.Time, loc *time.Location, hasDate, hasTime, ok bool) {
 	switch s := v.(type) {
 	case expr.DateValue:
-		return s.ToTime(), true
+		return s.ToTime(), time.UTC, true, false, true
 	case expr.LocalDateTimeValue:
-		return s.T, true
+		return s.T, time.UTC, true, true, true
 	case expr.DateTimeValue:
-		return s.T, true
+		h, mn, sec := s.T.Clock()
+		wall = time.Date(s.T.Year(), s.T.Month(), s.T.Day(), h, mn, sec, s.T.Nanosecond(), time.UTC)
+		return wall, s.T.Location(), true, true, true
 	case expr.LocalTimeValue:
-		h, mn, sec, ns := splitNanos(s.Nanos)
-		return time.Date(1970, 1, 1, h, mn, sec, ns, time.UTC), true
+		return time.Unix(0, s.Nanos).UTC(), time.UTC, false, true, true
 	case expr.TimeValue:
-		loc := time.FixedZone("offset", int(s.OffsetSec))
-		h, mn, sec, ns := splitNanos(s.Nanos)
-		return time.Date(1970, 1, 1, h, mn, sec, ns, loc), true
+		return time.Unix(0, s.Nanos).UTC(), time.FixedZone("offset", int(s.OffsetSec)), false, true, true
 	}
-	return time.Time{}, false
+	return time.Time{}, nil, false, false, false
 }
 
-// applyOverrides applies each (key, value) entry in fields to t. Keys are
-// matched case-insensitively against the standard temporal component names.
-// Unknown keys are silently ignored — the caller has already validated the
-// source kind.
-//
-// timezone overrides require a [time.Location] passed via newLoc. When
-// newLoc is nil and the override is present, the function falls back to
-// time.UTC.
-//
-// openCypher fields is a flat dispatch; splitting per kind would obscure the contract
-func applyOverrides(t time.Time, fields expr.MapValue) time.Time {
-	if fields == nil {
-		return t
+// overrideKeys maps the lower-case form of a component to its name: the fields of a
+// truncation match in any case.
+var overrideKeys = func() map[string]string {
+	m := map[string]string{}
+	for _, k := range [...]string{
+		"year", "timezone", "hour", "minute", "second", "millisecond", "microsecond", "nanosecond",
+	} {
+		m[k] = k
 	}
-	year, month, day := t.Year(), int(t.Month()), t.Day()
-	hour, minute, second := t.Hour(), t.Minute(), t.Second()
-	// Decompose the nanosecond-of-second into hierarchical components
-	// (millisecond-of-second, microsecond-of-millisecond, nanosecond-of-
-	// microsecond). The openCypher truncate override applies each sub-
-	// second key independently — `{nanosecond: 2}` after truncate to the
-	// millisecond keeps the truncated ms value and just sets the sub-
-	// microsecond nanoseconds, producing e.g. .645000002.
-	nsRaw := t.Nanosecond()
-	ms := nsRaw / 1_000_000
-	us := (nsRaw / 1_000) % 1_000
-	nsec := nsRaw % 1_000
-	loc := t.Location()
-	// dayOfWeek is applied after year/month/day so it adjusts the final date
-	// by the difference between the requested ISO weekday and the current
-	// weekday (1=Mon..7=Sun). A negative value disables the adjustment.
-	dayOfWeek := -1
+	for _, k := range dateKeys {
+		m[strings.ToLower(k.key)] = k.key
+	}
+	return m
+}()
+
+// overrideMap returns fields with the names of its components, without the null ones.
+// A null "timezone" stays, for [components.zone] to refuse.
+func overrideMap(fields expr.MapValue) expr.MapValue {
+	m := make(expr.MapValue, len(fields)+2)
 	for k, v := range fields {
-		iv, isInt := intArg(v)
-		switch strings.ToLower(k) {
-		case "year":
-			if isInt {
-				year = int(iv)
-			}
-		case "month":
-			if isInt {
-				month = int(iv)
-			}
-		case "day":
-			if isInt {
-				day = int(iv)
-			}
-		case "dayofweek":
-			if isInt {
-				dayOfWeek = int(iv)
-			}
-		case "hour":
-			if isInt {
-				hour = int(iv)
-			}
-		case "minute":
-			if isInt {
-				minute = int(iv)
-			}
-		case "second":
-			if isInt {
-				second = int(iv)
-			}
-		case "millisecond":
-			if isInt {
-				ms = int(iv)
-			}
-		case "microsecond":
-			if isInt {
-				us = int(iv)
-			}
-		case "nanosecond":
-			if isInt {
-				nsec = int(iv)
-			}
-		case "timezone":
-			if s, ok := v.(expr.StringValue); ok {
-				// openCypher accepts named zones ("Europe/Stockholm"),
-				// fixed offsets ("+01:00") and the "Z"/"UTC" aliases —
-				// time.LoadLocation handles only the first. parseTimezone
-				// String covers all three; on parse failure we keep the
-				// source's existing location rather than silently
-				// substituting UTC, mirroring zoneFromMap.
-				if l, ok2 := parseTimezoneString(string(s)); ok2 {
-					loc = l
-				}
-			}
+		if name, ok := overrideKeys[strings.ToLower(k)]; ok {
+			k = name
+		}
+		if !expr.IsNull(v) || k == "timezone" {
+			m[k] = v
 		}
 	}
-	ns := ms*1_000_000 + us*1_000 + nsec
-	out := time.Date(year, time.Month(month), day, hour, minute, second, ns, loc)
-	if dayOfWeek >= 1 && dayOfWeek <= 7 {
-		cur := int(out.Weekday())
-		if cur == 0 {
-			cur = 7
+	return m
+}
+
+// truncation is the outcome of a truncate function before it takes its type.
+type truncation struct {
+	date       expr.DateValue
+	h, m, s, n int
+	loc        *time.Location
+}
+
+// truncate implements X.truncate(unit, source [, fields]) for the function fn, whose
+// result has a date, a time of day or both. ok is false for a null argument.
+//
+// The fields replace components of the truncated value with the rules of a component map
+// on that value as a base. A part of a second keeps the larger parts that the unit keeps:
+// {nanosecond: 2} after a truncation to the millisecond gives .645000002.
+func truncate(fn, typ string, keys temporalKeyGroups, args []expr.Value) (out truncation, ok bool, err error) {
+	unit, source, fields, ok, err := extractTruncateArgs(fn, args)
+	if err != nil || !ok {
+		return out, false, err
+	}
+	wall, loc, hasDate, hasTime, _ := truncateSource(source)
+	u, known := truncateUnits[strings.ToLower(unit)]
+	wantDate, wantTime := keys&keysDate != 0, keys&keysTime != 0
+	switch {
+	case !known:
+		return out, false, componentError(fn, "no such unit: %.64q", unit)
+	case !wantTime && !u.ofDate, !wantDate && !u.ofTime:
+		return out, false, componentError(fn, "the unit %s is not supported for %s", unit, typ)
+	case wantDate && !hasDate, (!wantDate || !u.ofDate) && !hasTime:
+		return out, false, componentError(fn, "a %s cannot be truncated to the %s as a %s", source.Kind(), unit, typ)
+	}
+	wall = truncateWall(wall, strings.ToLower(unit))
+	m := overrideMap(fields)
+	delete(m, "date")
+	delete(m, "time")
+	if err := checkTemporalMapKeys(fn, typ, m, keys); err != nil {
+		return out, false, err
+	}
+	c := components{fn, m}
+	if l, given, err := c.zone(); err != nil {
+		return out, false, err
+	} else if given {
+		loc = l
+	}
+	out.loc = loc
+	if wantDate {
+		if out.date, err = c.overrideDate(wall); err != nil {
+			return out, false, err
 		}
-		out = out.AddDate(0, 0, dayOfWeek-cur)
 	}
-	return out
+	if wantTime {
+		keepFraction(m, strings.ToLower(unit), wall.Nanosecond())
+		m["time"] = expr.LocalTimeValue{Nanos: nanosOfDay(wall)}
+		if out.h, out.m, out.s, out.n, err = c.clock(); err != nil {
+			return out, false, err
+		}
+	}
+	return out, true, nil
 }
 
-// intArg coerces an expr.Value to int64, accepting both IntegerValue and
-// FloatValue (truncated). Returns false for any other kind.
-func intArg(v expr.Value) (int64, bool) {
-	switch n := v.(type) {
-	case expr.IntegerValue:
-		return int64(n), true
-	case expr.FloatValue:
-		return int64(n), true
-	}
-	return 0, false
+// overrideDate returns the date of wall with the components of the map.
+func (c components) overrideDate(wall time.Time) (expr.DateValue, error) {
+	d, err := c.dateOn(expr.DateFromTime(wall), true)
+	return expr.DateValue(d), err
 }
 
-// extractTruncateArgs validates the (unit, source [, fields]) tuple and
-// returns the unit string, the time.Time, and the fields map (which may
-// be nil).
-func extractTruncateArgs(fn string, args []expr.Value) (string, time.Time, expr.MapValue, expr.Value, error) {
+// keepFraction adds to m the part of the fraction ns that a truncation to unit keeps and
+// that the parts of a second in m, all smaller, do not replace.
+func keepFraction(m expr.MapValue, unit string, ns int) {
+	c := components{m: m}
+	switch {
+	case !c.has("microsecond", "nanosecond") || c.has("millisecond"):
+	case unit == "millisecond":
+		m["millisecond"] = expr.IntegerValue(ns / 1_000_000)
+	case (unit == "microsecond" || unit == "nanosecond") && !c.has("microsecond"):
+		m["microsecond"] = expr.IntegerValue(ns / 1_000)
+	}
+}
+
+// extractTruncateArgs checks the arguments (unit, source [, fields]) of fn; ok is false
+// when the unit or the source is null.
+func extractTruncateArgs(fn string, args []expr.Value) (unit string, source expr.Value, fields expr.MapValue, ok bool, err error) {
 	if len(args) < 2 || len(args) > 3 {
-		return "", time.Time{}, nil, nil, &ArityError{Function: fn, Got: len(args), Want: "2..3"}
+		return "", nil, nil, false, &ArityError{Function: fn, Got: len(args), Want: "2..3"}
 	}
 	if expr.IsNull(args[0]) || expr.IsNull(args[1]) {
-		return "", time.Time{}, nil, expr.Null, nil
+		return "", nil, nil, false, nil
 	}
 	unitV, ok := args[0].(expr.StringValue)
 	if !ok {
-		return "", time.Time{}, nil, nil, &TypeError{Function: fn, ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
+		return "", nil, nil, false, &TypeError{Function: fn, ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	src, ok := sourceToTime(args[1])
-	if !ok {
-		return "", time.Time{}, nil, nil, &TypeError{Function: fn, ArgIndex: 1, Got: args[1].Kind(), Want: "Date/DateTime/LocalDateTime/Time/LocalTime"}
+	if _, _, _, _, ok := truncateSource(args[1]); !ok {
+		return "", nil, nil, false, &TypeError{Function: fn, ArgIndex: 1, Got: args[1].Kind(), Want: "Date/DateTime/LocalDateTime/Time/LocalTime"}
 	}
-	var fields expr.MapValue
-	if len(args) == 3 {
-		if expr.IsNull(args[2]) {
-			fields = nil
-		} else if m, ok := args[2].(expr.MapValue); ok {
-			fields = m
-		} else {
-			return "", time.Time{}, nil, nil, &TypeError{Function: fn, ArgIndex: 2, Got: args[2].Kind(), Want: "Map"}
+	if len(args) == 3 && !expr.IsNull(args[2]) {
+		if fields, ok = args[2].(expr.MapValue); !ok {
+			return "", nil, nil, false, &TypeError{Function: fn, ArgIndex: 2, Got: args[2].Kind(), Want: "Map"}
 		}
 	}
-	return string(unitV), src, fields, nil, nil
+	return string(unitV), args[1], fields, true, nil
 }
 
 // fnDateTruncate implements date.truncate(unit, source [, fields]).
 func fnDateTruncate(args []expr.Value) (expr.Value, error) {
-	unit, t, fields, early, err := extractTruncateArgs("date.truncate", args)
-	if err != nil || early != nil {
-		return early, err
+	t, ok, err := truncate("date.truncate", "Date", keysDate, args)
+	if err != nil || !ok {
+		return nullOnNil(err)
 	}
-	t = truncateUnit(t, unit)
-	t = applyOverrides(t, fields)
-	return expr.DateFromTime(t), nil
+	return t.date, nil
 }
 
 // fnDateTimeTruncate implements datetime.truncate(unit, source [, fields]).
 func fnDateTimeTruncate(args []expr.Value) (expr.Value, error) {
-	unit, t, fields, early, err := extractTruncateArgs("datetime.truncate", args)
-	if err != nil || early != nil {
-		return early, err
+	t, ok, err := truncate("datetime.truncate", "DateTime", keysDate|keysTime|keysTimezone, args)
+	if err != nil || !ok {
+		return nullOnNil(err)
 	}
-	t = truncateUnit(t, unit)
-	t = applyOverrides(t, fields)
-	return expr.DateTimeValue{T: t}, nil
+	return expr.NewDateTime(t.date.Year, t.date.Month, t.date.Day, t.h, t.m, t.s, t.n, t.loc), nil
 }
 
 // fnLocalDateTimeTruncate implements localdatetime.truncate(unit, source [, fields]).
 func fnLocalDateTimeTruncate(args []expr.Value) (expr.Value, error) {
-	unit, t, fields, early, err := extractTruncateArgs("localdatetime.truncate", args)
-	if err != nil || early != nil {
-		return early, err
+	t, ok, err := truncate("localdatetime.truncate", "LocalDateTime", keysDate|keysTime, args)
+	if err != nil || !ok {
+		return nullOnNil(err)
 	}
-	t = truncateUnit(t, unit)
-	t = applyOverrides(t, fields)
-	// LocalDateTime drops the timezone — re-anchor to UTC.
-	t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
-	return expr.LocalDateTimeValue{T: t}, nil
+	return expr.NewLocalDateTime(t.date.Year, t.date.Month, t.date.Day, t.h, t.m, t.s, t.n), nil
 }
 
-// fnTimeTruncate implements time.truncate(unit, source [, fields]).
+// fnTimeTruncate implements time.truncate(unit, source [, fields]). A named zone counts
+// with its offset at the instant of the source or, given in the fields, at the current one.
 func fnTimeTruncate(args []expr.Value) (expr.Value, error) {
-	unit, t, fields, early, err := extractTruncateArgs("time.truncate", args)
-	if err != nil || early != nil {
-		return early, err
+	t, ok, err := truncate("time.truncate", "Time", keysTime|keysTimezone, args)
+	if err != nil || !ok {
+		return nullOnNil(err)
 	}
-	t = truncateUnit(t, unit)
-	t = applyOverrides(t, fields)
-	_, off := t.Zone()
-	nanos := int64(t.Hour())*int64(time.Hour) + int64(t.Minute())*int64(time.Minute) +
-		int64(t.Second())*int64(time.Second) + int64(t.Nanosecond())
-	return expr.TimeValue{Nanos: nanos, OffsetSec: int32(off)}, nil
+	at := StatementNow()
+	if source, ok := args[1].(expr.DateTimeValue); ok && t.loc == source.T.Location() {
+		at = source.T
+	}
+	_, off := at.In(t.loc).Zone()
+	return expr.NewTime(t.h, t.m, t.s, t.n, off), nil
 }
 
 // fnLocalTimeTruncate implements localtime.truncate(unit, source [, fields]).
 func fnLocalTimeTruncate(args []expr.Value) (expr.Value, error) {
-	unit, t, fields, early, err := extractTruncateArgs("localtime.truncate", args)
-	if err != nil || early != nil {
-		return early, err
+	t, ok, err := truncate("localtime.truncate", "LocalTime", keysTime, args)
+	if err != nil || !ok {
+		return nullOnNil(err)
 	}
-	t = truncateUnit(t, unit)
-	t = applyOverrides(t, fields)
-	nanos := int64(t.Hour())*int64(time.Hour) + int64(t.Minute())*int64(time.Minute) +
-		int64(t.Second())*int64(time.Second) + int64(t.Nanosecond())
-	return expr.LocalTimeValue{Nanos: nanos}, nil
+	return expr.NewLocalTime(t.h, t.m, t.s, t.n), nil
+}
+
+// nullOnNil returns err, or null when it is nil.
+func nullOnNil(err error) (expr.Value, error) {
+	if err != nil {
+		return nil, err
+	}
+	return expr.Null, nil
 }

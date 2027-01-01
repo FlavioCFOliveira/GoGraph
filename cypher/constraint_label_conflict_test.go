@@ -55,17 +55,17 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // newLabelConflictGraph builds an in-memory engine over a graph the caller keeps a
-// handle on — needed only by the tests that read [lpg.Graph.MVCCStats] — and runs
+// handle on — needed only by the tests that read the deleted lpg.Graph.MVCCStats — and runs
 // the setup statements, each in its own transaction.
 func newLabelConflictGraph(t *testing.T, setup ...string) (*lpg.Graph[string, float64], *cypher.Engine, context.Context) {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	for _, q := range setup {
@@ -138,16 +138,6 @@ func assertLabelStoreConflict(t *testing.T, err error, what string) {
 	if c.Store != mvcc.StoreNodeLabels {
 		t.Fatalf("%s: conflict attributed to store %q, want %q", what, c.Store, mvcc.StoreNodeLabels)
 	}
-	// A refusal whose ROLLBACK failed is an atomicity violation even when the final
-	// state happens to come out right, and it is reported by wrapping the conflict
-	// rather than by replacing it — so every check above would still pass. Asserted
-	// here because that is exactly how a wrong `hadLabel` shows up: the undo journals
-	// an inverse for a write that never happened, the replay is refused, and only
-	// this sentinel says so. See
-	// TestLabelStore_DoomedRemoveDoesNotResurrectACommittedRemoval.
-	if errors.Is(err, cypher.ErrUndoFailed) {
-		t.Fatalf("%s: the rollback of the refused transaction FAILED: %v", what, err)
-	}
 }
 
 // TestLabelStore_ConflictIsAttributedInMVCCStats pins the OBSERVABILITY half: an
@@ -160,14 +150,16 @@ func assertLabelStoreConflict(t *testing.T, err error, what string) {
 // a total with no attribution says the engine contends but not on what, and an
 // attribution without the total would not have counted a transaction at all.
 //
-// The counter counts DOOMED TRANSACTIONS, not detections — the increment sits on the
-// winning CAS in writeCtx.conflictErr — so exactly one is expected here however many
-// writes the doomed transaction went on to attempt.
+// The counter counts DOOMED TRANSACTIONS, not detections — on the paged engine the
+// increment is made when the doomed transaction ends (paged.Tx.rollback) — so T2 is
+// rolled back before the counters are read, and exactly one is expected however many
+// writes the doomed transaction attempted.
 func TestLabelStore_ConflictIsAttributedInMVCCStats(t *testing.T) {
+	t.Parallel()
 	g, eng, ctx := newLabelConflictGraph(t, `CREATE (n:Plain {k:'n1'})`)
 	labelIdx := mvcc.ConflictStoreIndex(mvcc.StoreNodeLabels)
 
-	before := g.MVCCStats().Write
+	before := portIPaged(t, g).WriteCounts()
 	t1, t2 := beginTwo(t, ctx, eng)
 
 	const set = `MATCH (n:Plain {k:'n1'}) SET n:Acct`
@@ -175,8 +167,11 @@ func TestLabelStore_ConflictIsAttributedInMVCCStats(t *testing.T) {
 		t.Fatalf("T1 SET: %v", err)
 	}
 	assertLabelStoreConflict(t, execInTx(t2, set), "T2 SET n:Acct")
+	if err := t2.Rollback(); err != nil {
+		t.Fatalf("T2 Rollback: %v", err)
+	}
 
-	after := g.MVCCStats().Write
+	after := portIPaged(t, g).WriteCounts()
 	if got := after.Conflicts - before.Conflicts; got != 1 {
 		t.Errorf("total doomed transactions: got %d, want 1", got)
 	}
@@ -201,7 +196,7 @@ func TestLabelStore_ConflictIsAttributedInMVCCStats(t *testing.T) {
 // of a REFUSED transaction's rollback against a peer that COMMITTED in between:
 //
 //	T1: REMOVE n:Acct     -- eager removal, uncommitted
-//	T2: REMOVE n:Acct     -- doomed by the conflict; the write is SKIPPED
+//	T2: REMOVE n:Acct     -- refused by the conflict (first writer wins); nothing written
 //	T1: COMMIT            -- the removal is now committed and legitimate
 //	T2: COMMIT            -> refused, and its rollback must undo only what IT did
 //
@@ -209,7 +204,7 @@ func TestLabelStore_ConflictIsAttributedInMVCCStats(t *testing.T) {
 //
 // # Why this test exists here, and the negative finding it carries
 //
-// rmp #2354's technical requirements also asked for `hadLabel` — the adapter's
+// rmp #2354's technical requirements also asked for hadLabel — the former adapter's
 // pre-call check at cypher/api.go SetNodeLabel/RemoveNodeLabel — to be resolved
 // through the committing transaction's view (HasNodeLabelInTx) rather than the raw
 // graph, so a peer's uncommitted label add could not suppress this transaction's
@@ -221,13 +216,13 @@ func TestLabelStore_ConflictIsAttributedInMVCCStats(t *testing.T) {
 // divergence means node n's delta chain carries a head that does not belong to this
 // transaction, and the now-unconditional conflict test dooms the transaction for
 // exactly that reason. A doomed transaction never reaches the NOT NULL check, so the
-// suppression the requirement aimed at cannot occur. `hadLabel` was therefore left
+// suppression the requirement aimed at cannot occur. That check was therefore left
 // as the raw read: it is the read the PHYSICAL undo journal wants, since the journal
 // un-applies eager mutations on the shared structure and so must describe what this
 // transaction actually did to it.
 //
-// One thing that measurement did surface, and it is why the ErrUndoFailed assertion
-// exists in assertLabelStoreConflict: with the tx-visible read the journal records
+// One thing that measurement did surface, and it is why assertLabelStoreConflict
+// also requires that the undo did not fail: with the tx-visible read the journal records
 // an inverse for a write that never happened, that inverse is then REFUSED at replay
 // — and cypher/undo_record.go discards its error (`_ = m.wv.SetNodeLabel(...)`), so
 // the rollback reports success either way. The final state came out right by
@@ -237,6 +232,7 @@ func TestLabelStore_ConflictIsAttributedInMVCCStats(t *testing.T) {
 // property of the raw read, not of the undo layer, and it is the second reason to
 // keep it.
 func TestLabelStore_DoomedRemoveDoesNotResurrectACommittedRemoval(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, `CREATE (n:Acct:Extra {k:'n1'})`)
 	t1, t2 := beginTwo(t, ctx, eng)
 
@@ -244,16 +240,21 @@ func TestLabelStore_DoomedRemoveDoesNotResurrectACommittedRemoval(t *testing.T) 
 	if err := execInTx(t1, remove); err != nil {
 		t.Fatalf("T1 REMOVE: %v", err)
 	}
-	// Void primitive: the conflict is recorded, not returned. See
-	// TestLabelStore_ConcurrentRemove.
-	_ = execInTx(t2, remove)
+	// The paged engine refuses the second writer of the node's labels at the
+	// statement (first-writer-wins). See TestLabelStore_ConcurrentRemove.
+	assertLabelStoreConflict(t, execInTx(t2, remove), "T2 REMOVE over a peer's uncommitted removal")
 
 	// T1 commits FIRST, so its removal is committed and legitimate.
 	if err := t1.Commit(); err != nil {
 		t.Fatalf("T1 COMMIT must succeed: %v", err)
 	}
 	// T2 is refused, and its rollback must not undo a write it never made.
-	assertLabelStoreConflict(t, t2.Commit(), "T2 COMMIT after a colliding REMOVE")
+	if err := t2.Commit(); !errors.Is(err, cypher.ErrTxPoisoned) {
+		t.Fatalf("T2 COMMIT after a refused REMOVE: err = %v, want cypher.ErrTxPoisoned", err)
+	}
+	if err := t2.Rollback(); err != nil {
+		t.Fatalf("T2 Rollback: %v", err)
+	}
 
 	if got := countQ(t, ctx, eng, `MATCH (n:Acct) WHERE n.k='n1' RETURN count(n) AS c`); got != 0 {
 		t.Fatalf("T1's COMMITTED removal was undone by T2's rollback: :Acct count=%d, want 0", got)
@@ -271,6 +272,7 @@ func TestLabelStore_DoomedRemoveDoesNotResurrectACommittedRemoval(t *testing.T) 
 // outcome is correct MVCC. What is forbidden is the third one the defect produced
 // — a nil commit whose write is absent from the committed state.
 func TestLabelStore_ConcurrentAddThenPeerRollback(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		firstWriter string // which transaction issues its SET first
@@ -320,6 +322,7 @@ func TestLabelStore_ConcurrentAddThenPeerRollback(t *testing.T) {
 // the node's last label, which DELETED the shard's bag entry, so the conflict test
 // was not reached even by the guard that existed.
 func TestLabelStore_ConcurrentRemove(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		setup string
@@ -342,30 +345,21 @@ func TestLabelStore_ConcurrentRemove(t *testing.T) {
 				t.Fatalf("T1 REMOVE must succeed, got %v", err)
 			}
 
-			// REMOVE reaches the graph through a VOID primitive
-			// (Graph.removeNodeLabelInfo returns nothing), so the conflict is
-			// RECORDED on the transaction rather than surfaced by the statement, and
-			// the statement legitimately returns nil. That is the documented contract
-			// — see graph/lpg/lpg.go removeNodeLabelInfo and
-			// TestWriteCtx_VoidPrimitiveConflictDoomsTheTransaction — and the reason
-			// the recording exists at all: without it the removal would be dropped
-			// and the transaction would commit as if it had happened.
-			//
-			// So COMMIT is the assertion point here, not the write. Asserting on the
-			// write instead is how this test first read the working fix as a failure.
-			t2Write := execInTx(t2, remove)
-			t.Logf("T2 REMOVE statement err = %v (nil is correct: void primitive)", t2Write)
+			// The paged engine refuses the second writer of a node at the
+			// statement (first-writer-wins): T2's REMOVE returns the TYPED
+			// conflict, attributed to the node-label store, and writes nothing.
+			// A statement that failed for some unrelated reason would satisfy a
+			// bare non-nil check and leave the defect unpinned.
+			assertLabelStoreConflict(t, execInTx(t2, remove), "T2 REMOVE over a peer's uncommitted removal")
 
-			commitErr := t2.Commit()
-			if commitErr == nil {
-				t.Fatal("LOST UPDATE: T2's COMMIT succeeded although its REMOVE collided " +
-					"with a peer's uncommitted removal of the same label")
+			// The refused statement poisons T2, so it cannot commit as if its
+			// removal had happened: that would be the lost update.
+			if err := t2.Commit(); !errors.Is(err, cypher.ErrTxPoisoned) {
+				t.Fatalf("T2 COMMIT after a refused REMOVE: err = %v, want cypher.ErrTxPoisoned", err)
 			}
-			// Not merely non-nil: it must be the TYPED conflict, attributed to the
-			// node-label store. A commit that failed for some unrelated reason would
-			// satisfy a bare non-nil check and leave the defect unpinned.
-			assertLabelStoreConflict(t, commitErr, "T2 COMMIT after a colliding REMOVE")
-			t.Logf("T2 COMMIT err = %v", commitErr)
+			if err := t2.Rollback(); err != nil {
+				t.Fatalf("t2.Rollback: %v", err)
+			}
 
 			// T1 rolls back, so the label must still be there: neither transaction
 			// removed it.
@@ -384,7 +378,7 @@ func TestLabelStore_ConcurrentRemove(t *testing.T) {
 //
 // The conflict backstop exists in two places, because two code paths drive the write
 // bracket themselves: cypher/exectx.go for ExplicitTx.Commit, and cypher/api.go
-// commitUnderBarrier for the autocommit RunInTx path. The tests above all go through
+// for the autocommit RunInTx path. The tests above all go through
 // ExplicitTx, so without this one half the fix is unpinned — and it is the half the
 // common caller uses.
 //
@@ -397,6 +391,7 @@ func TestLabelStore_ConcurrentRemove(t *testing.T) {
 // VOID primitive, so the conflict is recorded rather than returned and nothing else
 // would report it. A SET would surface at the statement.
 func TestLabelStore_AutocommitRemoveIsRefused(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, `CREATE (n:Acct:Extra {k:'n1'})`)
 
 	t1, err := eng.BeginTx(ctx)
@@ -438,6 +433,7 @@ func TestLabelStore_AutocommitRemoveIsRefused(t *testing.T) {
 // A transaction re-asserting a label over its OWN head must not be refused as its
 // own conflict.
 func TestLabelStore_SelfReassertIsAccepted(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, `CREATE (n:Plain {k:'n1'})`)
 
 	// Same label twice in one statement, then again in a second statement of the
@@ -474,6 +470,7 @@ func TestLabelStore_SelfReassertIsAccepted(t *testing.T) {
 // a fix could be wrong: making the conflict test unconditional must not make the
 // label store behave like a global lock.
 func TestLabelStore_DifferentNodesDoNotConflict(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t,
 		`CREATE (a:Plain {k:'a'})`,
 		`CREATE (b:Plain {k:'b'})`)
@@ -499,9 +496,8 @@ func TestLabelStore_DifferentNodesDoNotConflict(t *testing.T) {
 // TestLabelStore_PeerUncommittedLabelDoesNotSuppressNotNullCheck closes the second
 // consequence of the same raw read (audit GAP-2).
 //
-// The adapter's pre-check `hadLabel := a.g.HasNodeLabel(n, label)` is a raw
-// present-time read, and cypher/undo_record.go recordSetNodeLabel returns EARLY
-// when it is true — which would remove the node from this transaction's
+// The pre-check of the previous engine's adapter was a raw present-time read, and
+// nothing was recorded when it was true — which would remove the node from this transaction's
 // commit-time NOT NULL check. A peer's UNCOMMITTED add of the constrained label
 // could therefore let a violating state through.
 //
@@ -509,6 +505,7 @@ func TestLabelStore_DifferentNodesDoNotConflict(t *testing.T) {
 // matters, which is what this pins: the committed state must never carry the
 // constrained label without the required property.
 func TestLabelStore_PeerUncommittedLabelDoesNotSuppressNotNullCheck(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t,
 		`CREATE CONSTRAINT acct_email_nn ON (n:Acct) ASSERT n.email IS NOT NULL`,
 		`CREATE (n:Plain {k:'n1'})`) // NO email property

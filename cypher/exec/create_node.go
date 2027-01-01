@@ -7,23 +7,12 @@ package exec
 // the new node's NodeID to a new column in the row. When no NodeVar is given
 // the row passes through without extension.
 //
-// # Node key generation
+// # Node keys
 //
-// lpg.Graph[string, float64] uses arbitrary strings as user-facing node
-// identifiers. Cypher CREATE does not require a user-visible stable key;
-// the runtime only needs a NodeID to refer to the node downstream. We
-// generate a unique string key per created node using a monotonic counter
-// embedded in the operator. The generated key has the form
-// "__cx_<hex>" and is stored as a hidden internal key; downstream
-// operators reference the node by the emitted NodeID (IntegerValue), not
-// by the string key.
-//
-// The counter is process-local; across process restarts it would reset to
-// zero and collide with __cx_<hex> keys interned by an earlier process and
-// reloaded via WAL / snapshot recovery. To defend against that, the first
-// CreateNode.Init in each process seeds the counter from the maximum
-// __cx_<hex> suffix present in the mapper, advancing it via a CAS loop. The
-// seed runs once per process (sync.Once) so the O(N) cost is amortised.
+// Cypher names a created node by its NodeID only. A mutator whose nodes need no user key
+// ([KeylessNodeCreator], the paged engine's) is given none. For any other [GraphMutator] the
+// operators mint a unique key, "__cx_<hex>" or "__cx_merge_<hex>", from the graph's
+// [lpg.KeySequence] ([mintNodeKey]).
 //
 // # Side effects
 //
@@ -46,6 +35,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 )
 
 // ErrPropertyValueIsNull is the sentinel returned by [parsePropValue] when
@@ -85,9 +75,10 @@ var ErrNullListElement = errors.New("exec: InvalidPropertyType: a list containin
 var ErrEntityPropertyValue = errors.New("exec: InvalidPropertyType: a node, relationship or path is not a valid property value")
 
 // ErrUnsupportedPropertyValue is returned for a value kind that has no
-// property encoding and is none of the kinds the other refusals name. No such
-// kind exists today; the sentinel keeps a future kind a refusal rather than a
-// silently dropped entry (rmp #2958).
+// property encoding and is none of the kinds the other refusals name (rmp
+// #2958), and for a date or a local date-time that no constructor builds and
+// that the store could only change, such as an expr.DateValue of February 30
+// (rmp #4000).
 var ErrUnsupportedPropertyValue = errors.New("exec: InvalidPropertyType: the value kind is not a valid property value")
 
 // isInvalidPropertyValueErr reports whether err is one of the hard
@@ -134,7 +125,11 @@ func exprScalarToProperty(v expr.Value) (lpg.PropertyValue, error) {
 		return lpg.BoolValue(bool(x)), nil
 	case expr.DateValue, expr.LocalDateTimeValue, expr.DateTimeValue,
 		expr.LocalTimeValue, expr.TimeValue, expr.DurationValue:
-		return temporalProp(x), nil
+		pv, ok := temporalprop.Property(x)
+		if !ok {
+			return lpg.PropertyValue{}, ErrUnsupportedPropertyValue
+		}
+		return pv, nil
 	case expr.PointValue:
 		return lpg.PointValue(lpg.Point{SRID: x.SRID, X: x.X, Y: x.Y, Z: x.Z}), nil
 	case expr.ListValue, expr.MapValue:
@@ -147,12 +142,11 @@ func exprScalarToProperty(v expr.Value) (lpg.PropertyValue, error) {
 }
 
 // synthKeyPrefix is the fixed prefix of every synthetic node key produced by
-// [CreateNode.freshNodeKey]. Kept as a constant so the sequence-seeding scan in
-// [maxSynthKeySuffix] and the formatter in [CreateNode.freshNodeKey] cannot
-// drift apart.
+// [mintNodeKey]. Kept as a constant so the sequence-seeding scan in
+// [maxSynthKeySuffix] and the formatter in [mintNodeKey] cannot drift apart.
 const synthKeyPrefix = synthkey.Prefix
 
-// mergeKeyInfix is the extra segment [Merge.freshNodeKey] inserts between
+// mergeKeyInfix is the extra segment the MERGE operators give [mintNodeKey] between
 // synthKeyPrefix and the hex counter, so merge-created keys take the form
 // "__cx_merge_<hex>" while CreateNode keys are "__cx_<hex>". Both operators
 // draw from the target graph's [lpg.KeySequence]; the infix only distinguishes
@@ -194,6 +188,9 @@ type CreateNode struct {
 	// on the branch that hands the child's row straight out, so the caller's row
 	// and this scratch never alias past the return.
 	childRow Row
+	// propScratch is the conversion buffer of the one-write creation
+	// ([createNode]), reused across rows.
+	propScratch []PropEntry
 }
 
 // propLiteral is a pre-parsed key/value pair from a literal property map
@@ -268,7 +265,7 @@ func (op *CreateNode) WithParams(params map[string]expr.Value) (*CreateNode, err
 	}
 	props, err := propMapWithParams(op.propsMap, params, false)
 	if err != nil {
-		return nil, fmt.Errorf("exec: CreateNode: parse properties %q: %w", propMapText(op.propsMap), err)
+		return nil, fmt.Errorf("exec: CreateNode: parse properties %q: %w", propMapTextAsWritten(op.propsMap, params), err)
 	}
 	op.params = params
 	op.props = props
@@ -326,25 +323,16 @@ func (op *CreateNode) Next(out *Row) (bool, error) {
 	}
 
 	// UNIQUE is reserved inside SetNodeProperty, at the mutator choke point
-	// (rmp #2358). The labels are attached BEFORE any property is written, below,
-	// so the property write sees the node's full label set and reserves under
-	// exactly the constraints the new node is subject to. A violation aborts the
-	// statement and the undo log removes the partially built node, so the CREATE is
-	// still all-or-nothing.
-	nodeKey := op.freshNodeKey()
-	nodeID, err := op.mutator.AddNode(nodeKey)
+	// (rmp #2358). The labels are attached BEFORE any property is written
+	// ([createNode]), so the property write sees the node's full label set and
+	// reserves under exactly the constraints the new node is subject to. A
+	// violation aborts the statement, and the storage abort (the paged engine
+	// writes the node, its labels and its properties as one record version)
+	// removes the partially built node, so the CREATE is still
+	// all-or-nothing.
+	nodeID, err := createNode(op.mutator, "", op.labels, props, &op.propScratch)
 	if err != nil {
 		return false, err
-	}
-	for _, lbl := range op.labels {
-		if err := op.mutator.SetNodeLabel(nodeKey, lbl); err != nil {
-			return false, err
-		}
-	}
-	for _, p := range props {
-		if err := op.mutator.SetNodeProperty(nodeKey, p.key, p.value); err != nil {
-			return false, err
-		}
 	}
 
 	// Build output row: child columns + optional NodeID column.
@@ -395,16 +383,20 @@ func mergeProps(static []propLiteral, fn PropsEvalFn, row Row) ([]propLiteral, e
 	return merged, nil
 }
 
-// freshNodeKey returns a "__cx_<hex>" key that op.mutator's graph does not
-// hold (see [mintNodeKey]). The key is never visible to Cypher callers; only
-// the NodeID is emitted into the row.
-func (op *CreateNode) freshNodeKey() string {
-	return mintNodeKey(op.mutator, "")
-}
-
 // maxMintStep caps the stride [mintNodeKey] grows to while skipping keys the
 // graph already holds.
 const maxMintStep = 1 << 20
+
+// SynthKeyMinter is an optional capability of a [GraphMutator] that hands out
+// synthetic-key values from a block its writer owns (sprint 382 decision
+// D599): concurrent writers then mint keys in disjoint ranges, which a
+// B+tree keyed by the key bytes places in different leaves. The values are
+// drawn from the mutator's [lpg.KeySequence], so they are distinct from every
+// other value the sequence hands out. ok is false when no value can be given
+// (the transaction cannot write); the caller then draws from the sequence.
+type SynthKeyMinter interface {
+	NextSynthKeyValue() (v uint64, ok bool)
+}
 
 // mintNodeKey returns synthKeyPrefix + infix + hex(n) for a value n drawn from
 // the target graph's [lpg.KeySequence] such that the key is not interned in m's
@@ -440,9 +432,21 @@ func mintNodeKey(m GraphMutator, infix string) string {
 		return synthKeyPrefix + infix + strconv.FormatUint(local.Add(1), 16)
 	}
 	seq := m.KeySequence()
+	bm, _ := m.(SynthKeyMinter)
 	step := uint64(1)
 	for {
-		key := synthKeyPrefix + infix + strconv.FormatUint(seq.Add(step), 16)
+		// The first candidate comes from the writer's own block when the
+		// mutator has one (D599); a probe hit strides through the shared
+		// sequence, whose values are distinct from every block's.
+		var v uint64
+		var ok bool
+		if bm != nil && step == 1 {
+			v, ok = bm.NextSynthKeyValue()
+		}
+		if !ok {
+			v = seq.Add(step)
+		}
+		key := synthKeyPrefix + infix + strconv.FormatUint(v, 16)
 		if _, taken := m.ResolveNodeID(key); !taken {
 			return key
 		}
@@ -460,9 +464,9 @@ func mintNodeKey(m GraphMutator, infix string) string {
 //
 // Cost is O(N) over the distinct keys in the graph, once per graph. A nil
 // mutator is a no-op, so the operators stay usable in unit tests built without
-// a mutator.
+// a mutator, and a [KeylessNodeCreator] needs no minted key.
 func seedNodeKeySequence(m GraphMutator) {
-	if m == nil {
+	if _, keyless := m.(KeylessNodeCreator); keyless || m == nil {
 		return
 	}
 	m.KeySequence().SeedOnce(func() uint64 { return maxSynthKeySuffix(m) })
@@ -486,8 +490,7 @@ func maxSynthKeySuffix(m GraphMutator) uint64 {
 }
 
 // parseSynthKeySuffix returns the numeric hex suffix of a synthetic node key
-// minted by either [CreateNode.freshNodeKey] (form "__cx_<hex>") or
-// [Merge.freshNodeKey] (form "__cx_merge_<hex>"). It returns (0, false) when
+// minted for either CREATE (form "__cx_<hex>") or MERGE (form "__cx_merge_<hex>"). It returns (0, false) when
 // key does not match either synthetic-key pattern, when the suffix is empty,
 // or when the suffix is not a valid hexadecimal uint64.
 //
@@ -679,7 +682,7 @@ func parseWholeMapParam(s string, params map[string]expr.Value) ([]propLiteral, 
 	}
 	mv, isMap := v.(expr.MapValue)
 	if !isMap {
-		return nil, fmt.Errorf("TypeError: property map parameter $%s: expected a Map but was %s", name, v.Kind())
+		return nil, &expr.EvalError{Msg: fmt.Sprintf("TypeError: property map parameter $%s: expected a Map but was %s", name, v.Kind())}
 	}
 	// null-valued entries are reported separately by exprMapValueToEntries; on
 	// CREATE they are simply omitted (a null property assignment is a no-op).

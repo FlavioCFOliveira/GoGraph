@@ -7,8 +7,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
@@ -17,12 +17,12 @@ import (
 // into a NodeID-indexed slice aligned with the CSR MaxNodeID boundary.
 // LFR uses "community_id" (not "block_id") as the property key.
 // Slots with no mapping remain -1.
-func lfrGroundTruth(g *lpg.Graph[int, int64], a *adjlist.AdjList[int, int64], n int) []int {
+func lfrGroundTruth(g *lpg.Graph[int, int64], a *lpgtest.Projection[int, int64], n int) []int {
 	gt := make([]int, n)
 	for i := range gt {
 		gt[i] = -1
 	}
-	a.Mapper().Walk(func(id graph.NodeID, key int) bool {
+	a.Walk(func(id graph.NodeID, key int) bool {
 		prop, ok := g.GetNodeProperty(key, "community_id")
 		if ok {
 			v, ok2 := prop.Int64()
@@ -71,13 +71,14 @@ func TestLeiden_LFR_MuSweep(t *testing.T) {
 				tc.muPct, // muPercent
 				42,       // seed
 			).Build(adjlist.Config{})
+			lpgtest.Own(t, g)
 			if err != nil {
 				// LFR is a rejection sampler; some parameter combinations
 				// can fail. Skip rather than fail hard so CI stays green.
 				t.Skipf("LFR Build failed (mu=%d%%): %v", tc.muPct, err)
 			}
-			a := g.AdjList()
-			c := csr.BuildFromAdjList(a).BuildSymmetric()
+			a := lpgtest.Project(t, g)
+			c := a.CSR.BuildSymmetric()
 
 			p := Leiden(c, DefaultLeidenOptions())
 

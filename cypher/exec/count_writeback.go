@@ -33,10 +33,10 @@ func (b *CountBuffer) MarkDirty(m count.DirtyMark) { b.dirty = append(b.dirty, m
 // just updated exactly is still marked non-exact when the same commit also trips
 // the budget on it. A nil cs is safe: the buffer is discarded without panicking.
 //
-// Commit must run inside the write visibility barrier (visMu.Lock, after the WAL
-// fsync succeeds) so the count update becomes visible atomically with the graph
-// writes it describes — the durable-then-visible seam the secondary-index
-// fan-out uses.
+// Commit was written to run inside the former engine's write visibility
+// barrier, after the WAL fsync, so the count update became visible atomically
+// with the graph writes it describes. CountBuffer has no user in the module: the
+// paged engine keeps its counts in its own count store.
 //
 // # What that requirement is, and what it is NOT (rmp #2303, MVCC B1)
 //

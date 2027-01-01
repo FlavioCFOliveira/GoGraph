@@ -1,8 +1,12 @@
 # CSR File Format (v1)
 
-This document specifies the binary, mmap-friendly on-disk format
-used by GoGraph's Tier 2 (out-of-core) CSR storage. The format is
-versioned and stable.
+This document specifies the binary, mmap-friendly on-disk format of
+GoGraph's Tier 2 csrfile (`store/csrfile`). Its role is read-only
+analytic export of a graph's adjacency, not storage: the store is the
+paged engine ([`storage-format-v1.md`](storage-format-v1.md)), and a
+csrfile is produced from it by `csrfile.ExportFromStore` or from an
+in-RAM CSR by `csrfile.WriteToFile` ([`tier2.md`](tier2.md)). The
+format is versioned.
 
 ## Design goals
 

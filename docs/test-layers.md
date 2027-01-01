@@ -6,15 +6,18 @@ strict supersets of the shallower ones.
 
 | Layer | Budget | Selector | Default? |
 |---|---|---|---|
-| `short` | < 60 s per package soft, 240 s hard (**enforced on `make ci`** — see below) | none (default) | yes — the default local run |
+| `short` | < 60 s per package soft, 240 s hard (**reported on `make ci`**, never blocking — see below) | none (default) | yes — the default local run |
 | `soak` | minutes | `-tags=soak` or `SOAK_FULL=1` | no |
-| `nightly` | hours | `-tags=nightly` or `GOGRAPH_NIGHTLY=1` | no |
+| `nightly` | hours | `-tags=soak,nightly` or `GOGRAPH_NIGHTLY=1` | no |
 
 The mapping is monotonic: the `soak` layer always includes the `short`
 layer; the `nightly` layer always includes both `short` and `soak`.
 There is no way to run a deeper layer alone, by design — a regression
 in the short layer must surface before the longer suites are even
 considered.
+
+The randomised test framework (`internal/testfw`), its seeds and its make targets are described in
+[test-framework.md](test-framework.md).
 
 ### The `drivercompat` suite
 
@@ -38,11 +41,29 @@ real driver connection per check. It is excluded from the default run so
 each remaining check fails are recorded in the file's own header, which
 is the authoritative list.
 
-### The short-layer budget, and what enforces it (rmp #2566, #2577, #2599)
+### Invariant build (`gograph_invariants`)
 
-The per-package cost budget is **enforced on the routine gate**: `test-short`
-pipes its output through `scripts/pkg_time_budget.sh`, so every `make ci` reads
-it. `SOFT_BUDGET` (60 s) warns; `HARD_BUDGET` (240 s) fails the run.
+`-tags=gograph_invariants` compiles the `store/kernel` cursor state machine
+(`store/kernel/invariants.go`): accessors of unpositioned, exhausted or closed
+cursors and a second `Close` panic with `kernel: <Cursor>.<Method> in state
+<State>`, closed cursors are not recycled, and bytes lent by `RelCursor.Weight`
+and `PropertyCursor.Text` are overwritten with 0xA5 when the cursor moves.
+It also compiles a check that every operator of a Cypher plan emits rows of as many
+columns as the planner counted for it (`internal/widthseam`): one column too many or too
+few puts the variables of the next clause on the wrong values. A row that differs ends
+the statement with `exec: invariant: …`.
+Default builds are unaffected. `make test-fw-invariants`, the last stage of `make ci`,
+runs the packages of the Makefile's `TESTFW_INVARIANTS_PKGS` under the tag.
+
+### The short-layer budget, and what reports it (rmp #2566, #2577, #2599, #3935)
+
+The per-package cost budget is **reported on the routine gate and fails nothing**:
+`test-short` pipes its output through `scripts/pkg_time_budget.sh`, so every
+`make ci` reads it. A package above `SOFT_BUDGET` (60 s) is listed; one above
+`HARD_BUDGET` (240 s) is listed again with its ceiling, and a regression becomes an
+`rmp` task. The script still fails (exit 2) when it reads no timing at all. Until
+2026-12-23 a package above `HARD_BUDGET` failed the run (rmp #3935); passages below
+that say the gate fired, or that a ceiling was breached, describe runs of that time.
 
 The script echoes the `go test` output through **verbatim** and reads the plain
 `ok<TAB>pkg<TAB>0.330s` summary lines, so **what you see on `make test-short` is
@@ -95,14 +116,15 @@ figures in this section are `-race` figures, and it stays the reference point if
 Every package over the soft budget is listed, with its measured cost and the
 reason. The reason is the same for all of them and it is measured, not asserted:
 **the race detector**, whose per-package amplification is what puts them over.
-Under coverage instrumentation only `internal/sim` exceeds 60 s at all. The
-eleven unmarked rows are the 2026-08-25 in-suite run; the marked row is a later,
-standalone addition explained under the table.
+Under coverage instrumentation no package exceeded 60 s except the deterministic
+simulator package, removed in rmp #3723. The
+unmarked rows are the 2026-08-25 in-suite run; the marked rows are later
+measurements explained under the table. Rows that name `examples/` are
+dated measurements: that tree was removed from the module in `678ffd0e`.
 
 | Package | `-race` | no `-race` | Amplification |
 |---|---|---|---|
-| `internal/sim` | 565.8 s | 103.9 s | 5.4× |
-| `cypher` | 321.7 s | 54.4 s | 5.9× |
+| `cypher` § | 1,486.9 s → **981.3 s** | 95.7 s (2026-12-17, not re-measured) | — |
 | `cypher/exec` ‡‡ | 177.8 s → **18.1 s** | 3.0 s → **1.3 s** | 58.4× → **13.6×** |
 | `bench/audit352` † | 180.6 s | 50.1 s | 3.6× |
 | `examples/26_social_scale_bench` | 167.8 s | 20.5 s | 8.2× |
@@ -111,17 +133,64 @@ standalone addition explained under the table.
 | `bench/cypher_scale` | 89.2 s | 16.7 s | 5.4× |
 | `examples/24_social_network_cli` | 86.5 s | 40.2 s | 2.2× |
 | `search` | 71.4 s | 35.2 s | 2.0× |
-| `cypher/tck` | 68.5 s | 7.9 s | 8.7× |
+| `cypher/tck` ¶ | 68.5 s → **121.9 s** | 7.9 s (not re-measured) | — |
 | `store/recovery` | 66.3 s | 58.6 s | 1.1× |
 
-Three packages exceed the 240 s hard ceiling — `internal/sim`, `cypher` and
-`bench/audit352` — and each carries a named override below. `cypher/exec` was a
+Two packages exceed the 240 s hard ceiling — `cypher` and `bench/audit352` —
+and each carries a named override below. `cypher/exec` was a
 fourth breach and is **not** on that list: it was fixed rather than accommodated
 (rmp #2672), and the reasoning is recorded under the table. `bench/audit352` is
 the one whose breach is invisible in this table, because the figure shown for it
 is standalone: its in-suite cost is recorded in the footnote. The other nine
 **warn and pass**: they are over the soft budget, which is what a soft budget is
 for.
+
+¶ **`cypher/tck`: re-measured on 2026-12-21 (rmp #3707).** With one paged store
+per scenario (rmp #3483) the package cost 216.2 s under `-race` at HEAD
+`ca6177f4` (load 3.5→7.6), 82 % of it creating the per-scenario store (159.6 s of
+the 194.7 s `TestTCKExecution`). The harness now creates one empty template
+store per suite and opens a copy per scenario: **121.9 s** under `-race`, PASS,
+3897/3897, `TestTCKExecution` 106.7 s, load 10.0 before / 7.6 after
+(`go test -race -count=1 ./cypher/tck/...`, graph data on the RAM drive). Under
+the 240 s hard ceiling, no override; warns against the 60 s soft budget.
+
+§ **`cypher`: re-measured on 2026-12-17, standalone (rmp #3597).** Since every
+test runs on the paged engine, the 2026-08-25 in-suite figures no longer describe
+the package. Measured at HEAD `e4535f09` (Apple M4, 10 cores, go1.27.5): the test
+binary prebuilt with `go test -race -c`, run alone with `GOGRAPH_PARALLEL_SUITE=1`,
+`-test.count=1` and its graph data on the RAM drive, so no compile ran inside the
+window. Under `-race`: **1,486.9 s** wall, PASS, load average 3.19 before / 9.51
+after (the binary's own parallel phase), max RSS 15.7 GB, peak memory footprint
+51.6 GB. Without `-race`, same procedure: **95.7 s**, PASS, load average 1.96
+before / 5.36 after. A second `-race` run of the same commit, 1,531.4 s and PASS,
+recorded no load average and is cited only (see "The override rule"). These are
+standalone figures and therefore **lower bounds** on the in-suite cost. The
+package took 5,004 s under `-race` at `632263ff` and 3,201 s after the rmp #3597
+test cuts; the rest of the fall came from engine fixes (the B+tree per-word
+atomic copy loops, the store-close release of rmp #3620).
+
+**Half the CPU time since 2026-12-25 (rmp #3623).** Tests that touch nothing
+process-wide run in parallel, tests that read the heap or a build counter run in a
+child process (`InOwnProcess`), and the fixtures are smaller. On three processors of
+the same host, beside other work, the package took 8,013 s of CPU under `-race`
+before and 4,068 s after, and 4,586 s and 1,900 s of wall time.
+`GOMAXPROCS=3 make test-short PACKAGES=./cypher` reported 2,801.4 s
+at a load average between 14 and 26, with one test failed on a time limit that has
+been raised since. These figures are for three processors and follow the load of the
+host.
+
+**Re-measured on 2026-12-29 with every processor (rmp #3623).** Tests added after the cut
+above were serial again: at `16485365` the serial tests took 1,580 s, five of them 647 s.
+The long ones are parallel now, those that read a counter, the allocations or the
+descriptors of the process in a child process. A test that crosses several lists takes
+a random part of the product in the short layer and all of it in the soak layer.
+Fixtures of thousands of nodes are written in one transaction, not in three for each
+node, and stores that a test opened are closed before it opens the next. Same procedure as on
+2026-12-17, beside other work on the host: **963.0 s**, PASS, load average 4.38 8.25 9.36
+before and 8.31 11.41 10.63 after; then, with the last changes, **981.3 s**, 4.11 5.50 7.55 before and
+10.65 12.58 10.50 after, with one test failed after 0.03 s on contradictory options of
+its store, corrected since. Max RSS 20.5 GB and 20.1 GB: the race detector keeps shadow
+memory for every address the heap has used.
 
 † `bench/audit352` did not exist on 2026-08-25 and its two figures were measured
 **standalone**, not in-suite, on 2026-08-29 on the rmp #2645 tree (the commit this
@@ -257,6 +326,42 @@ have.
 → 18.092 s** (−89.8 %; CPU 1583 s → 132 s), with the dominant test at
 173.57 s → 13.99 s and all 580 tests still passing.
 
+#### The real-disk exception: `internal/largerthanram`
+
+`internal/largerthanram` (sprint 382 task 3486, decisions D28 and D29) is the one
+suite whose graph data must **not** be on the RAM drive. It proves that the paged
+engine serves a store at least sixteen times its page cache while the process's
+memory stays within the store's budget plus a fixed overhead. A store on the RAM
+drive occupies the RAM the test must exceed, so the result would prove nothing.
+Its data therefore lives on the real disk `/Volumes/BKUP`.
+
+* **Layer:** soak. `TestLargerThanRAM` calls `testlayers.RequireSoak`, so the
+  short layer skips it.
+* **Data:** a 34 000-paper citation graph loaded through `store/txn`: about
+  630 MiB of data files (about 19.5 times the 32 MiB serving cache), plus up to
+  15 MiB of WAL, under `t.TempDir()`. The test removes it when it ends.
+* **Invocation:** `TMPDIR` and `GOTMPDIR` of the test process both point to a
+  real-disk directory, while the build artefacts stay on `/Volumes/BKUP` as
+  usual. Run at most 8 workers (`GOMAXPROCS=8`) and one package at a time (`-p 1`):
+
+  ```sh
+  D=/Volumes/BKUP/<run>/data; mkdir -p "$D"
+  SOAK_FULL=1 GOMAXPROCS=8 go test -p 1 -count=1 -timeout 15m \
+    -exec "env TMPDIR=$D GOTMPDIR=$D" ./internal/largerthanram/...
+  ```
+
+* **Memory bound:** the test samples the process footprint every 10 ms (Darwin
+  `ri_phys_footprint` through `proc_pid_rusage`; Linux `VmRSS`). It asserts the
+  peak against budget plus overhead only in a build without `-race`, because the
+  race detector's shadow memory lies outside the budget.
+* **Linux cgroup run:** `cgroup_linux_test.go` runs a reader child process in a
+  cgroup v2 child of `$GOGRAPH_LTR_CGROUP`, which must be a delegated directory
+  whose `cgroup.subtree_control` enables `memory`. The child runs under
+  `memory.max` = budget + overhead, with `memory.swap.max` = 0 and `GOMEMLIMIT`
+  set to the budget's Go-heap share. Without that variable, or on another
+  platform, the run is an environment-precondition skip, and the hard limit is
+  unverified on that host.
+
 #### The 1024-reader soak variant
 
 `cypher/exec/index_stress_soak_test.go` (`//go:build soak || nightly`,
@@ -293,8 +398,8 @@ entry**. Recorded here so it is not re-derived: the override rule would have rea
 the worst in-suite observation, 252.3 s, and produced 252.3 × 1.25 = 315.4 →
 **360 s**. It was rejected on three measured grounds.
 
-* It would have been a different *kind* of accommodation from the three existing
-  entries. `internal/sim`, `cypher` and `bench/audit352` are genuinely heavy
+* It would have been a different *kind* of accommodation from the existing
+  entries. `cypher` and `bench/audit352` are genuinely heavy
   packages doing real work; `cypher/exec` costs **1.334 s** without `-race`. Its
   budget problem was not size, it was one constant in one test.
 * It would not even have bought reliability. A 360 s ceiling sits above a single
@@ -368,6 +473,41 @@ than about the code. They are therefore cited but **excluded** from the
 worst-observed rule below. A measurement without its conditions cannot set a
 threshold.
 
+#### Why `cypher` and `bench/cypher_ldbc` cost more (rmp #3941)
+
+Standalone `-race` runs, one after the other with no other test or build running,
+on 2026-12-24 (file uploads overlapped the first two minutes of the first run,
+`bench/cypher_ldbc` at `e4535f09`): darwin/arm64, 10 cores, `GOGRAPH_PARALLEL_SUITE=1`, data on the RAM
+drive, exit 0 in all. From the second run on, the load average before a run is
+what the run before it left.
+
+| Package | Commit | Wall | Load average before | Load average after |
+|---|---|---|---|---|
+| `cypher` | `e4535f09` | 1,391.3 s | 2.76 3.14 3.66 | 7.27 7.88 5.72 |
+| `cypher` | `e8d3e1ed` | 1,888.1 s | 7.27 7.88 5.72 | 8.29 8.33 6.20 |
+| `cypher` | `e8d3e1ed`, without the 177 tests added since `e4535f09` | 1,400.2 s | 8.29 8.33 6.20 | 7.51 7.80 6.25 |
+| `bench/cypher_ldbc` | `823230fa`, the engine before the paged one | 17.6 s | 3.41 3.50 4.91 | 2.93 3.39 4.84 |
+| | | 17.5 s | 3.70 3.38 3.99 | 3.21 3.29 3.94 |
+| `bench/cypher_ldbc` | `e4535f09` | 343.2 s | 4.32 6.70 7.17 | 3.01 4.21 5.80 |
+| | | 342.6 s | 2.93 3.39 4.84 | 3.64 3.47 4.37 |
+| `bench/cypher_ldbc` | `e8d3e1ed` | 344.6 s | 3.01 4.21 5.80 | 3.41 3.50 4.91 |
+| | | 344.7 s | 3.64 3.47 4.37 | 3.70 3.38 3.99 |
+
+* **`cypher`: the added tests are the whole increase.** They cost 488 s of the
+  497 s; without them the package takes 0.6 % more than before, which one run of
+  each cannot tell from noise. Two small engine costs measured on their own,
+  planning an uncached statement and opening a store, are rmp #3963 and #3964.
+* **`bench/cypher_ldbc`: the paged engine is the cause, not a later change.** The
+  package has the same tests at both later commits and takes 0.5 % more. Its time
+  is the building of its graphs, one implicit transaction per `AddNode`,
+  `SetNodeLabel` and `SetNodeProperty` call. A CPU profile of the `-race` run gives
+  33 % to system calls, 27 % to parking and waking threads and 29 % to the race
+  detector.
+
+`bench/cypher_ldbc` is therefore listed above the 240 s ceiling in every run. It has
+no override: the report fails nothing. Neither do these figures change the ceiling
+of `cypher`, which is derived as stated below.
+
 #### The override rule
 
 `PKG_HARD_BUDGET_OVERRIDES` entries are **one stated rule, not a number fitted
@@ -376,8 +516,7 @@ this document × 1.25, rounded up to the whole minute.
 
 | Package | Worst in-suite | × 1.25 | Ceiling |
 |---|---|---|---|
-| `internal/sim` | 602.9 s | 753.6 s | **780 s** |
-| `cypher` | 321.7 s | 402.1 s | **420 s** |
+| `cypher` § | 981.3 s | 1,226.6 s | **1,260 s** |
 | `bench/audit352` | 328.7 s | 410.9 s | **420 s** |
 
 There is deliberately **no `cypher/exec` entry**, though it breached the ceiling
@@ -388,22 +527,33 @@ version is that the package costs 1.334 s without `-race`, so an override would
 have raised the ceiling for 579 cheap tests in order to accommodate one
 expensive one.
 
-**Worst-observed, not last-measured.** `internal/sim` has been recorded in-suite
-on this hardware at 545.8 s, 557.4 s, 564.0 s, 565.8 s and 602.9 s — a **10.5 %
-spread** — and twice more at 600.7 s and 601.7 s, both of which were
-`panic: test timed out` against the old 600 s default and so are *lower bounds*
-on the real cost. A ceiling fitted to whichever run happened to be measured
-would false-red on a busier day; 780 s leaves **29 %** headroom over the worst of
-them while still tripping on a genuine 25 % cost regression, and stays far clear
-of `SHORT_TIMEOUT` (30 m).
+**Worst-observed, not last-measured.** A ceiling fitted to whichever run
+happened to be measured would report a false breach on a busier day; the rule reads the worst
+recorded figure, and the × 1.25 margin still trips on a genuine 25 % cost
+regression.
 
-The `cypher` figure was **re-derived when its second observation arrived**, which
-is what the single-observation caveat was for. Two in-suite runs on 2026-08-25,
+§ **The `cypher` entry is derived from a STANDALONE figure, explicitly (rmp
+#3597).** The rule reads in-suite figures, and none exists for the package on the
+paged engine: obtaining one requires a complete `make ci` run. The entry
+therefore applies the rule to the worse of the two load-qualified standalone
+measurements of 2026-12-29, 981.3 s × 1.25 = 1,226.6 s → **1,260 s**, and a
+standalone figure is a lower bound on the in-suite one. The figures before that
+day describe a package whose tests cost twice as much (rmp #3623), and do not count:
+from 2026-12-17 the entry was 1,860 s, from 1,486.9 s. The first in-suite
+`make ci` measurement replaces this figure under the rule, exactly as the
+`bench/audit352` entry was corrected when its in-suite figures arrived.
+
+The rule reads a figure taken with every processor of the reference host. The runs on
+three processors, up to 2,801.4 s, and one on eight, 1,085.8 s, are cited only.
+
+Before 2026-12-17 the `cypher` entry was 420 s, from 321.7 s. That figure was
+**re-derived when its second observation arrived**, which is what the
+single-observation caveat was for. Two in-suite runs on 2026-08-25,
 both with load recorded, gave **276.4 s and 321.7 s** — a **16 %** swing, against
-`internal/sim`'s **0.3 %** (564.0 s and 565.8 s) across the same pair. Mid-sized
-packages vary far more run to run than the big one does, because their co-tenancy
+**0.3 %** for the largest package of that run across the same pair. Mid-sized
+packages vary far more run to run than the biggest do, because their co-tenancy
 changes with scheduling order. That is also why the global 240 s ceiling, not a
-per-package one, is the right instrument for everything below these three.
+per-package one, is the right instrument for everything below these two.
 
 `bench/audit352` was added under rmp #2670 and is the one entry here that
 corrects **no regression**. The package had no entry, so it was gated by the
@@ -417,9 +567,9 @@ global ceiling for the reason the `Makefile` comment gives: an accommodation has
 to stay visible per package, or it silently starts covering the next package to
 drift over.
 
-Two things about this entry are worth keeping in view. First, **420 s is not
-`cypher`'s 420 s** — the two ceilings coincide by arithmetic, not by kinship, and
-neither constrains the other. Second, the package is a *purpose-built audit
+Two things about this entry are worth keeping in view. First, it coincided with
+`cypher`'s former 420 s by arithmetic, not by kinship; neither ceiling ever
+constrained the other, and `cypher`'s was 1,860 s from 2026-12-17 and is 1,260 s since 2026-12-29. Second, the package is a *purpose-built audit
 harness*, so a cost regression in it is a regression in an instrument rather than
 in the module; the right response to it drifting again is to gate more sweeps to
 the soak layer, as #2652 and #2667 already did, not to raise this number.
@@ -452,6 +602,9 @@ The four together measured **92.8 s → 3.8 s** wall and **105 s → 3 s** CPU
 
 #### `examples/` and `bench/` short-layer cuts (rmp #2618, #2992)
 
+Historical record: `examples/` no longer exists (removed in `678ffd0e`); the
+`examples/` rows below are the measurements of 2026-11-26.
+
 Measured on 2026-11-26 (M4, 10 cores, RAM drive, shared host): each package's
 `go test -race -c` binary run standalone, `GOGRAPH_PARALLEL_SUITE=1`, medians of 3
 alternating before/after runs. Every reduced size or window was checked with a
@@ -467,11 +620,15 @@ it did before. The moved tests run under
 | `examples/26_social_scale_bench` | 56.8 s → 24.5 s | 61 s → 27 s | `TestCyclicJoinExercise` runs at rings of 400 and 1 200 users; `TestCyclicJoinExerciseAtExampleScales` (soak) at 4 000 and 12 000. One shared run serves four tests that each drove an identical run. |
 | `examples/24_social_network_cli` | 26.6 s → 13.7 s | 34 s → 13 s | The plandiff tests share two runs instead of three, at one timed run per scenario arm (`plandiffConfig.timingRuns`); the subcommand still times three. |
 | `examples/20_concurrent_reads` | 13.3 s → 8.2 s | 56 s → 30 s | One shared default run serves `TestRun`, `TestDeterministic` and the 8-worker arm of `TestConcurrencyInvariant`. |
-| `bench/cypher_ldbc` | 26.4 s → 19.0 s | 33 s → 23 s | `TestLabelIntersectBenchAgree` builds its 300 000-node fixture once for both engine arms. |
+| `bench/cypher_ldbc` | 26.4 s → 19.0 s (345 s on the paged engine, rmp #3941) | 33 s → 23 s | `TestLabelIntersectBenchAgree` builds its 300 000-node fixture once for both engine arms. |
 
 The seven together: **419.8 s → 209.4 s** wall and **800 s → 329 s** CPU (the `bench/contention` after-figure is the median of 3 later runs).
 
 #### Second pass, and the examples leave the per-push gate (rmp #2618, #3172)
+
+Historical record: the 38 packages named here were removed with `examples/`
+(`678ffd0e`), and the `test-examples` target and the `./examples/...` filter of
+`test-short` were removed from the Makefile with them (rmp #3561).
 
 **Packages that left the per-push gate.** All 38 packages under `./examples/`.
 `test-short` (and therefore `make ci`) now tests every package except
@@ -545,55 +702,6 @@ in-suite one. The reported breaches were in-suite at load 5-7, where
 the in-suite figures now clear their ceilings needs an in-suite `make ci` run,
 which was not run here.
 
-#### Where `internal/sim` spends its time
-
-Recorded so the next person does not re-derive it. Whole package,
-`go test -race -count=1 -v`, quiet host, 2026-08-25: **974 top-level tests** (22
-skipped), **570.1 s** summed against a ~530 s wall.
-
-| Test | Cost | Share |
-|---|---|---|
-| `TestSchemaMutation_NonVacuityGatesAreNotVerdicts` | 97.20 s | 17.1 % |
-| `TestCypherSurface_Scenario_Passes` | 34.09 s | 6.0 % |
-| `TestMVCCSessionsCrash_Deterministic` | 25.58 s | 4.5 % |
-| `TestMVCCSessions_IsolationGreen20Seeds` | 25.56 s | 4.5 % |
-| `TestMergeRel_MultiSeed` | 19.82 s | 3.5 % |
-| *top 20 combined* | *331.4 s* | *58.1 %* |
-
-**Re-measured 2026-11-26 (rmp #2559, #3152).** Standalone, `-race`, the package
-split into two `test2json` shards on a RAM drive (load 4–7), HEAD `8cfc7db1`:
-**1036 top-level tests, 774.8 s wall, 1241 s user** — 37 % above the August
-figure. The NonVacuity sweep alone grew to **167.9 s**. Most of the package's
-cost is one engine cost: every `InvariantChecker.Check` after a commit rebuilds
-the `cypher` CSR pair and its relationship-type column, because the pair cache is
-keyed on the reader's `startTS` and 79 % of those commits do not change topology
-(rmp #3167). After removing bit-reproducible duplicate runs (schema-mutation
-DefaultSeed ×6 → 2, type-coverage ×4 → 1, merge-rel and index-diversity ×2 → 1,
-production profile ×3 → 1) and the per-message decoder allocation in the sim
-`WireClient`: **1029 tests, 695.0 s wall, 1094 s user**, all passing. No scenario
-left the short layer.
-
-| Test (2026-11-26, after) | Cost |
-|---|---|
-| `TestSchemaMutation_NonVacuityGatesAreNotVerdicts` | 160.3 s |
-| `TestMVCCSessionsCrash_Deterministic` | 38.7 s |
-| `TestMVCCSessionsCrash_SplitLifePairSeeds` | 24.0 s |
-| `TestMVCCSessions_NoParallelEdgeAbort_SeedSweep` | 23.2 s |
-| `TestMergeRel_MultiSeed` | 22.1 s |
-
-**The package was re-baselined rather than split, and that was a coverage
-decision, not an arithmetic one.** Removing even the single largest test leaves
-~433 s — still above the old 420 s figure — so no surgical cut reaches the
-ceiling; the remaining 954 tests hold the other 41.9 %. Moving the battery to
-`soak` was rejected because this document requires it to run under `-race` on
-**every** push to preserve the ACID/DST guarantee, and trading that for a cost
-target inverts the correct-before-fast order.
-
-The drift is real and is why the gate now runs: rmp #2577 measured **818 tests /
-460.9 s** at commit `147e28e4` on 2026-08-20. Five days later the same package is
-**974 tests / 570.1 s** — +19 % tests, +24 % cost, unremarked, because nothing on
-the routine path was reading the number.
-
 #### What rmp #2566 found, kept as the record
 
 Until rmp #2566 this section claimed the budget was "enforced, not merely
@@ -609,8 +717,8 @@ exactly the same way as a passing one.** `internal/scriptgate` holds the
 regression tests, which fail on the tree described above.
 
 When a package approaches the budget, split it or move its slow cases to the
-`soak` layer rather than relaxing the threshold — unless, as with `internal/sim`,
-moving it would cost coverage the layer exists to provide. Then re-baseline
+`soak` layer rather than relaxing the threshold — unless moving it would cost
+coverage the layer exists to provide. Then re-baseline
 deliberately, with the measurement recorded here.
 
 ## How a test selects its layer
@@ -669,7 +777,7 @@ near-instant; the cost is the `t.Skip` call itself.
 | Variable / tag | Effect |
 |---|---|
 | `-tags=soak` | activates the soak layer at compile time |
-| `-tags=nightly` | activates the nightly layer at compile time (and implies soak) |
+| `-tags=nightly` | activates the nightly layer at compile time. `testlayers.RequireSoak` admits its tests too, but a file with `//go:build soak` is **not** compiled: pass `-tags=soak,nightly` for both |
 | `SOAK_FULL=1` | activates the soak layer at runtime via the helpers |
 | `GOGRAPH_NIGHTLY=1` | activates the nightly layer at runtime via the helpers (and implies soak) |
 | `GOGRAPH_PARALLEL_SUITE=1` | declares that packages are being tested **in parallel**, so `testlayers.RequireQuietMachine` skips wall-clock/throughput/CPU-time assertions. Set by `test-short` and `cover-gate`; deliberately NOT set by `test-timing`. Detected by PRESENCE, not value — an empty expansion still counts as set, so a Makefile slip cannot silently re-enable a timing gate under load (rmp #2517) |
@@ -680,36 +788,20 @@ existing scripts and developer aliases continue to work.
 
 ### Diagnostic tags — not layers
 
-Two further tags select *assertion* builds rather than test layers. They
-do not admit or exclude tests by workload cost; they compile extra
-run-time checks into the library itself, and the tests that pin those
-checks are tagged to match.
+One further tag selects an *assertion* build rather than a test layer. It
+does not admit or exclude tests by workload cost; it compiles extra run-time
+checks into the library itself, and the tests that pin those checks are
+tagged to match.
 
 | Tag | Effect |
 |---|---|
 | `-tags=gograph_debug` | compiles the development-only assertions into the library |
-| `-race` | implies the barrier re-entrancy guard, in addition to the Go race detector |
 
-Two assertions are currently gated this way:
+One assertion is gated this way: the **integer-distance overflow assertion**
+in `search/` (`overflow_assert_enabled.go` / `_disabled.go`), which panics
+when a Bellman-Ford or Johnson relaxation wraps around.
 
-- The **integer-distance overflow assertion** in `search/`
-  (`overflow_assert_enabled.go` / `_disabled.go`), which panics when a
-  Bellman-Ford or Johnson relaxation wraps around. Gated on
-  `gograph_debug` alone.
-- The **barrier re-entrancy guard** in `graph/lpg/`
-  (`reentrancy_enabled.go` / `reentrancy_disabled.go`), which turns a
-  same-goroutine nested `Graph.View` / `Graph.ApplyAtomically` — an
-  engine-wide deadlock — into an immediate panic. Gated on
-  `race || gograph_debug`, so the local gate (`go test -race ./...`,
-  run by `make ci`) enforces it on every change. It is excluded from
-  released binaries because identifying the calling goroutine needs a
-  `runtime.Stack` call that measured **97–99 % of every `Graph.View`**
-  (2088 ns against 4.0 ns for the RWMutex pair it guards, plus a 64 B
-  allocation per call) and serialised readers on the Go runtime's
-  process-global `debuglock`.
-
-Reach for `-tags=gograph_debug` when diagnosing a suspected engine
-freeze or a wrapped path distance in a build where `-race` is too slow.
+Reach for `-tags=gograph_debug` when diagnosing a wrapped path distance.
 
 The two mechanisms are independent: build tags gate compilation, env
 vars gate runtime behaviour of helpers. A test guarded by
@@ -726,18 +818,21 @@ discipline is enforced by tooling, not folklore.
 
 | Target | Layer | Equivalent command |
 |---|---|---|
-| `make test-short` | short | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) <every package but ./examples/...> \| bash scripts/pkg_time_budget.sh` |
-| `make test-examples` | short (examples) | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) ./examples/... \| bash scripts/pkg_time_budget.sh` — not a member of `make ci` |
+| `make test-short` | short | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) <every package> \| bash scripts/pkg_time_budget.sh` |
 | `make test-timing` | short (serial phase) | `go test -race -count=1 -p 1 -timeout=$(TIMING_TIMEOUT) -run '$(TIMING_RUN)' $(TIMING_PKGS)` |
 | `make test-uninstrumented` | short (uninstrumented phase) | `go test -count=1 -p 1 -timeout=$(UNINSTR_TIMEOUT) $(UNINSTR_PKGS)` |
+| `make test-fw-invariants` | short (invariant build) | `go test -race -count=1 -timeout=$(SHORT_TIMEOUT) -tags=gograph_invariants $(TESTFW_INVARIANTS_PKGS)` |
 | `make test-soak` | soak | `go test -race -count=1 -timeout=$(SOAK_TIMEOUT) -tags=soak ./...` |
-| `make test-nightly` | nightly | `go test -race -count=1 -timeout=$(NIGHTLY_TIMEOUT) -tags=nightly ./...` |
+| `make test-nightly` | nightly | `go test -race -count=1 -timeout=$(NIGHTLY_TIMEOUT) -tags=soak,nightly,soakfull ./...` |
 
 `test-timing` is not a fourth layer. It is the **same** short layer re-run
 serially for the subset of tests whose assertion is a duration, a rate, or a
 ratio of them — the phase in which that measurement is valid. `make ci`,
 `make ci-soak` and `make ci-nightly` all invoke it, so those assertions gate
 every push. See [`RequireQuietMachine` and the `test-timing` phase](#requirequietmachine-and-the-test-timing-phase).
+Set `TIMING_TMPDIR` to a directory on a real disk when `TMPDIR` is a RAM drive:
+`TestWALWriteScalingGate` measures what group commit saves on `fsync`, which costs
+nothing on a RAM drive.
 
 `test-uninstrumented` is not a fourth layer either. It is the **same** short layer
 re-run for the packages whose assertions are defeated by *either* instrumentation
@@ -745,8 +840,9 @@ the project applies — the race detector and coverage counters — so it applie
 neither. Since 2026-09-15 it is also the only phase built **without** `-race`,
 which makes it the only phase in which the repository's `//go:build !race` files
 compile at all; its package list is chosen on that basis and the Makefile records
-the measurement. Cost: **50 s** for the seven packages listed today (2026-09-15,
-reference host).
+the measurement. `./cypher` alone takes about 3 minutes on a
+quiet Apple M4 and has taken 7 on a busy one; the other seven packages take well
+under a minute together.
 
 ### Why every layer passes an explicit `-timeout`
 
@@ -757,7 +853,7 @@ budget the suite is expected to approach.
 
 | Variable | Default | Applied by |
 |---|---|---|
-| `SHORT_TIMEOUT` | `30m` | `test-short`, `test-short-timings`, `race` |
+| `SHORT_TIMEOUT` | `75m` | `test-short`, `test-short-timings`, `race` |
 | `SOAK_TIMEOUT` | `4h` | `test-soak` |
 | `NIGHTLY_TIMEOUT` | `12h` | `test-nightly` |
 | `NIGHTLY_CI_TIMEOUT` | `4h` | `test-nightly-ci` |
@@ -771,12 +867,12 @@ until 2026-09-15 and is now run deliberately, via `make cover-gate`.
 separate concern with its own instrument, `scripts/pkg_time_budget.sh`, which
 `test-short` pipes through on every run (60 s soft, 240 s hard, plus the two
 measured overrides above). Raising a timeout must never be read as raising that
-budget: a 30 m timeout catches a package that HUNG, the budget catches one that
+budget: a 75 m timeout catches a package that HUNG, the budget catches one that
 merely grew.
 
 #### The short layer: `SHORT_TIMEOUT` (rmp #2584)
 
-`SHORT_TIMEOUT` defaults to **30m**. Before it existed, `test-short` passed no
+`SHORT_TIMEOUT` defaults to **75m** (30m until 2026-12-17). Before it existed, `test-short` passed no
 `-timeout` at all, so Go's 600 s default applied and two packages ran close
 enough to it that ordinary machine load turned a green gate red.
 
@@ -799,12 +895,17 @@ apportioning the cost would make a 600 s ceiling survive it.
 `CI_STAGES` — but it runs the same corpus under the same detector, so it has the
 same exposure.
 
-**Why 30m.** It is **3.05×** the slowest package measured that actually
-completed (`cypher`, 589.5 s) and **1.5×** the `-timeout=20m` that
-`scripts/cover_gate.sh` applies to its own instrumented run. That margin is what makes a machine
+**Why 75m (rmp #3597, 2026-12-17).** The value was 30m: **3.05×** the slowest
+package measured that actually completed (`cypher`, 589.5 s) and **1.5×** the
+`-timeout=20m` that `scripts/cover_gate.sh` applies to its own instrumented run.
+On the paged engine `cypher` took **1,486.9 s** under `-race`, standalone (§ under
+"The known exceptions"), so 30m left it 1.21× of headroom and a lower bound at
+that. 75m restored the same ratio — **3.03×** that figure — and is **3.6×**
+`cypher`'s present cost ceiling of 1,260 s, so the per-package budget, not the timeout,
+fires first on a package that merely grew. That margin is what makes a machine
 under sustained competing load reach the same verdict as an idle one, while
 still failing a genuinely hung package in bounded time. Check growth against
-the measurements above: a package approaching 30m is a cost regression to
+the measurements above: a package approaching 75m is a cost regression to
 investigate, not a reason to raise the value.
 
 #### The deferred layers: `SOAK_TIMEOUT`, `NIGHTLY_TIMEOUT`, `NIGHTLY_CI_TIMEOUT`
@@ -819,7 +920,6 @@ worktree so machine contention could not be the explanation:
 | `graph/io/csv` | **800.8 s — passes** | 1.33× the 10-minute default: could never finish inside it, on any machine |
 | `cypher` | did not complete at **45 min** | slow, not hung — see below |
 | `internal/shapegen` | did not complete at **45 min** | `TestStructured_Hypercube_Soak` still running at 40m19s |
-| `internal/sim` | did not complete at **45 min** | `TestSimulator_Soak` still running at 30m57s |
 
 **These packages are slow, not deadlocked.** The decisive check:
 `cypher/TestDetachDelete_Hub1M_Soak` builds 1 000 000 nodes and 1 000 000 edges
@@ -828,11 +928,11 @@ and then issues one `DETACH DELETE`. With the race detector **off** it passes in
 at timeout show the test bodies executing rather than blocked.
 
 The defaults above are therefore chosen so that the timeout is **not the binding
-constraint** — not to encode a known total runtime, because the three long
+constraint** — not to encode a known total runtime, because the long
 packages have not been measured to completion under `-race`.
 
 > **Open question, deliberately not decided here.** This layer is specified as
-> "minutes-long workloads", yet three packages exceed 45 minutes under `-race`,
+> "minutes-long workloads", yet two packages exceed 45 minutes under `-race`,
 > which is nightly-class by that definition. Either those specific tests belong
 > in the nightly layer, or the soak target should not use `-race`, or the layer
 > definition should change. Moving a test between layers changes what each gate
@@ -842,11 +942,11 @@ Composite pipeline targets wrap these:
 
 | Target | Purpose |
 |---|---|
-| `make ci` | The local gate: the seven cheap checks, then test-uninstrumented + test-timing + **test-short**. See [The `ci` gate: order, and why](#the-ci-gate-order-and-why) |
+| `make ci` | The local gate: the seven cheap checks, then test-uninstrumented + test-timing + **test-short** + test-fw-invariants. See [The `ci` gate: order, and why](#the-ci-gate-order-and-why) |
 | `make ci-resume` | `ci`, skipping only stages already green against **this exact tree** |
 | `make ci-from STAGE=<stage>` | `ci` from `<stage>` onwards — an **unverified** shortcut |
 | `make ci-stages` | Print the ordered stage list |
-| `make ci-soak` | The cheap checks, then test-uninstrumented + test-timing + **test-soak** + cover-gate |
+| `make ci-soak` | The cheap checks, then test-uninstrumented + test-timing + test-fw-testpoint (needs `TESTFW_RAM`) + **test-soak** + cover-gate |
 | `make ci-nightly` | The same with **test-nightly** |
 | `make cover-gate` | The coverage gate (aggregate ≥ 85 %, per-package ≥ 75 %) — run **deliberately**; not a member of `make ci` since 2026-09-15 |
 
@@ -866,9 +966,10 @@ the three cannot drift apart. `make ci-stages` prints it.
 | 5 | `build` | 8.2 s | `go build ./...` |
 | 6 | `vulncheck` | 2.7 s | `govulncheck` over the module (needs the network) |
 | 7 | `lint` | 2.0 s warm / **252 s cold** | `golangci-lint run ./...` |
-| 8 | `test-uninstrumented` | 50 s | neither `-race` nor coverage — the only phase that compiles `//go:build !race` files |
+| 8 | `test-uninstrumented` | 50 s then; more than 3 min now (see above) | neither `-race` nor coverage — the only phase that compiles `//go:build !race` files |
 | 9 | `test-timing` | ~100 s | the wall-clock gates, serial, on a quiet machine |
-| 10 | `test-short` | ~25 min | `go test -race -count=1` over every package but `./examples/...` — the whole module suite, **once** (the examples run in `make test-examples`, rmp #2618) |
+| 10 | `test-short` | ~25 min | `go test -race -count=1` over every package — the whole module suite, **once** |
+| 11 | `test-fw-invariants` | not measured in `make ci` | the kernel cursor state machine, built with `-tags=gograph_invariants` — its only run |
 
 Costs measured 2026-09-15 on the reference host (Apple M4, 10 cores, 32 GB,
 `darwin/arm64`, go1.27.1, golangci-lint 2.13.2), each with the host's load
@@ -903,7 +1004,7 @@ across the seven packages carrying such a file measured **seven** tests present
 only in the non-race build; six of them ran in no other stage. Two bound the
 allocation a forged length prefix can provoke — security assertions — and three
 pin the production form of the barrier guard. Their packages therefore joined
-`UNINSTR_PKGS`, which is what takes `test-uninstrumented` from 1 s to 50 s. That
+`UNINSTR_PKGS`, which took `test-uninstrumented` from 1 s to 50 s then. That
 is a strengthening, not a like-for-like move: under `cover-gate` those allocation
 assertions ran with coverage counters active, and coverage counters allocate on
 their own account.
@@ -1163,64 +1264,30 @@ The delete-scaling gates are split accordingly:
 | `TestDeleteWallTimeDoesNotDegradeAcrossCycles`, `TestDetachDeleteWallTimeDoesNotDegradeAcrossCycles` | soak | last/first **wall** ratio ≤ 2.5×, on a quiet machine |
 | `TestSingleStatementDeleteOfNinetyThousandNodes` | soak | an absolute 10 s budget for a 90 000-node single-statement delete |
 
-## Golden images: what is byte-stable, and what is not (rmp #2521)
+## Golden images: what is byte-stable, and what is not
 
 Read this before writing a test that pins a durable byte image or byte count.
-Determinism in this module is **logical**: the same input yields the same graph,
-the same op history and the same recovered state. For the WAL it is **not
-byte-level**, and a test that asserts an exact WAL size or digest is asserting
-something the engine does not promise.
+Determinism in this module is **logical**: the same input yields the same graph
+and the same recovered state. A paged store is **not** byte-reproducible:
 
-**The WAL field.** Every node a Cypher `CREATE` or `MERGE` creates gets a hidden
-external key `"__cx_" + hex(n)`, where `n` is drawn from the process-global
-counter `globalNodeCounter` (`cypher/exec/create_node.go:445-446`; the same
-counter at `cypher/exec/merge.go:653` and `cypher/exec/merge_pattern.go:1101`).
-The key is written into every WAL op frame that names the node, by
-`stringCodec.Encode` (`store/txn/codec.go:45-55`) as a uint32 length followed by
-the key bytes. The counter is shared by every engine in the process and is never
-reset, so the key's hex width — and therefore the frame's length field, its
-bytes and the whole image's size — depends on how many nodes the PROCESS minted
-before. Measured on the `edge-properties` scenario run four times in one test
-process: the WAL before its forced checkpoint was 2390, 2421, 2447 and 2487
-bytes, with identical op histories; the first differing frame carried
-`__cx_6b` in one run and `__cx_d7` in the next.
-
-**It is not the wall clock.** rmp #2521 was filed as "the WAL varies with
-process wall-clock time" (10 790 bytes at 4 ms into a process against 10 850
-from ~600 ms), and an earlier version of `docs/dst.md` attributed it to
-varint-encoded per-frame timestamps. Both are refuted: no WAL frame carries a
-timestamp — the commit marker's MVCC commit instant is a logical counter written
-as a fixed-width uint64 (`store/txn/txn.go:2488-2492`) — and a fresh process
-that sleeps 700 ms before writing the same 50 Cypher `CREATE`s produces a WAL
-byte-identical to one that does not sleep. Process age only correlated with the
-number of nodes earlier tests in the same process had minted.
-
-**Why it stays.** The counter is process-global so that generated keys are
-unique across every engine in the process, and it is seeded once past the
-largest `__cx_` suffix already interned, so a reopened store never re-mints a
-live key (see the `globalNodeCounter` documentation). Making it per-store would
-change key generation, which is an engine change, not a test convenience.
-
-**The snapshot side.** The same keys are persisted in `mapper.bin`, so a
-snapshot of a Cypher-built graph inherits the exposure: measured on the same
-four runs, `mapper.bin` changed size (2051 against 2066 bytes) and every other
-component (`csr.bin`, `labels.bin`, `properties.bin`, `edgehandles.bin`) kept
-its size but changed bytes. Separately, `manifest.json` carries `created_at`,
-which IS the wall clock (`time.Now().UTC()` at `store/snapshot/full.go:757` and
-`store/snapshot/writer.go:634`), and the component CRCs it records.
+- **Store id.** `wal.control` creation draws a random non-zero 64-bit store id
+  (`store/wal/control.go`, `newStoreID`). It is written into every WAL frame
+  header and every data-file header (storage format §5.1), so the WAL and the
+  file headers of two stores built from the same input differ.
+- **Creation time.** Every data-file header carries `createdUnixNano`, the wall
+  clock at creation (`pagefile.Create`).
+- **Keys of nodes that Cypher creates.** They are derived from the store id, the
+  node id and the epoch of the node (`docs/design-derived-node-keys.md`), so they
+  differ from store to store.
 
 **What a test may assert instead.**
 
-- Relative WAL facts derived from the frames actually on disk: monotonic
-  counters, the durable offset landing on a frame boundary, a non-empty WAL
-  before a checkpoint and an empty one after (as `internal/sim`'s watermark and
-  snapshot-boundary oracles do).
-- Byte-identity of snapshot data components, excluding `manifest.json`, for a
-  graph whose node keys the caller supplied. `store/bulkimport` publishes are
-  byte-reproducible on that basis (rmp #2519), and so are the `graph/io`
-  encoders (rmp #2534).
-- Within ONE fresh process, an image produced before any other node was minted
-  — fragile, and not recommended.
+- The logical content: the graph read back, the recovered state, counts.
+- Relative WAL facts: record types and order, the durable position landing on a
+  record boundary.
+- Byte identity of a csrfile export: `csrfile.ExportFromStore` writes the file
+  that `csrfile.WriteToFile` writes for the `storecsr.Build` projection of the
+  same snapshot and filter.
 
 ## Sample invocations
 
@@ -1236,7 +1303,7 @@ SOAK_FULL=1 go test ./... -count=1 -race
 
 # Short + soak + nightly.
 make test-nightly
-go test -tags=nightly ./... -count=1 -race
+go test -tags=soak,nightly,soakfull ./... -count=1 -race
 GOGRAPH_NIGHTLY=1 go test ./... -count=1 -race
 ```
 
@@ -1249,7 +1316,6 @@ by developer discipline before pushing or tagging:
 | Layer | When to run | Command |
 |---|---|---|
 | **short** | before every push (also folded into `make ci`) | `make test-short` |
-| **short, examples** | deliberately: when an example or the module surface it exercises changes, and before a release | `make test-examples` |
 | **soak** | periodically and before a major release | dedicated soak harness / `SOAK_FULL=1 make soak` |
 | **nightly** | periodically | `make test-nightly` |
 
@@ -1272,19 +1338,10 @@ The longer-running 4-hour Bolt soak in `bench/soak/` continues to use
 its own `soakfull` tag. Like `stress`, it is considered part of the
 soak family.
 
-The `soakfull` tag also gates the two multi-hour DST endurance scenarios
-in `internal/sim/phase4_long_running_soak_test.go` (2,000,000 and
-1,000,000 ticks). Under the race detector these alone exceed the 600 s
-`go test` default timeout, so they are excluded from the
-`make test-nightly-ci` subset — which passes only `-tags=soak,nightly`
-— while the full `make test-nightly` target passes
-`-tags=soak,nightly,soakfull` and runs them. Excluding them loses no
-scenario coverage: the `ScenarioLongRunning` run-path is exercised by the
-short-layer `TestCatalogue_SmokeSubsetRunsClean` (part of `make ci`) and at
-a 2,000-tick budget by the soak-layer `TestCatalogue_EachScenarioRunsClean`;
-the endurance budget is a periodic heap/goroutine-stability watch, not a
-release gate. This is the per-test analogue of the package-level
-`search/extern` exclusion in `NIGHTLY_CI_PKGS`.
+The `make test-nightly-ci` subset passes only `-tags=soak,nightly`, so the
+`soakfull` Bolt soak compiles out there, while the full `make test-nightly`
+target passes `-tags=soak,nightly,soakfull` and runs it. This is the per-test
+analogue of the package-level `search/extern` exclusion in `NIGHTLY_CI_PKGS`.
 
 ## Helpers reference
 
@@ -1311,3 +1368,92 @@ The two constants are useful when a test must branch its body on
 layer membership rather than skip wholesale, for example to enlarge a
 workload size from "hundreds of nodes" to "millions of nodes" under
 the deeper layer.
+
+## Test medium: RAM drive and build artefacts
+
+Every test run puts the graph data files it creates on a RAM drive, unless that
+would weaken what the test proves.
+
+### Purpose
+
+The RAM drive only accelerates I/O on graph data files, so that persistence,
+durability, and MVCC scenarios run faster. It is never a realistic deployment: no
+conclusion about production performance, latency, throughput, or durability cost is
+drawn from a run on it. Such conclusions require a real disk.
+
+### What goes where
+
+* **RAM drive — graph data files only:** the directories and files created by
+  `store.Open`, `graph/lpg`, and the persistence layer (store directories, WAL
+  segments, snapshots, checkpoints, control and marker files) and the
+  `t.TempDir()` / `os.MkdirTemp` directories created for them. The graph runs the
+  real persistence path at RAM speed.
+* **`/Volumes/BKUP` — everything else:** module cache, build cache, build
+  temporaries, test binaries (`go test -c` output), `internal/testbin` child
+  binaries, profiles, traces, logs, benchmark and `benchstat` output, scratch
+  scripts. Never the internal disk, never the RAM drive.
+
+Machine-wide settings (`go env -w`):
+
+* `GOCACHE=/Volumes/BKUP/go/cache`
+* `GOMODCACHE=/Volumes/BKUP/go/mod`
+* `GOTMPDIR=/Volumes/BKUP/go/tmp`
+* `~/Library/Caches/gograph-testbin` links to `/Volumes/BKUP/cache/gograph-testbin`.
+* `~/.cache/gograph-campaign` (profiles and logs) links to
+  `/Volumes/BKUP/cache/gograph-campaign`.
+
+When `/Volumes/BKUP` is not mounted, Go commands fail by design
+(`failed to initialize build cache`). Mount the disk; never repoint these variables
+or links to the internal disk.
+
+### Exceptions
+
+A test stays on a real disk only when the RAM drive would weaken its finding: a test
+that measures real-device fsync latency or throughput, or whose finding depends on
+real-disk timing that injected latency cannot reproduce. CPU-bound suites (parser,
+planner, algorithms) also use the RAM-drive environment; they neither gain nor lose.
+
+* The RAM drive's microsecond fsync hides races that live in an fsync window.
+  Concurrency tests therefore inject a seeded fsync latency
+  (`internal/synclatency.ForTest`, `store.Options.SyncLatency`); it is switched off
+  (`GOGRAPH_FSYNC_LATENCY=off`) for CPU and allocation benchmarks.
+* Crash tests (`kill -9`, fault injection) remain valid on a RAM drive: a process
+  kill loses no page cache on either medium.
+* Tests whose workload is sized by elapsed time grow with the medium's speed and can
+  exhaust the drive or time out. They are tracked and fixed as defects.
+* Prove equivalence once before relying on the drive for a suite: a short slice on
+  disk and on the RAM drive gives the same pass set.
+* The medium relaxes no gate and changes no test.
+
+### Mechanics on macOS
+
+* **Reuse first.** If a RAM volume is mounted (`mount` output, or `diskutil info`
+  showing `Virtual: Yes`), work in a fresh subdirectory on it. Create one only when
+  none exists:
+  `dev=$(hdiutil attach -nomount ram://<sectors>)`, then
+  `diskutil erasevolume APFS <Name> $dev` (mounts it at `/Volumes/<Name>`).
+  `newfs_apfs` followed by `mount -t apfs` fails (exit 66) and leaves images that
+  cannot be detached until a reboot.
+* **The build and the test process need different directories.** `t.TempDir()`
+  follows `GOTMPDIR` when it is set in the test process's environment, and `TMPDIR`
+  otherwise (measured). The value set with `go env -w GOTMPDIR` is not exported to
+  the test process. Therefore:
+  * `go`'s own environment keeps `GOTMPDIR` on `/Volumes/BKUP`, so build
+    temporaries and test binaries stay there;
+  * the test process gets the RAM drive for both variables through `-exec`:
+
+    ```bash
+    go test -exec "env TMPDIR=<ram>/<sub> GOTMPDIR=<ram>/<sub>" ./pkg/...
+    ```
+
+  * a binary built with `go test -c -o /Volumes/BKUP/<path>` runs the same way,
+    with both variables on the RAM drive in its own environment only;
+  * `internal/testbin` builds child binaries under
+    `os.UserCacheDir()/gograph-testbin` (linked to `/Volumes/BKUP`), never under
+    `TMPDIR` or `GOTMPDIR`.
+* **Clean up:** delete the subdirectory; eject the drive (`diskutil eject $dev`)
+  only if this run created it.
+
+---
+
+*Last reviewed: 2026-12-31 against commit `405c24af`: the text on the keys of nodes that Cypher creates; at `475e8eeb`: the external drive and its paths were compared with `Makefile`, `scripts/` and the Go settings; at `30a5e087`: the time, the override and the sampled tests of `./cypher`; the text on its CPU time was read at `67091c9b`; the layers, tags, timeouts, budgets, `make` targets and file names were compared at `e11ab547`; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

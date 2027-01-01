@@ -284,6 +284,7 @@ func TestAnchorSwapAnonymous_TCKMatch2Shape(t *testing.T) {
 // anonymous head; the first half of this test pins that, and the second half keeps
 // the empty-name mirror visible as the failure the minted name prevents.
 func TestAnchorSwapAnonymous_MirrorCannotReCheckAnEmptyName(t *testing.T) {
+	t.Parallel()
 	// The site the translator would produce for `MATCH (:A)-[:R]->(b:B)`, built by
 	// hand because matchAnchorSite now (correctly) refuses to return it.
 	scan := ir.NewNodeByLabelScan("", "A")

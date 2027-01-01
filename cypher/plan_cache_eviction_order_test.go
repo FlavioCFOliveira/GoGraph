@@ -22,7 +22,7 @@ func TestPlanCache_S3FIFO_OneShotKeysDoNotDisplaceReusedKeys(t *testing.T) {
 	k := make([]string, 10)
 	for i := range k {
 		k[i] = fmt.Sprintf("k%d", i)
-		c.loadOrStore(k[i], newTestEntry(k[i]))
+		c.loadOrStore(k[i], newTestEntry())
 	}
 	for i := range 5 {
 		for range 2 {
@@ -32,7 +32,7 @@ func TestPlanCache_S3FIFO_OneShotKeysDoNotDisplaceReusedKeys(t *testing.T) {
 		}
 	}
 
-	c.loadOrStore("x", newTestEntry("x"))
+	c.loadOrStore("x", newTestEntry())
 	if _, ok := c.get(k[5]); ok {
 		t.Fatalf("%s survived; the oldest key not reused must be the victim", k[5])
 	}
@@ -42,10 +42,10 @@ func TestPlanCache_S3FIFO_OneShotKeysDoNotDisplaceReusedKeys(t *testing.T) {
 		}
 	}
 
-	c.loadOrStore(k[5], newTestEntry(k[5]))
+	c.loadOrStore(k[5], newTestEntry())
 	for i := range 20 {
 		key := fmt.Sprintf("once-%d", i)
-		c.loadOrStore(key, newTestEntry(key))
+		c.loadOrStore(key, newTestEntry())
 	}
 	for i := range 6 {
 		if _, ok := c.get(k[i]); !ok {
@@ -65,13 +65,13 @@ func TestPlanCache_S3FIFO_MainQueueEvictionTerminates(t *testing.T) {
 	t.Parallel()
 	c := newPlanCacheWithShards(1, 1)
 	prev := "a"
-	c.loadOrStore(prev, newTestEntry(prev))
+	c.loadOrStore(prev, newTestEntry())
 	for i := range 5 {
 		for range 3 {
 			c.get(prev)
 		}
 		next := fmt.Sprintf("n%d", i)
-		c.loadOrStore(next, newTestEntry(next))
+		c.loadOrStore(next, newTestEntry())
 		if _, ok := c.get(next); !ok {
 			t.Fatalf("insert %d: the fresh key %q is not cached", i, next)
 		}
@@ -94,9 +94,9 @@ func TestPlanCache_FreshInsert_IsNotEvicted(t *testing.T) {
 	t.Parallel()
 	c := newPlanCacheWithShards(2, 1)
 
-	c.loadOrStore("x", newTestEntry("x"))
-	c.loadOrStore("y", newTestEntry("y"))
-	c.loadOrStore("z", newTestEntry("z"))
+	c.loadOrStore("x", newTestEntry())
+	c.loadOrStore("y", newTestEntry())
+	c.loadOrStore("z", newTestEntry())
 
 	if _, ok := c.get("z"); !ok {
 		t.Error("freshly inserted entry z was evicted; expected it to survive")

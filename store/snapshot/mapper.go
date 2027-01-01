@@ -98,11 +98,11 @@ type MapperRawPair struct {
 // on-disk format version:
 //
 //   - Pairs holds string keys, parsed from a version-1 (string) file.
-//     [ApplyMapperToGraph] consumes this directly for string-keyed
+//     the deleted ApplyMapperToGraph consumes this directly for string-keyed
 //     graphs.
 //   - RawPairs holds codec-encoded key bytes, parsed from a version-2
 //     file produced for a non-string key type.
-//     [ApplyMapperToGraphWithCodec] decodes these via the supplied
+//     the deleted ApplyMapperToGraphWithCodec decodes these via the supplied
 //     codec.
 //
 // Both are empty when mapper.bin was absent (v1/v2 snapshots written by
@@ -237,7 +237,7 @@ type keyEncoder[N comparable] interface {
 }
 
 // keyDecoder is the minimal slice of [txn.Codec] that
-// [ApplyMapperToGraphWithCodec] needs: the head-of-buffer key decoder.
+// the deleted ApplyMapperToGraphWithCodec needs: the head-of-buffer key decoder.
 // As with [keyEncoder] it is declared locally to avoid an upward
 // dependency on store/txn; any txn.Codec[N] satisfies it structurally.
 type keyDecoder[N comparable] interface {

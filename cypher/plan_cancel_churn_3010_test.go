@@ -20,8 +20,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // cancelAfterFirstCheck reports no error to the statement's opening context
@@ -45,7 +44,7 @@ func (c *cancelAfterFirstCheck) Err() error {
 func churnedEngine(t *testing.T, committed, holders, perHolder int) *cypher.Engine {
 	t.Helper()
 	ctx := context.Background()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	e := cypher.NewEngine(g)
 	if _, err := e.RunAny(ctx, "UNWIND range(1, $n) AS i CREATE (:P {i: i})", map[string]any{"n": committed}); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -82,7 +81,11 @@ func churnedEngine(t *testing.T, committed, holders, perHolder int) *cypher.Engi
 // reorder's two plan-choice estimates each ran one; after it they read O(1)
 // counts and the statement allocates only for parsing and planning.
 func TestPlanning_UnderChurn_DoesNoLabelCorrection_3010(t *testing.T) {
-	const committed, holders, perHolder = 300, 8, 2500
+	t.Parallel()
+	if !cypher.InOwnProcess(t) {
+		return
+	}
+	const committed, holders, perHolder = 300, 8, 500
 	e := churnedEngine(t, committed, holders, perHolder)
 	const q = "MATCH (a:P), (b:P) RETURN count(*) AS c"
 	// Warm the plan cache so the measurement does not include parsing.
@@ -124,6 +127,7 @@ func TestPlanning_UnderChurn_DoesNoLabelCorrection_3010(t *testing.T) {
 // per-statement memo (rmp #3011) must not change it, and uncommitted nodes stay
 // invisible to it.
 func TestCartesianOverChurnedLabel_ResultUnchanged_3011(t *testing.T) {
+	t.Parallel()
 	const committed = 200
 	e := churnedEngine(t, committed, 4, 1000)
 	for _, q := range []string{

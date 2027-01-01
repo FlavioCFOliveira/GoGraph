@@ -27,7 +27,7 @@ package server
 // "lpg.mvcc.conflicts.store.<store>". This file follows that rule rather than
 // inventing a second one — the base is the module-wide
 // "<package-path>.<ExportedSymbol>" latency name, bolt.server.HandleMessage,
-// the dimension is "message", and the value is one of the thirteen labels in
+// the dimension is "message", and the value is one of the fourteen labels in
 // [msgKindLabel].
 //
 // # Why the names are a table and not a concatenation
@@ -40,7 +40,7 @@ package server
 //
 // # Cardinality is bounded by construction
 //
-// [msgKindOf] is a type switch over the twelve client→server message types
+// [msgKindOf] is a type switch over the thirteen client→server message types
 // bolt/proto defines, plus msgOther. It cannot mint a name: the label never
 // comes from the wire, only from which Go type the decoder produced. An unknown
 // struct tag never reaches here at all — proto.DecodeRequest rejects it with an
@@ -71,7 +71,8 @@ const (
 	msgCommit
 	msgRollback
 	msgRoute
-	// msgOther is where anything that is not one of the twelve above is
+	msgTelemetry
+	// msgOther is where anything that is not one of the thirteen above is
 	// counted. It is not a message type; it is the bucket that keeps the
 	// cardinality bounded without losing the observation.
 	msgOther
@@ -85,19 +86,20 @@ const (
 // the published series name is decided here rather than by whatever sanitising
 // a backend happens to apply.
 var msgKindLabel = [msgKindCount]string{
-	msgHello:    "hello",
-	msgLogon:    "logon",
-	msgLogoff:   "logoff",
-	msgGoodbye:  "goodbye",
-	msgReset:    "reset",
-	msgRun:      "run",
-	msgPull:     "pull",
-	msgDiscard:  "discard",
-	msgBegin:    "begin",
-	msgCommit:   "commit",
-	msgRollback: "rollback",
-	msgRoute:    "route",
-	msgOther:    "other",
+	msgHello:     "hello",
+	msgLogon:     "logon",
+	msgLogoff:    "logoff",
+	msgGoodbye:   "goodbye",
+	msgReset:     "reset",
+	msgRun:       "run",
+	msgPull:      "pull",
+	msgDiscard:   "discard",
+	msgBegin:     "begin",
+	msgCommit:    "commit",
+	msgRollback:  "rollback",
+	msgRoute:     "route",
+	msgTelemetry: "telemetry",
+	msgOther:     "other",
 }
 
 // metricMsgLatencyPrefix is the base of the per-message latency series: the
@@ -145,6 +147,8 @@ func msgKindOf(msg any) msgKind {
 		return msgLogoff
 	case *proto.Goodbye:
 		return msgGoodbye
+	case *proto.Telemetry:
+		return msgTelemetry
 	default:
 		return msgOther
 	}

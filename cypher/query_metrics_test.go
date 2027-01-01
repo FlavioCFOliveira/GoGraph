@@ -240,46 +240,23 @@ func TestEngagementCounters(t *testing.T) {
 	}
 	big := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: psTestThreshold})
 	small := NewEngineWithOptions(buildPSTestGraph(t, 10), EngineOptions{ParallelScanThreshold: psTestThreshold})
-	// A separate big engine for the parallel_count case, whose uncommitted CREATE
-	// must not reach the other cases.
-	bigPending := NewEngineWithOptions(buildPSTestGraph(t, 120), EngineOptions{ParallelScanThreshold: psTestThreshold})
 
-	// pending holds an uncommitted CREATE open in another transaction while the
-	// query runs. A whole-graph count(*) is planned as AllNodesCountScan, which
-	// answers from the O(1) live count (rmp #3192); ParallelCountScan engages only
-	// as that operator's fallback walk when the live count declines, which an
-	// uncommitted create forces (rmp #3195).
 	cases := []struct {
-		name    string
-		eng     *Engine
-		query   string
-		series  string
-		pending bool
+		name   string
+		eng    *Engine
+		query  string
+		series string
 	}{
-		{"columnar_agg", big, `MATCH (n:Item) RETURN n.g AS g, count(*) AS c`, "cypher.exec.columnar_agg.engage", false},
-		{"columnar_expand", big, `MATCH (a:Item)-->(b:Item) WHERE b.v >= 0 RETURN b.v AS v`, "cypher.exec.columnar_expand.engage", false},
-		{"columnar_hashjoin", big, `MATCH (a:Item),(b:Item) WHERE a.v = b.v RETURN a.v AS v`, "cypher.exec.columnar_hashjoin.engage", false},
-		{"parallel_count", bigPending, `MATCH (n) RETURN count(*) AS c`, "cypher.exec.parallel_count.engage", true},
-		{"parallel_aggregate", big, `MATCH (n) RETURN n.g AS g, count(*) AS c`, "cypher.exec.parallel_aggregate.engage", false},
-		{"parallel_scan_project", big, `MATCH (n) RETURN n.v AS v`, "cypher.exec.parallel_scan_project.engage", false},
-		{"allnodes_count", small, `MATCH (n) RETURN count(*) AS c`, "cypher.exec.allnodes_count.engage", false},
-		{"columnar_project", small, `MATCH (n:Item) RETURN n.v AS v`, "cypher.exec.columnar_project.engage", false},
-		{"columnar_limit", small, `MATCH (n:Item) RETURN n.v AS v LIMIT 3`, "cypher.exec.columnar_limit.engage", false},
+		{"columnar_agg", big, `MATCH (n:Item) RETURN n.g AS g, count(*) AS c`, "cypher.exec.columnar_agg.engage"},
+		{"columnar_expand", big, `MATCH (a:Item)-->(b:Item) WHERE b.v >= 0 RETURN b.v AS v`, "cypher.exec.columnar_expand.engage"},
+		{"columnar_hashjoin", big, `MATCH (a:Item),(b:Item) WHERE a.v = b.v RETURN a.v AS v`, "cypher.exec.columnar_hashjoin.engage"},
+		{"parallel_aggregate", big, `MATCH (n) RETURN n.g AS g, count(*) AS c`, "cypher.exec.parallel_aggregate.engage"},
+		{"parallel_scan_project", big, `MATCH (n) RETURN n.v AS v`, "cypher.exec.parallel_scan_project.engage"},
+		{"columnar_project", small, `MATCH (n:Item) RETURN n.v AS v`, "cypher.exec.columnar_project.engage"},
+		{"columnar_limit", small, `MATCH (n:Item) RETURN n.v AS v LIMIT 3`, "cypher.exec.columnar_limit.engage"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if c.pending {
-				tx, err := c.eng.BeginTx(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = tx.Rollback() })
-				res, err := tx.Exec(`CREATE (:Pending)`, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				drainQueryResult(t, res)
-			}
 			s := installLabelledSink(t)
 			res, err := c.eng.Run(ctx, c.query, nil)
 			if err != nil {
@@ -293,9 +270,7 @@ func TestEngagementCounters(t *testing.T) {
 	}
 
 	// Row-path twins: coalesce() keeps each result identical but disqualifies the
-	// columnar operator, so its counter must stay at zero. The last twin is the
-	// parallel_count case on the big engine with no uncommitted write: the live
-	// count answers, so ParallelCountScan must not engage.
+	// columnar operator, so its counter must stay at zero.
 	twins := []struct {
 		query  string
 		series string
@@ -303,7 +278,6 @@ func TestEngagementCounters(t *testing.T) {
 		{`MATCH (n:Item) RETURN coalesce(n.g) AS g, count(*) AS c`, "cypher.exec.columnar_agg.engage"},
 		{`MATCH (a:Item)-->(b:Item) WHERE coalesce(b.v) >= 0 RETURN coalesce(b.v) AS v`, "cypher.exec.columnar_expand.engage"},
 		{`MATCH (n:Item) RETURN coalesce(n.v) AS v LIMIT 3`, "cypher.exec.columnar_limit.engage"},
-		{`MATCH (n) RETURN count(*) AS c`, "cypher.exec.parallel_count.engage"},
 	}
 	for _, tw := range twins {
 		s := installLabelledSink(t)
@@ -315,35 +289,5 @@ func TestEngagementCounters(t *testing.T) {
 		if got := s.counter(tw.series + "{}"); got != 0 {
 			t.Errorf("%s = %d for the row-path twin %q, want 0", tw.series, got, tw.query)
 		}
-	}
-}
-
-// TestEngagementCounters_AllNodesCountFallback holds an uncommitted CREATE open
-// so the O(1) live count declines, and requires the fallback walk to be counted.
-func TestEngagementCounters_AllNodesCountFallback(t *testing.T) {
-	ctx := context.Background()
-	e := NewEngineWithOptions(buildPSTestGraph(t, 10), EngineOptions{ParallelScanThreshold: psTestThreshold})
-	tx, err := e.BeginTx(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = tx.Rollback() })
-	res, err := tx.Exec(`CREATE (:Pending)`, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	drainQueryResult(t, res)
-
-	s := installLabelledSink(t)
-	res, err = e.Run(ctx, `MATCH (n) RETURN count(*) AS c`, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	drainQueryResult(t, res)
-	if got := s.counter("cypher.exec.allnodes_count.engage{}"); got != 1 {
-		t.Errorf("allnodes_count.engage = %d, want 1", got)
-	}
-	if got := s.counter("cypher.exec.allnodes_count.fallback{}"); got != 1 {
-		t.Errorf("allnodes_count.fallback = %d with an uncommitted CREATE open, want 1", got)
 	}
 }

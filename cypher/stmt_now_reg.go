@@ -117,6 +117,22 @@ func (r *nowAwareRegistry) bind(delegate expr.FunctionRegistry, t time.Time) exp
 	return r
 }
 
+// forget takes everything of the statement out of r, for an owner that keeps r for a later one
+// ([readTree.idle]): the call-site table holds values computed from the parameters.
+func (r *nowAwareRegistry) forget() {
+	r.delegate, r.foldsBuiltins = nil, false
+	if r.nSites.Load() != 0 {
+		r.sites.Clear()
+		r.nSites.Store(0)
+	}
+}
+
+// ResolveBuiltin implements the evaluator's capability to call a built-in function the
+// host replaces.
+func (r *nowAwareRegistry) ResolveBuiltin(name string) (expr.BuiltinFn, bool) {
+	return funcs.DefaultRegistry.Resolve(name)
+}
+
 // Resolve implements [expr.FunctionRegistry]. For the five temporal-now
 // constructors the returned function handles the zero-argument and the
 // timezone-only map cases using r.now; all other call shapes (and all other function names) are delegated
@@ -125,6 +141,9 @@ func (r *nowAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 	fn, ok := r.delegate.Resolve(name)
 	if !ok {
 		return nil, false
+	}
+	if !r.foldsBuiltins && replacesBuiltin(name, fn) {
+		return fn, true // the host's date is not the current instant (rmp #3883)
 	}
 	switch name {
 	case "date":

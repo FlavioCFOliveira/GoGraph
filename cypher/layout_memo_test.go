@@ -13,7 +13,7 @@ import (
 
 // layoutMemoShapes are TCK-style read shapes that cross every memoised site: a
 // Filter predicate, a Projection's input snapshot and its general-path snapshot,
-// secondary expression keys (Return4 [3]), WITH chains, aggregation, expansion,
+// one expression under two names (Return4 [3]), WITH chains, aggregation, expansion,
 // OPTIONAL MATCH, an index seek, and a disjoint-component swap.
 var layoutMemoShapes = []struct {
 	q       string
@@ -76,6 +76,7 @@ func layoutMemoRows(t *testing.T, e *Engine, q string, params map[string]expr.Va
 // memo is consulted on every non-swap shape, and an execution where a swap gate
 // fired does not touch it.
 func TestLayoutMemo_CachedMatchesRebuilt(t *testing.T) {
+	t.Parallel()
 	cached := layoutMemoEngine(t)
 	for _, tc := range layoutMemoShapes {
 		t.Run(tc.q, func(t *testing.T) {
@@ -86,8 +87,8 @@ func TestLayoutMemo_CachedMatchesRebuilt(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.swap {
-				labelSrc := &lpgLabelResolver{g: cached.g.ReadAt(nil), eng: cached, ctx: context.Background()}
-				swaps, err := computeReorderSwaps(context.Background(), entry.reorderCandidates, labelSrc, tc.params, int64(cached.g.LiveOrderStored()))
+				labelSrc := &lpgLabelResolver{g: portBView(t, cached.g), eng: cached, ctx: context.Background()}
+				swaps, err := computeReorderSwaps(context.Background(), entry.reorderCandidates, labelSrc, tc.params, liveNodeTotal(context.Background(), portBView(t, cached.g)))
 				if err != nil || len(swaps) == 0 {
 					t.Fatalf("the swap shape did not fire a swap (err=%v): the test would not cover it", err)
 				}
@@ -114,6 +115,7 @@ func TestLayoutMemo_CachedMatchesRebuilt(t *testing.T) {
 // TestLayoutMemo_ContentMismatchGetsFreshSnapshot pins the exactness rule: a
 // stored snapshot is returned only for an identical schema.
 func TestLayoutMemo_ContentMismatchGetsFreshSnapshot(t *testing.T) {
+	t.Parallel()
 	lm := layoutMemo{counting: true}
 	key := new(int)
 	a := lm.rowSchemaAt(&lm.filter, key, map[string]int{"n": 0, "m": 1})
@@ -137,6 +139,7 @@ func TestLayoutMemo_ContentMismatchGetsFreshSnapshot(t *testing.T) {
 // plans, so under -race any write to a shared snapshot is reported, and checks
 // every answer.
 func TestLayoutMemo_ConcurrentExecutions(t *testing.T) {
+	t.Parallel()
 	e := layoutMemoEngine(t)
 	want := make([]string, 0, 3)
 	shapes := layoutMemoShapes[:3]

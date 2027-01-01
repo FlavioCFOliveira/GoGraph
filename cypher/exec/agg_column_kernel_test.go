@@ -24,6 +24,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exactsum"
 )
 
 // chunkRowSource emits a fixed list of boxed rows either row-at-a-time (Next) or
@@ -265,13 +266,13 @@ func TestColumnarAgg_Differential(t *testing.T) {
 	}{
 		{"count_star", func() []funcs.AggregatorFactory { return []funcs.AggregatorFactory{funcs.NewCountStarAgg()} }},
 		{"count_expr", func() []funcs.AggregatorFactory { return []funcs.AggregatorFactory{funcs.NewCountAgg()} }},
-		{"sum", func() []funcs.AggregatorFactory { return []funcs.AggregatorFactory{funcs.NewSumAgg()} }},
+		{"sum", func() []funcs.AggregatorFactory { return []funcs.AggregatorFactory{exactsum.New} }},
 		{"avg", func() []funcs.AggregatorFactory { return []funcs.AggregatorFactory{funcs.NewAvgAgg()} }},
 		{"min", func() []funcs.AggregatorFactory { return []funcs.AggregatorFactory{funcs.NewMinAgg()} }},
 		{"max", func() []funcs.AggregatorFactory { return []funcs.AggregatorFactory{funcs.NewMaxAgg()} }},
 		{"all", func() []funcs.AggregatorFactory {
 			return []funcs.AggregatorFactory{
-				funcs.NewCountStarAgg(), funcs.NewCountAgg(), funcs.NewSumAgg(),
+				funcs.NewCountStarAgg(), funcs.NewCountAgg(), exactsum.New,
 				funcs.NewAvgAgg(), funcs.NewMinAgg(), funcs.NewMaxAgg(),
 			}
 		}},
@@ -299,11 +300,11 @@ func TestColumnarAgg_LargeIntSumExact(t *testing.T) {
 	rows := [][]expr.Value{
 		{sv("g"), iv(1 << 53)}, {sv("g"), iv(1)}, {sv("g"), iv(1)}, {sv("g"), iv(1)},
 	}
-	rowOut, err := runAgg(t, rows, 2, []int{0}, []funcs.AggregatorFactory{funcs.NewSumAgg()}, false)
+	rowOut, err := runAgg(t, rows, 2, []int{0}, []funcs.AggregatorFactory{exactsum.New}, false)
 	if err != nil {
 		t.Fatalf("row-mode: %v", err)
 	}
-	colOut, err := runAgg(t, rows, 2, []int{0}, []funcs.AggregatorFactory{funcs.NewSumAgg()}, true)
+	colOut, err := runAgg(t, rows, 2, []int{0}, []funcs.AggregatorFactory{exactsum.New}, true)
 	if err != nil {
 		t.Fatalf("columnar: %v", err)
 	}
@@ -324,8 +325,8 @@ func TestColumnarAgg_SumOverflowParity(t *testing.T) {
 	rows := [][]expr.Value{
 		{sv("g"), iv(math.MaxInt64)}, {sv("g"), iv(1)},
 	}
-	_, rowErr := runAgg(t, rows, 2, []int{0}, []funcs.AggregatorFactory{funcs.NewSumAgg()}, false)
-	_, colErr := runAgg(t, rows, 2, []int{0}, []funcs.AggregatorFactory{funcs.NewSumAgg()}, true)
+	_, rowErr := runAgg(t, rows, 2, []int{0}, []funcs.AggregatorFactory{exactsum.New}, false)
+	_, colErr := runAgg(t, rows, 2, []int{0}, []funcs.AggregatorFactory{exactsum.New}, true)
 	if rowErr == nil || colErr == nil {
 		t.Fatalf("expected overflow errors: row=%v col=%v", rowErr, colErr)
 	}
@@ -429,7 +430,7 @@ func TestColumnarAgg_MinMaxFloatNaN(t *testing.T) {
 // TestColumnarAgg_CrossBatchTypePromotion forces a SUM group to see integers in the
 // first chunk and a float in the next (the run spans > DefaultChunkCapacity rows), so
 // the per-group accumulator must promote from exact-int to float ACROSS batches
-// exactly as funcs.SumAgg does — bit-identical to the row path.
+// exactly as exactsum.Agg does — bit-identical to the row path.
 func TestColumnarAgg_CrossBatchTypePromotion(t *testing.T) {
 	t.Parallel()
 
@@ -444,7 +445,7 @@ func TestColumnarAgg_CrossBatchTypePromotion(t *testing.T) {
 		rows = append(rows, []expr.Value{sv("g"), iv(1)})
 	}
 	assertColumnarEqualsRow(t, "crossBatchSum", rows, 2, []int{0},
-		func() []funcs.AggregatorFactory { return []funcs.AggregatorFactory{funcs.NewSumAgg()} })
+		func() []funcs.AggregatorFactory { return []funcs.AggregatorFactory{exactsum.New} })
 	assertColumnarEqualsRow(t, "crossBatchAvg", rows, 2, []int{0},
 		func() []funcs.AggregatorFactory { return []funcs.AggregatorFactory{funcs.NewAvgAgg()} })
 }
@@ -467,7 +468,7 @@ func TestColumnarAgg_BufferingDelegates(t *testing.T) {
 	// coexist (one boxed, one SoA) and both stay byte-identical.
 	assertColumnarEqualsRow(t, "collect+sum", rows, 2, []int{0},
 		func() []funcs.AggregatorFactory {
-			return []funcs.AggregatorFactory{funcs.NewCollectAgg(), funcs.NewSumAgg()}
+			return []funcs.AggregatorFactory{funcs.NewCollectAgg(), exactsum.New}
 		})
 }
 

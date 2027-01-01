@@ -20,7 +20,6 @@ package exec
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -50,6 +49,9 @@ type CreateRelationship struct {
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
 	pull Row
+	// propScratch is the conversion buffer of the one-write creation
+	// ([addEdgeTypedWith]), reused across rows.
+	propScratch []PropEntry
 }
 
 // NewCreateRelationship creates a CreateRelationship operator.
@@ -99,7 +101,7 @@ func (op *CreateRelationship) WithParams(params map[string]expr.Value) (*CreateR
 	}
 	props, err := propMapWithParams(op.propsMap, params, false)
 	if err != nil {
-		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", propMapText(op.propsMap), err)
+		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", propMapTextAsWritten(op.propsMap, params), err)
 	}
 	op.props = props
 	return op, nil
@@ -128,21 +130,10 @@ func (op *CreateRelationship) Next(out *Row) (bool, error) {
 
 	srcID, err := op.resolveNodeID(op.startVar, childRow)
 	if err != nil {
-		if errors.Is(err, errNullEndpoint) {
-			// Null endpoint (typically from OPTIONAL MATCH): propagate
-			// the row unchanged, leaving the relationship variable
-			// (if any) at NULL.
-			*out = nullRowWithRel(childRow, op.relVar)
-			return true, nil
-		}
 		return false, fmt.Errorf("exec: CreateRelationship start: %w", err)
 	}
 	dstID, err := op.resolveNodeID(op.endVar, childRow)
 	if err != nil {
-		if errors.Is(err, errNullEndpoint) {
-			*out = nullRowWithRel(childRow, op.relVar)
-			return true, nil
-		}
 		return false, fmt.Errorf("exec: CreateRelationship end: %w", err)
 	}
 
@@ -163,7 +154,15 @@ func (op *CreateRelationship) Next(out *Row) (bool, error) {
 	// CSR-slot index the old read path re-derived. Every AddEdgeH that
 	// returns here stamped its handle on a real slot, which is why the
 	// emitted row's identity (below) is this handle.
-	actualSrcID, actualDstID, handle, err := op.mutator.AddEdgeH(srcLabel, dstLabel, 0)
+	//
+	// The properties are evaluated before the relationship is created, so a
+	// mutator that writes a relationship as one record (the paged engine) writes
+	// its type and properties together ([addEdgeTypedWith]).
+	props, mErr := mergeProps(op.props, op.propsExprFn, childRow)
+	if mErr != nil {
+		return false, mErr
+	}
+	actualSrcID, actualDstID, handle, propsWritten, err := addEdgeTypedWith(op.mutator, srcLabel, dstLabel, 0, op.relType, props, &op.propScratch)
 	if err != nil {
 		return false, fmt.Errorf("exec: CreateRelationship AddEdge: %w", err)
 	}
@@ -185,16 +184,13 @@ func (op *CreateRelationship) Next(out *Row) (bool, error) {
 		}
 	}
 
-	props, mErr := mergeProps(op.props, op.propsExprFn, childRow)
-	if mErr != nil {
-		return false, mErr
-	}
-
 	// Each property is written to THIS relationship only, by its handle: its
 	// value is the cell of the relationship's adjacency slot, the one home of an
 	// edge property (rmp #3137). A per-pair write would fan the value out onto
-	// every parallel relationship of the pair.
-	for _, p := range props {
+	// every parallel relationship of the pair. A relationship created with its
+	// properties already holds them.
+	for i := 0; i < len(props) && !propsWritten; i++ {
+		p := &props[i]
 		if err := op.mutator.SetEdgePropertyAt(srcLabel, dstLabel, instanceIdx, p.key, p.value); err != nil {
 			return false, fmt.Errorf("exec: CreateRelationship SetEdgePropertyAt %q: %w", p.key, err)
 		}
@@ -275,30 +271,16 @@ func (op *CreateRelationship) resolveNodeID(varName string, row Row) (graph.Node
 		return graph.NodeID(val.ID), nil
 	}
 	if expr.IsNull(row[colIdx]) {
-		// OPTIONAL-MATCH-bound or otherwise null receiver: signal the
-		// caller to skip the relationship creation gracefully.
-		return 0, errNullEndpoint
+		return 0, errNullEndpoint("CREATE", varName)
 	}
 	return 0, fmt.Errorf("variable %q is not an IntegerValue (got %T)", varName, row[colIdx])
 }
 
-// errNullEndpoint signals that a CreateRelationship endpoint variable
-// resolved to NULL — callers convert this to "skip this row" rather than
-// surfacing it as a hard error, matching the openCypher semantics of
-// `CREATE (a)-[:T]->(b)` after an OPTIONAL MATCH that did not bind a/b.
-var errNullEndpoint = fmt.Errorf("create relationship: endpoint is null")
-
-// nullRowWithRel returns a copy of childRow extended by one column
-// holding NULL when the operator binds a relationship variable, or the
-// original row unchanged otherwise.
-func nullRowWithRel(childRow Row, relVar string) Row {
-	if relVar == "" {
-		return childRow
-	}
-	r := make(Row, len(childRow)+1)
-	copy(r, childRow)
-	r[len(childRow)] = expr.Null
-	return r
+// errNullEndpoint is the error of a clause that writes a relationship at a node that is
+// null, as one an OPTIONAL MATCH did not find is. The clause fails, as in Neo4j: without
+// the error the relationship would be missing in silence (rmp #3928).
+func errNullEndpoint(clause, varName string) error {
+	return &expr.EvalError{Msg: fmt.Sprintf("ArgumentError: %s of a relationship whose node %q is null", clause, varName)}
 }
 
 // Close closes the child operator.
@@ -340,10 +322,13 @@ func lpgPropToExprBinding(pv lpg.PropertyValue) (expr.Value, bool) {
 		}
 	case lpg.PropList:
 		if elems, ok := pv.List(); ok {
-			lv := make(expr.ListValue, 0, len(elems))
-			for _, el := range elems {
+			lv := make(expr.ListValue, len(elems))
+			for i, el := range elems {
+				// An element without a Cypher value (time, bytes) reads as null,
+				// as everywhere else; leaving it out would shorten the list.
+				lv[i] = expr.Null
 				if v, ok2 := lpgPropToExprBinding(el); ok2 {
-					lv = append(lv, v)
+					lv[i] = v
 				}
 			}
 			return lv, true

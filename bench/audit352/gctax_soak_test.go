@@ -40,7 +40,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -69,7 +70,7 @@ func TestGCTax_ResidentGraph(t *testing.T) {
 
 	t.Logf("%-10s %10s %12s %14s %14s %14s %14s", "nodes", "degree", "GC ms", "GC ms/1k node", "heap objects", "obj/node", "heapAlloc MB")
 	for _, n := range []int{50_000, 200_000, 800_000} {
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := fixture.TestStringGraph(t)
 		for i := 0; i < n; i++ {
 			k := fmt.Sprintf("n%d", i)
 			must(g.AddNode(k))
@@ -79,8 +80,7 @@ func TestGCTax_ResidentGraph(t *testing.T) {
 		for i := 0; i < n; i++ {
 			src := fmt.Sprintf("n%d", i)
 			for d := 1; d <= 4; d++ {
-				must(g.AddEdge(src, fmt.Sprintf("n%d", (i+d*104729)%n), 0))
-				g.SetEdgeLabel(src, fmt.Sprintf("n%d", (i+d*104729)%n), "KNOWS")
+				must(g.AddEdgeLabeled(src, fmt.Sprintf("n%d", (i+d*104729)%n), 0, "KNOWS"))
 			}
 		}
 		c := forcedGCCost(t, 5)

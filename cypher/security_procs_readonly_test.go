@@ -27,8 +27,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 )
@@ -145,7 +144,7 @@ func TestSec_Cypher_Procs_NoSideEffectNamespaces(t *testing.T) {
 // genuine read, not a stub masking a side effect or an unbounded scan.
 func TestSec_Cypher_Procs_IntrospectionCallsAreBounded(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
 	// CALL forms that the engine supports for each introspection procedure.

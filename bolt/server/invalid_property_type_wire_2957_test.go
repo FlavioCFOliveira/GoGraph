@@ -23,14 +23,13 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 func TestInvalidPropertyType_ReachesTheClientAsTypeError_2957(t *testing.T) {
 	engines := map[string]func(t *testing.T) *cypher.Engine{
 		"memory": func(_ *testing.T) *cypher.Engine {
-			return cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
+			return cypher.NewEngine(lpgtest.StringFloat64(t))
 		},
 		"wal": newWALEngine,
 	}

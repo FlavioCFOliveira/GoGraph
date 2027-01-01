@@ -10,15 +10,14 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestSet_TwiceEqualsOnce verifies that setting the same integer property
 // twice results in the same final value as setting it once.
 func TestSet_TwiceEqualsOnce(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -43,7 +42,7 @@ func TestSet_TwiceEqualsOnce(t *testing.T) {
 // property.
 func TestSet_FloatTwiceEqualsOnce(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
@@ -69,7 +68,7 @@ func TestSet_FloatTwiceEqualsOnce(t *testing.T) {
 // replaces the previous one (ruling out an append-rather-than-replace bug).
 func TestSet_OverwriteChangesValue(t *testing.T) {
 	t.Parallel()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

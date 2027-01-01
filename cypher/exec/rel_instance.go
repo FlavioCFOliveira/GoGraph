@@ -9,13 +9,14 @@ package exec
 // properties, its stored endpoint order, and its removal, so MERGE, DELETE,
 // SET and REMOVE all name the instance the read path resolves.
 //
-// The instance rule is the read path's rule (see buildEdgeProps in package
-// cypher): a relationship whose handle a stored slot carries owns that slot's
+// The instance rule is the read path's rule (package cypher): a relationship whose handle a stored slot carries owns that slot's
 // property cells, the one home of its properties (rmp #3137), so it is read and
-// written by handle and never through the per-pair surface, which folds every
-// parallel relationship of the pair. A handle-less slot — handle 0, or the
-// positional identity a graph without handles emits — has no other identity,
-// and falls back to the per-pair surface.
+// written by handle and never through the per-pair surface, which names any one
+// of the parallel relationships of the pair. A handle no slot carries names a
+// relationship this transaction has deleted: it has no type, no properties, and a
+// write to it does nothing, as Neo4j does — on the pair, the write reached a parallel
+// relationship (rmp #3907). Only handle 0, a slot without a handle, has no other
+// identity and is read and written through the per-pair surface.
 
 import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -38,17 +39,16 @@ type relSlotTypeReader interface {
 // stored as (src, dst). It reads the instance's own by-handle type record, else
 // its own slot's column type and the pair's overflow (a relationship created
 // through the Go API has no record), and falls back to the per-pair label union
-// only when no slot of the pair carries handle. Reading the union for a
-// recordless instance reported a parallel sibling's type (rmp #3356).
+// only for handle 0, or a mutator without [relSlotTypeReader]. Reading the union
+// for a recordless instance reported a parallel sibling's type (rmp #3356).
 func relInstanceLabels(mut GraphMutator, src, dst string, handle uint64) []string {
 	if handle != 0 {
 		if labels := mut.EdgeLabelsByHandle(src, dst, handle); len(labels) > 0 {
 			return labels
 		}
 		if r, ok := mut.(relSlotTypeReader); ok {
-			if labels, found := r.EdgeSlotTypesByHandle(src, dst, handle); found {
-				return labels
-			}
+			labels, _ := r.EdgeSlotTypesByHandle(src, dst, handle)
+			return labels
 		}
 	}
 	return mut.EdgeLabels(src, dst)
@@ -61,29 +61,38 @@ func relHasSlot(mut GraphMutator, src, dst string, handle uint64) bool {
 }
 
 // relInstanceProps returns the property map of the instance handle stored as
-// (src, dst): the cells of its own slot, an EMPTY map included, which must never
-// be read as the pair aggregate, because the aggregate holds the properties of
-// every parallel sibling. A handle no slot carries falls back to the per-pair
-// store.
+// (src, dst): the cells of its own slot, none for a handle no slot carries. Only
+// handle 0 is read from the per-pair store, which is a parallel sibling's as well.
 func relInstanceProps(mut GraphMutator, src, dst string, handle uint64) map[string]lpg.PropertyValue {
 	if handle != 0 {
-		if bag := mut.EdgePropertiesByHandle(src, dst, handle); len(bag) > 0 || mut.HasEdgeHandle(src, dst, handle) {
-			return bag
-		}
+		return mut.EdgePropertiesByHandle(src, dst, handle)
 	}
 	return mut.EdgeProperties(src, dst)
 }
 
-// setRelPropByHandleOrPair writes key=value on the relationship handle of
-// (src, dst): on its own slot when a slot carries handle, through the per-pair
-// surface otherwise (see [relHasSlot]). It is the single write rule of every
-// operator that sets a relationship property, so they all write what the read
-// path reads (rmp #3137).
-func setRelPropByHandleOrPair(mut GraphMutator, src, dst string, handle uint64, key string, value lpg.PropertyValue) error {
-	if relHasSlot(mut, src, dst, handle) {
-		return mut.SetEdgePropertyByHandle(src, dst, handle, key, value)
+// relSourceProps returns the properties of the relationship ent names, as the source
+// of a whole-entity copy (`SET n = r`). A relationship this transaction has deleted has
+// none to copy: reading it is the error a property read of it is.
+func relSourceProps(mut GraphMutator, ent entityBinding) (map[string]lpg.PropertyValue, error) {
+	if ent.relHandle != 0 && !mut.HasEdgeHandle(ent.relSrcKey, ent.relDstKey, ent.relHandle) {
+		return nil, &expr.EvalError{Msg: "EntityNotFound: DeletedEntityAccess: cannot read properties of deleted relationship"}
 	}
-	return mut.SetEdgeProperty(src, dst, key, value)
+	return relInstanceProps(mut, ent.relSrcKey, ent.relDstKey, ent.relHandle), nil
+}
+
+// setRelPropByHandleOrPair writes key=value on the relationship handle of
+// (src, dst): on its own slot, through the per-pair surface for handle 0, and
+// nowhere when no slot carries handle (see the file comment). It is the single
+// write rule of every operator that sets a relationship property, so they all
+// write what the read path reads (rmp #3137).
+func setRelPropByHandleOrPair(mut GraphMutator, src, dst string, handle uint64, key string, value lpg.PropertyValue) error {
+	if handle == 0 {
+		return mut.SetEdgeProperty(src, dst, key, value)
+	}
+	if !relHasSlot(mut, src, dst, handle) {
+		return nil
+	}
+	return mut.SetEdgePropertyByHandle(src, dst, handle, key, value)
 }
 
 // delRelPropByHandleOrPair removes key from the relationship handle of
@@ -91,8 +100,11 @@ func setRelPropByHandleOrPair(mut GraphMutator, src, dst string, handle uint64, 
 // implements [relInstancePropRemover] the by-handle removal goes through it, so
 // -properties is gated on the targeted instance's own cells (#2500, #2501).
 func delRelPropByHandleOrPair(mut GraphMutator, src, dst string, handle uint64, key string) error {
-	if !relHasSlot(mut, src, dst, handle) {
+	if handle == 0 {
 		return mut.DelEdgeProperty(src, dst, key)
+	}
+	if !relHasSlot(mut, src, dst, handle) {
+		return nil
 	}
 	if m, ok := mut.(relInstancePropRemover); ok {
 		return m.DelEdgePropertyOnInstance(src, dst, handle, key)
@@ -155,10 +167,10 @@ func relValueEntity(mut GraphMutator, v expr.RelationshipValue) (entityBinding, 
 
 // removeBoundRelationship removes the ONE relationship a DELETE target names,
 // given its endpoints (in either order) and its handle, and returns the removed
-// instance's type and properties for the row's deleted-entity snapshot.
+// instance's type for the cell of the deleted relationship.
 //
 // A handle that names a stored instance of the pair removes exactly that
-// instance ([GraphMutator.RemoveEdgeByHandle]) and snapshots its own metadata.
+// instance ([GraphMutator.RemoveEdgeByHandle]).
 // A value that names no stored instance falls back to the pair removal only
 // when the pair holds a slot without a handle — handle 0, or the positional
 // identity a graph without handles emits — because that is the only identity
@@ -169,20 +181,16 @@ func relValueEntity(mut GraphMutator, v expr.RelationshipValue) (entityBinding, 
 //
 // wantType selects whether the removed instance's type is resolved; callers
 // whose deleted-row value already carries its type pass false and skip the read.
-func removeBoundRelationship(mut GraphMutator, srcKey, dstKey string, handle uint64, wantType bool) (relType string, props expr.MapValue) {
+func removeBoundRelationship(mut GraphMutator, srcKey, dstKey string, handle uint64, wantType bool) (relType string) {
 	if st, en, ok := relStoredOrder(mut, srcKey, dstKey, handle); ok {
-		// The rule of relInstanceProps: relStoredOrder found the slot, so the
-		// instance's own cells are its properties, even when there are none.
-		raw := mut.EdgePropertiesByHandle(st, en, handle)
 		if wantType {
 			if labels := relInstanceLabels(mut, st, en, handle); len(labels) > 0 {
 				relType = labels[0]
 			}
 		}
-		props = exprMapFromLPGProps(raw)
 		mut.RemoveEdgeByHandle(st, en, handle)
 		mut.DecEdgeCreateCount(st, en)
-		return relType, props
+		return relType
 	}
 	if handle != 0 && !pairHasHandlelessSlot(mut, srcKey, dstKey) {
 		// The value names a handled instance that is no longer stored. Removing
@@ -204,7 +212,7 @@ func removeBoundRelationship(mut GraphMutator, srcKey, dstKey string, handle uin
 		// the relationship came back, and this transaction committed a delete
 		// that never happened.
 		mut.RemoveEdgeByHandle(srcKey, dstKey, handle)
-		return "", nil
+		return ""
 	}
 	st, en := srcKey, dstKey
 	if !mut.HasEdge(st, en) && mut.HasEdge(en, st) {
@@ -215,9 +223,8 @@ func removeBoundRelationship(mut GraphMutator, srcKey, dstKey string, handle uin
 			relType = labels[0]
 		}
 	}
-	props = exprMapFromLPGProps(mut.EdgeProperties(st, en))
 	removeEdgeEitherDirection(mut, st, en)
-	return relType, props
+	return relType
 }
 
 // pairHasHandlelessSlot reports whether either order of the pair stores a slot

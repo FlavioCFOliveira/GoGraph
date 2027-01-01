@@ -9,8 +9,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // boundSeekFixture builds a labelled population with a string-keyed hash index
@@ -18,7 +17,7 @@ import (
 // from a literal.
 func boundSeekFixture(t *testing.T) *cypher.Engine {
 	t.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	run := func(q string) {
 		t.Helper()
@@ -90,6 +89,7 @@ func namesOf(t *testing.T, eng *cypher.Engine, q string, params map[string]any) 
 // was not there. The two are separate access paths and the table distinguishes
 // them.
 func TestBoundKeySeek_ExplainAccessPath(t *testing.T) {
+	t.Parallel()
 	eng := boundSeekFixture(t)
 	params := map[string]expr.Value{"p": expr.StringValue("name-7")}
 
@@ -159,6 +159,7 @@ func TestBoundKeySeek_ExplainAccessPath(t *testing.T) {
 // Each case states its own expectation rather than comparing against a sibling
 // query, so a rewrite that broke BOTH forms symmetrically could not pass.
 func TestBoundKeySeek_ResultIdentity(t *testing.T) {
+	t.Parallel()
 	eng := boundSeekFixture(t)
 
 	cases := []struct {
@@ -266,6 +267,7 @@ func TestBoundKeySeek_ResultIdentity(t *testing.T) {
 // observable consequence rather than the type check, so a future refactor that
 // unified the two operators would fail here.
 func TestBoundKeySeek_OptionalMatchKeepsItsNullRow(t *testing.T) {
+	t.Parallel()
 	eng := boundSeekFixture(t)
 
 	cases := []struct {
@@ -311,6 +313,7 @@ func TestBoundKeySeek_OptionalMatchKeepsItsNullRow(t *testing.T) {
 // ParameterMissing first, as openCypher requires. So the rewrite must not be able
 // to turn a missing parameter into a silent "no rows" by seeking on NULL.
 func TestBoundKeySeek_MissingParameterKeyStillErrors(t *testing.T) {
+	t.Parallel()
 	eng := boundSeekFixture(t)
 	const q = `WITH $absent AS k MATCH (a:P {name: k}) RETURN a.name AS nm`
 
@@ -349,6 +352,7 @@ func TestBoundKeySeek_MissingParameterKeyStillErrors(t *testing.T) {
 // Running the same query three times with three different keys, the third
 // repeating the first, catches both a stale fold and a first-run-only fold.
 func TestBoundKeySeek_ParamsAreNotFoldedIntoTheCachedPlan(t *testing.T) {
+	t.Parallel()
 	eng := boundSeekFixture(t)
 	const q = `WITH $p AS k MATCH (a:P {name: k}) RETURN a.name AS nm`
 
@@ -371,6 +375,7 @@ func TestBoundKeySeek_ParamsAreNotFoldedIntoTheCachedPlan(t *testing.T) {
 // because the plan is cached and shared: a pass that re-applied itself would
 // stack a Selection per Explain call and grow the plan without bound.
 func TestBoundKeySeek_RewriteIsIdempotent(t *testing.T) {
+	t.Parallel()
 	eng := boundSeekFixture(t)
 	const q = `WITH 'name-7' AS k MATCH (a:P {name: k}) RETURN a.name AS nm`
 

@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // runScanAllCount runs MATCH (n) RETURN n against g and returns the row count.
@@ -38,7 +38,7 @@ func TestScanAll_PathP5(t *testing.T) {
 	t.Parallel()
 
 	// P5: v0 → v1 → v2 → v3 → v4
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range 5 {
 		if err := g.AddNode(fmt.Sprintf("v%d", i)); err != nil {
 			t.Fatalf("AddNode v%d: %v", i, err)
@@ -61,7 +61,7 @@ func TestScanAll_CycleC4(t *testing.T) {
 	t.Parallel()
 
 	// C4: v0 → v1 → v2 → v3 → v0
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for i := range 4 {
 		if err := g.AddNode(fmt.Sprintf("v%d", i)); err != nil {
 			t.Fatalf("AddNode v%d: %v", i, err)
@@ -84,7 +84,7 @@ func TestScanAll_StarS4(t *testing.T) {
 	t.Parallel()
 
 	// S4: center → leaf0, leaf1, leaf2
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("center"); err != nil {
 		t.Fatalf("AddNode center: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestScanAll_CompleteK3(t *testing.T) {
 	t.Parallel()
 
 	// K3 directed: a → b → c → a
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	for _, n := range []string{"a", "b", "c"} {
 		if err := g.AddNode(n); err != nil {
 			t.Fatalf("AddNode %s: %v", n, err)
@@ -133,7 +133,7 @@ func TestScanAll_CompleteBipartiteK2x3(t *testing.T) {
 	t.Parallel()
 
 	// K2,3: l0,l1 → r0,r1,r2
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := lpgtest.StringFloat64(t)
 	left := []string{"l0", "l1"}
 	right := []string{"r0", "r1", "r2"}
 	for _, n := range append(left, right...) {

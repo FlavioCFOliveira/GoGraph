@@ -119,10 +119,9 @@ func TestMaxFlow_InRangeUnaffected(t *testing.T) {
 }
 
 // TestMinCostMaxFlow_CostProductOverflowRejected exercises the cost
-// bound of validateCostCapacities: capacities are legal and their sum
-// out of the source is legal, but maxFlow * maxAbsCost overflows int64,
-// so totalCost += push*cost would wrap. The flow itself stays in range,
-// isolating the cost-product branch.
+// bound: capacities are legal and their sum out of the source is legal,
+// but the minimum cost, flow times path cost, overflows int64. The flow
+// itself stays in range, isolating the cost branch.
 func TestMinCostMaxFlow_CostProductOverflowRejected(t *testing.T) {
 	t.Parallel()
 	// Source cut = 1<<40 with a per-unit cost of 1<<40: product = 1<<80,

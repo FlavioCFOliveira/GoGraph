@@ -1,7 +1,10 @@
 package ir
 
 import (
+	"cmp"
+	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,7 +26,33 @@ import (
 // with any other access to q. The plan-cache builder satisfies this by parsing a
 // private AST per cache miss and publishing it only after FromAST returns; the
 // godoc here previously claimed statelessness, which was never true (rmp #2508).
+//
+// It is [FromASTContext] under a context that is never done.
 func FromAST(q ast.Query) (LogicalPlan, error) {
+	return FromASTContext(context.Background(), q)
+}
+
+// FromASTContext is [FromAST] stopped by ctx: once ctx is done the translation
+// returns ctx.Err() and no plan. A statement of the maximum length holds tens of
+// thousands of clauses, and the caller's deadline covers planning it (rmp #3800).
+//
+// The translation checks ctx at every clause, path hop and projection item. A
+// cancelled translation can leave q with part of its anonymous entities named, so q
+// must not be used again.
+func FromASTContext(ctx context.Context, q ast.Query) (LogicalPlan, error) {
+	return FromASTReserved(ctx, q, nil)
+}
+
+// FromASTReserved is [FromASTContext] that calls reserve, when it is not nil, with the
+// bytes of the columns each `*` of q stands for, before it writes them out. An error of
+// reserve ends the translation, which returns it.
+//
+// It is for the engine of package cypher, which accounts for the memory of a statement;
+// other callers use [FromASTContext].
+func FromASTReserved(ctx context.Context, q ast.Query, reserve func(bytes int64) error) (LogicalPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Name every anonymous entity inside every subquery body BEFORE the
 	// translation walk, so that the per-execution re-translation of those bodies
 	// (ir.TranslateSubquery, driven once per Run by the subquery evaluator) finds
@@ -31,7 +60,8 @@ func FromAST(q ast.Query) (LogicalPlan, error) {
 	// the fix for the rmp #2508 data race; see NameSubqueryAnonymousEntities for
 	// why it belongs here and not at the point of use.
 	NameSubqueryAnonymousEntities(q)
-	t := &translator{}
+	t := &translator{ctx: ctx, reserve: reserve, root: q}
+	t.moveLateCompProps(q)
 	return t.query(q)
 }
 
@@ -44,7 +74,7 @@ func FromAST(q ast.Query) (LogicalPlan, error) {
 // plan's row count is the body's own output cardinality — after any DISTINCT,
 // ORDER BY, SKIP, LIMIT or aggregation the RETURN carries. That is the quantity
 // COUNT { … } counts and the one EXISTS { … } tests for emptiness; see the
-// citation at the q.Return branch below. A body with no trailing RETURN takes
+// citation in [translator.subqueryBody]. A body with no trailing RETURN takes
 // exactly the path it always did.
 //
 // outerVars is the list of variable names visible from the lexical outer
@@ -80,7 +110,18 @@ func FromAST(q ast.Query) (LogicalPlan, error) {
 // seeds each branch separately; the fold records the order and the
 // de-duplication mode, and is not a pipeline to build in one piece.
 func TranslateSubquery(q ast.Query, outerVars []string, argTag uint32) (LogicalPlan, error) {
-	t := &translator{}
+	return translateSubquery(&translator{}, q, outerVars, argTag)
+}
+
+// TranslateSubqueryAfterDelete is [TranslateSubquery] for a statement that deletes: a node of
+// outerVars may be gone, and no pattern of the body finds it then ([Selection.BoundNode]).
+//
+// It is for the engine of package cypher, which knows the statement around the subquery.
+func TranslateSubqueryAfterDelete(q ast.Query, outerVars []string, argTag uint32) (LogicalPlan, error) {
+	return translateSubquery(&translator{afterDelete: true}, q, outerVars, argTag)
+}
+
+func translateSubquery(t *translator, q ast.Query, outerVars []string, argTag uint32) (LogicalPlan, error) {
 	// The subquery is a NEW translator, so its anonymous-variable counter would
 	// otherwise restart at zero and mint `__anon_0` for the inner pattern's first
 	// anonymous entity — a name the outer scope may ALREADY have bound and which
@@ -143,6 +184,9 @@ func stripProduceResults(plan LogicalPlan) LogicalPlan {
 // construction. It carries an anonCounter for generating unique internal variable
 // names for anonymous nodes in CREATE patterns (e.g. CREATE ()-[:R]->()).
 type translator struct {
+	// reserve accounts for memory that is no share of the text ([translator.writeOut]);
+	// nil accounts for nothing.
+	reserve func(bytes int64) error
 	// outerBoundRels carries the relationship-variable names already in
 	// scope at the entry of the current matchPattern call that the current
 	// MATCH pattern names again (a reused relationship variable); a variable
@@ -154,30 +198,74 @@ type translator struct {
 	// rooted at an Argument leaf). matchPattern saves and restores this
 	// set per call so nested patterns observe the correct scope.
 	outerBoundRels map[string]struct{}
-	// clausePatternRels carries the relationship-variable names bound by
-	// the path patterns that precede the current one WITHIN THE SAME
-	// comma-separated MATCH clause. openCypher applies relationship-
-	// isomorphism (cyphermorphism) across the entire MATCH clause
-	// (openCypher 9 §3.2.2; Francis et al. SIGMOD 2018 §3), so two
-	// comma-separated patterns must not bind the same physical edge to two
-	// DISTINCT relationship variables. matchPattern grows this set as it
-	// walks the comma-separated path list and the per-path builders seed
-	// each pattern's sibling/excluded-rel set from it. It is DISTINCT from
-	// [outerBoundRels]: that set carries rels bound by preceding MATCH/WITH
-	// CLAUSES, where the no-repeat rule does NOT apply between distinct
-	// variables (two different rel vars in separate clauses may bind the
-	// same edge) — it only matters there for a single rel variable reused
-	// across clauses, which the VLE exclusion handles via outerBoundRels.
-	// matchPattern saves and restores clausePatternRels per call so nested
-	// patterns observe the correct scope.
-	clausePatternRels map[string]struct{}
-	// clauseVLERels marks which entries of clausePatternRels are bound by a
-	// variable-length relationship pattern (and therefore hold a LIST of
-	// edges rather than a single edge). The single-edge identity
-	// predicate used for the cross-pattern no-repeat-relationship filter
-	// cannot address a list, so VLE clause rels are skipped by that filter.
-	clauseVLERels map[string]struct{}
-	anonCounter   int // monotonic counter for synthetic anonymous-node vars
+	// clauseRels lists, in pattern order, the relationship variables bound by
+	// the path patterns of the current MATCH clause translated so far, fixed and
+	// variable-length alike. No match binds one relationship to two relationship
+	// patterns of one MATCH, whatever its comma-separated paths share (openCypher
+	// 9, Uniqueness; rmp #3778), so every later path is checked against them:
+	//
+	//   - a path correlated on its leading node sees their columns, and its hops
+	//     exclude them ([Expand.SiblingRelVars], [VarLengthExpand.ExcludedRelVars]);
+	//   - a path joined by a plain [Apply] does not, and the Apply carries the
+	//     check ([Apply.Disjoint]).
+	//
+	// It is distinct from outerBoundRels: relationships of an earlier clause do
+	// not take part unless the pattern names them again. [translator.enterClause]
+	// saves and restores both, so a nested pattern has its own scope.
+	clauseRels nameView
+	// perRow says that the plan under translation runs once for each row of another:
+	// the body of a subquery or a pattern comprehension ([translator.enterPerRow]).
+	perRow bool
+	// reversedPaths names the paths of the current MATCH clause that are walked from
+	// their last node ([translator.enterReversed]).
+	reversedPaths []string
+	// searchConds holds the conditions of the shortest paths not translated yet
+	// ([translator.takeSearchConds]).
+	searchConds map[*ast.PathPattern]ast.Expression
+	// merges records the AST-derived read and write footprint of every MERGE
+	// operator this translator built, for the clause-isolation analysis of
+	// eagerness.go (rmp #3732): the IR keeps a MERGE pattern only as text.
+	merges      map[LogicalPlan]*mergeFootprint
+	anonCounter int // monotonic counter for synthetic anonymous-node vars
+
+	// known holds what the translator knows of every plan it has asked about
+	// (scope.go). pending and unstable hold the pending writes and the unstable
+	// reads of the latest plan of each pipeline, and counted, while one of them is
+	// being extended, the plan it already covers (eagerness.go).
+	known    map[LogicalPlan]*planFacts
+	pending  map[LogicalPlan]*writeSet
+	unstable map[LogicalPlan]*readAcc
+	counted  LogicalPlan
+	// inForeach is set while the body of a FOREACH that streams its elements is
+	// translated: no Eager may stand in it ([translator.foreachClause]).
+	inForeach bool
+	// sameDelete holds, when the current clause is the first of some DELETE clauses of
+	// variables that follow one another, all of them
+	// ([translator.isolateWrites]).
+	sameDelete []ast.UpdatingClause
+	// gone is [planFacts.gone] of the plan below the clause under translation.
+	gone bool
+	// root is the statement under translation; nil for the body of a subquery
+	// ([translator.deletes], which keeps its answer in deleting).
+	root     ast.Query
+	deleting *bool
+	// afterDelete says that the subquery under translation can read deleted entities
+	// ([TranslateSubqueryAfterDelete]).
+	afterDelete bool
+	// ctx stops the translation when it is done; checks counts the calls of
+	// [translator.stopped].
+	ctx    context.Context //nolint:containedctx // the translator lives for one call of FromASTContext
+	checks uint
+}
+
+// stopped returns the context's error once it is done. It reads the context on one
+// call in 64.
+func (t *translator) stopped() error {
+	t.checks++
+	if t.ctx == nil || t.checks&63 != 0 {
+		return nil
+	}
+	return t.ctx.Err()
 }
 
 // anonVarPrefix is the reserved prefix [translator.freshAnonVar] gives every
@@ -201,49 +289,17 @@ func (t *translator) freshAnonVar() string {
 // [Argument] leaf. keepProduceResults is true for a branch of a UNION body; see
 // [TranslateSubquery].
 func (t *translator) subqueryBranch(q *ast.SingleQuery, outerVars []string, argTag uint32, keepProduceResults bool) (LogicalPlan, error) {
-	arg := NewArgumentWithTag(outerVars, argTag)
-	plan := LogicalPlan(arg)
-	for _, rc := range q.ReadingClauses {
-		var err error
-		plan, err = t.readingClause(rc, plan)
-		if err != nil {
-			return nil, err
-		}
+	// The caller does not say what the variables hold; the builder, which knows the
+	// columns, drops the check of one that holds nodes ([EntityCheck]).
+	outer := viewOf(outerVars)
+	arg := t.argument(&planFacts{live: outer, loose: outer, gone: t.afterDelete}, false, argTag)
+	defer t.enterPerRow()()
+	plan, err := t.subqueryBody(q, arg)
+	if err != nil {
+		return nil, err
 	}
-	// The body's TRAILING projection is PART of the body, and dropping it was a
-	// wrong ANSWER, not a lost optimisation (rmp #2675). Before this line the loop
-	// above was the whole function, so `COUNT { MATCH (a)-[:K]->(x) RETURN count(*) }`
-	// counted the two matches instead of the one row the aggregation emits, and
-	// `COUNT { … RETURN x LIMIT 1 }` counted two instead of one.
-	//
-	// A WITH was never affected — the parser appends every WITH to ReadingClauses
-	// in document order (cypher/parser/visitor.go, VisitMultiPartQ) — so only the
-	// trailing RETURN, and with it DISTINCT / ORDER BY / SKIP / LIMIT and any
-	// aggregation, was lost.
-	//
-	// The counted quantity is the row count of the body AFTER its own projection.
-	// Read at github.com/neo4j/neo4j, release tag 2026.07.1 (commit
-	// f213380f812b820a1b312e2ea52cb3d8f1931ccc),
-	// community/cypher/cypher-planner/src/main/scala/org/neo4j/cypher/internal/compiler/ast/convert/plannerQuery/CreateIrExpressions.scala:
-	// `case countExpression @ CountExpression(q)` converts the WHOLE body query,
-	// then either overrides its final horizon with `AggregatingQueryProjection(count(*))`
-	// — permitted only for a `RegularQueryProjection` with `QueryPagination.empty`
-	// and `Selections.empty`, a plain projection that cannot change the row count —
-	// or, for every other horizon, appends a TAIL carrying that aggregation over the
-	// body's own output. Either way count(*) counts the rows the body produces.
-	// `case existsExpression @ ExistsExpression(q)` in the same file converts the
-	// body with no override at all, so EXISTS is "the body produced at least one
-	// row" — which is why an aggregating body, emitting one row even over an empty
-	// input, is TRUE and not FALSE.
-	if q.Return != nil {
-		projected, err := t.returnClause(q.Return, plan)
-		if err != nil {
-			return nil, err
-		}
-		if keepProduceResults {
-			return projected, nil
-		}
-		plan = stripProduceResults(projected)
+	if !keepProduceResults {
+		plan = stripProduceResults(plan)
 	}
 	return plan, nil
 }
@@ -329,6 +385,9 @@ func (t *translator) multiQuery(mq *ast.MultiQuery) (LogicalPlan, error) {
 
 	// Fold remaining parts left-associatively.
 	for _, part := range mq.Parts[1:] {
+		if err := t.stopped(); err != nil {
+			return nil, err
+		}
 		right, err := t.singleQuery(part)
 		if err != nil {
 			return nil, err
@@ -380,11 +439,12 @@ func (t *translator) singleQueryFrom(q *ast.SingleQuery, plan LogicalPlan) (Logi
 			clauses = append(clauses, orderedClause{pos: positionFromNode(uc), kind: 1, uc: uc})
 		}
 		sortByPos(clauses)
-		for _, c := range clauses {
+		for i, c := range clauses {
 			var err error
 			if c.kind == 0 {
 				plan, err = t.readingClause(c.rc, plan)
 			} else {
+				t.sameDelete = deletesFrom(clauses, i, func(c orderedClause) ast.UpdatingClause { return c.uc })
 				plan, err = t.updatingClause(c.uc, plan)
 			}
 			if err != nil {
@@ -406,8 +466,9 @@ func (t *translator) singleQueryFrom(q *ast.SingleQuery, plan LogicalPlan) (Logi
 				return nil, err
 			}
 		}
-		for _, uc := range q.UpdatingClauses {
+		for i, uc := range q.UpdatingClauses {
 			var err error
+			t.sameDelete = deletesFrom(q.UpdatingClauses, i, func(uc ast.UpdatingClause) ast.UpdatingClause { return uc })
 			plan, err = t.updatingClause(uc, plan)
 			if err != nil {
 				return nil, err
@@ -420,6 +481,12 @@ func (t *translator) singleQueryFrom(q *ast.SingleQuery, plan LogicalPlan) (Logi
 		plan, err = t.returnClause(q.Return, plan)
 		if err != nil {
 			return nil, err
+		}
+	} else if sel, ok := plan.(*Selection); ok {
+		// `CALL p() YIELD a WHERE …` is a whole statement: it returns the columns it
+		// yields, as it does without the WHERE (rmp #4110).
+		if call, ok := sel.Child.(*ProcedureCall); ok {
+			plan = NewProduceResults(call.YieldVars, sel)
 		}
 	}
 
@@ -474,19 +541,20 @@ type orderedClause struct {
 	pos  ast.Position
 }
 
-// sortByPos sorts the orderedClause slice by source-position offset using
-// insertion sort (the slices are short — typically ≤6 clauses).
+// sortByPos sorts clauses by source-position offset, clauses without a position
+// keeping their order.
 func sortByPos(s []orderedClause) {
-	for i := 1; i < len(s); i++ {
-		j := i
-		for j > 0 && s[j-1].pos.Offset > s[j].pos.Offset {
-			s[j-1], s[j] = s[j], s[j-1]
-			j--
-		}
-	}
+	slices.SortStableFunc(s, func(a, b orderedClause) int { return cmp.Compare(a.pos.Offset, b.pos.Offset) })
 }
 
 func (t *translator) readingClause(rc ast.ReadingClause, child LogicalPlan) (LogicalPlan, error) {
+	if err := t.stopped(); err != nil {
+		return nil, err
+	}
+	if _, isReturn := rc.(*ast.Return); !isReturn {
+		// RETURN isolates itself in returnClause, which has other callers.
+		child = t.isolateReads(rc, child)
+	}
 	switch v := rc.(type) {
 	case *ast.Match:
 		return t.matchClause(v, child, false)
@@ -529,14 +597,33 @@ func (t *translator) unwindClause(u *ast.Unwind, child LogicalPlan) (LogicalPlan
 // is handled by the recursive updatingClause call.
 func (t *translator) foreachClause(f *ast.Foreach, child LogicalPlan) (LogicalPlan, error) {
 	tag := nextArgTag()
-	var inner LogicalPlan = NewArgumentWithTag(childVarSlice(child), tag)
+	var inner LogicalPlan = t.argument(t.facts(child), false, tag)
 	inner = NewUnwindExpr(f.Expr.String(), f.Expr, f.Var, inner)
+	// The body runs for one element after the other, all its clauses for the first before
+	// the second (rmp #3893, #3909). A clause that gives one row for each row does that as
+	// it streams, provided that no Eager holds the elements back. A MERGE may give
+	// several: with a clause after it, each element drives a run of the body of its own,
+	// in which the clauses are separated as in any statement.
+	streams := !slices.ContainsFunc(f.Body[:max(len(f.Body)-1, 0)], func(uc ast.UpdatingClause) bool {
+		_, isMerge := uc.(*ast.Merge)
+		return isMerge
+	})
+	defer func(saved bool) { t.inForeach = saved }(t.inForeach)
+	t.inForeach = streams
+	elements, elementTag := inner, uint32(0)
+	if !streams {
+		elementTag = nextArgTag()
+		inner = t.argument(t.facts(elements), false, elementTag)
+	}
 	for _, uc := range f.Body {
 		var err error
 		inner, err = t.updatingClause(uc, inner)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if !streams {
+		inner = NewForeach(elements, inner, elementTag)
 	}
 	return NewForeach(child, inner, tag), nil
 }
@@ -558,6 +645,7 @@ func (t *translator) callClause(c *ast.Call, child LogicalPlan) (LogicalPlan, er
 	}
 	pc := NewProcedureCall(c.Namespace, c.Procedure, args, yieldVars, child)
 	pc.YieldSourceNames = sourceNames
+	pc.ArgExprs = c.Args
 	// A WHERE predicate on the YIELD sub-clause (CALL proc() YIELD x WHERE …)
 	// filters the yielded rows, exactly like WITH … WHERE. Lift it as a
 	// Selection over the ProcedureCall; without this the predicate was silently
@@ -579,7 +667,14 @@ func (t *translator) callClause(c *ast.Call, child LogicalPlan) (LogicalPlan, er
 // item-less [Projection] is placed over its Argument: it ends the outer scope
 // before the branch's first clause, which then binds every name afresh.
 func (t *translator) callSubqueryClause(c *ast.CallSubquery, child LogicalPlan) (LogicalPlan, error) {
-	outerVars := liveOutputVarSlice(child)
+	outer := t.facts(child)
+	if c.InTransactions || t.deletes() {
+		// The body runs for one row after the other, or in transactions of its own: what
+		// one run deletes, a later one still holds.
+		o := *outer
+		o.gone = true
+		outer = &o
+	}
 	branches := ast.QueryBranches(c.Query)
 	if len(branches) == 0 {
 		return nil, &TranslateError{UnsupportedClause: "empty CALL subquery", Pos: c.Pos}
@@ -596,7 +691,7 @@ func (t *translator) callSubqueryClause(c *ast.CallSubquery, child LogicalPlan) 
 	for i, b := range branches {
 		tag := nextArgTag()
 		tags = append(tags, tag)
-		var base LogicalPlan = NewArgumentWithTag(outerVars, tag)
+		var base LogicalPlan = t.argument(outer, false, tag)
 		if w, _ := ast.ImportingWith(b); w == nil {
 			base = NewProjection(nil, base)
 		}
@@ -639,75 +734,14 @@ func (t *translator) withClause(w *ast.With, child LogicalPlan) (LogicalPlan, er
 }
 
 func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan, error) {
-	proj := r.Projection
-
-	// Handle pattern comprehensions first: each comprehension item becomes a
-	// RollUpApply layer. rewrittenProj carries the same items with any
-	// PatternComprehension nodes replaced by Variable references to the
-	// synthetic __pc_N columns, so detectAggregation downstream sees the
-	// hoisted form (count(__pc_0)) instead of the raw comprehension.
-	planAfterComp, regularItems, rewrittenProj, err := t.projectionsWithComprehensions(proj, child)
+	child = t.isolateReads(r, child)
+	proj, err := t.expandStar(r.Projection, child)
 	if err != nil {
 		return nil, err
 	}
-	aggProj := proj
-	if rewrittenProj != nil {
-		aggProj = rewrittenProj
-	}
-
-	// When all items were comprehensions, use an empty projection items list.
-	var items []ProjectionItem
-	if len(regularItems) > 0 {
-		items = regularItems
-	} else {
-		items = projectionItems(proj, starProjectionVars(planAfterComp))
-	}
-
-	// Detect aggregate functions among non-comprehension items. When present,
-	// wrap in EagerAggregation first, then Projection.
-	var plan LogicalPlan
-	groupBy, groupByExprs, aggs, hasAgg := detectAggregation(aggProj)
-	// openCypher allows ORDER BY to reference pre-projection variables
-	// that the RETURN itself does not output (e.g. `RETURN [p = (n)--() |
-	// p] AS isNew ORDER BY n.time`). Without a hidden passthrough the
-	// Sort runs against the post-projection row which has no `n` slot,
-	// the sort-key evaluator falls back to NULL, and rows order non-
-	// deterministically (Pattern2 [11] flaked between forward and reverse
-	// arrows because the time=10 vs time=20 ordering was effectively
-	// random). Append hidden projection items for any pre-projection
-	// variable referenced by ORDER BY but not already in items; the
-	// final ProduceResults below drops them again. Skipped when the
-	// projection contains aggregates (and, inside appendOrderByPassthrough,
-	// when it is DISTINCT): the sort keys of a collapsing projection read its
-	// columns instead ([orderByOverProjection], rmp #3314).
-	if !hasAgg {
-		preVars := collectAllVars(planAfterComp)
-		items = appendOrderByPassthrough(items, proj, preVars, true)
-	}
-	if hasAgg {
-		plan = NewEagerAggregationWithExprs(groupBy, groupByExprs, aggs, planAfterComp)
-		// When the projection contains aggregates nested inside larger
-		// expressions (e.g. `$age + avg(x) - 1000`), rewrite those items so
-		// they reference the synthetic __agg_N columns the EagerAggregation
-		// emits. Pure bare-aggregate items are returned unchanged.
-		if rewritten := rewriteProjectionForAggregation(aggProj); rewritten != nil {
-			items = rewritten
-		}
-		plan = NewProjection(items, plan)
-	} else {
-		plan = NewProjection(items, planAfterComp)
-	}
-
-	// DISTINCT.
-	// DISTINCT → ORDER BY → SKIP → LIMIT, canonical openCypher order.
-	// applyProjectionTail builds the plan tree bottom-up in that order so
-	// the runtime evaluation matches the spec (e.g. SKIP reads from the
-	// ordered stream, not the pre-sort one). Sort+Limit fuse into Top only
-	// when no SKIP is present. After DISTINCT or aggregation the sort keys
-	// read the projected columns (rmp #3314).
-	tail := proj
-	if hasAgg || proj.Distinct {
-		tail = orderByOverProjection(tail)
+	plan, items, tail, err := t.project(proj, child, nil, true)
+	if err != nil {
+		return nil, err
 	}
 	plan = applyProjectionTail(plan, tail)
 
@@ -729,11 +763,21 @@ func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan
 // ─────────────────────────────────────────────────────────────────────────────
 
 func (t *translator) updatingClause(uc ast.UpdatingClause, child LogicalPlan) (LogicalPlan, error) {
+	if err := t.stopped(); err != nil {
+		return nil, err
+	}
+	uc, child = t.takeValues(uc, child)
+	child = t.isolateWrites(uc, child)
 	switch v := uc.(type) {
 	case *ast.Create:
 		return t.createClause(v, child)
 	case *ast.Merge:
-		return t.mergeClause(v, child)
+		plan, err := t.mergeClause(v, child)
+		if err == nil {
+			bound := t.facts(child).live
+			t.recordMerge(plan, child, &mergeFootprint{reads: clauseReads(v, bound), writes: clauseWrites(v, bound)})
+		}
+		return plan, err
 	case *ast.Set:
 		return t.setClause(v, child)
 	case *ast.Remove:
@@ -832,31 +876,45 @@ func projectionColumnName(it *ast.ProjectionItem) string {
 // parsed unaliased item is named by its text as written, so `RETURN age-1`
 // yields the column "age-1". An explicit `AS` alias always overrides both.
 func exprToColumnName(e ast.Expression) string {
+	var b strings.Builder
+	writeColumnName(&b, e)
+	return b.String()
+}
+
+// writeColumnName writes [exprToColumnName] into b: a chain of operators copies each
+// operand once.
+func writeColumnName(b *strings.Builder, e ast.Expression) {
 	switch n := e.(type) {
 	case *ast.BinaryOp:
-		left := exprToColumnNameWithParent(n.Left, binaryOpPrecedence(n.Operator), true)
-		right := exprToColumnNameWithParent(n.Right, binaryOpPrecedence(n.Operator), false)
-		return left + " " + n.Operator + " " + right
+		prec := binaryOpPrecedence(n.Operator)
+		writeOperandName(b, n.Left, prec, true)
+		b.WriteString(" " + n.Operator + " ")
+		writeOperandName(b, n.Right, prec, false)
 	case *ast.UnaryOp:
-		// Unary operators have higher precedence than any binary; their
-		// operand only needs parens when it is a BinaryOp.
-		operand := exprToColumnName(n.Operand)
-		if _, isBin := n.Operand.(*ast.BinaryOp); isBin {
-			operand = "(" + operand + ")"
-		}
 		// IS NULL / IS NOT NULL are postfix; every other unary operator
 		// (NOT, unary -, unary +) is prefix. Postfix operators render as
 		// `<operand> <op>`; prefix as `<op><operand>` (NOT requires a
 		// space, the arithmetic unaries do not — match the canonical
 		// TCK header form).
-		op := n.Operator
-		if op == "IS NULL" || op == "IS NOT NULL" {
-			return operand + " " + op
+		postfix := n.Operator == "IS NULL" || n.Operator == "IS NOT NULL"
+		if !postfix {
+			b.WriteString(n.Operator)
+			if n.Operator == "NOT" {
+				b.WriteByte(' ')
+			}
 		}
-		if op == "NOT" {
-			return op + " " + operand
+		// Unary operators have higher precedence than any binary; their
+		// operand only needs parens when it is a BinaryOp.
+		if _, isBin := n.Operand.(*ast.BinaryOp); isBin {
+			b.WriteByte('(')
+			writeColumnName(b, n.Operand)
+			b.WriteByte(')')
+		} else {
+			writeColumnName(b, n.Operand)
 		}
-		return op + operand
+		if postfix {
+			b.WriteString(" " + n.Operator)
+		}
 	case *ast.Property:
 		// `n.x` and chained `a.b.c` keep the bare dotted spelling; only
 		// expressions like `(list[1]).x` or `(case … end).x` parenthesise
@@ -865,29 +923,36 @@ func exprToColumnName(e ast.Expression) string {
 		// without ever adding parens.
 		switch n.Receiver.(type) {
 		case *ast.Variable, *ast.Property:
-			return exprToColumnName(n.Receiver) + "." + n.Key
+			writeColumnName(b, n.Receiver)
+		default:
+			b.WriteByte('(')
+			writeColumnName(b, n.Receiver)
+			b.WriteByte(')')
 		}
-		return "(" + exprToColumnName(n.Receiver) + ")." + n.Key
+		b.WriteString("." + n.Key)
 	default:
-		return e.String()
+		b.WriteString(e.String())
 	}
 }
 
-// exprToColumnNameWithParent renders a sub-expression with paren-
-// guarding driven by the enclosing parent's precedence. isLeft
-// disambiguates the right operand of a left-associative parent at
-// equal precedence (e.g. `a - (b - c)` differs from `a - b - c`).
-func exprToColumnNameWithParent(e ast.Expression, parentPrec int, isLeft bool) string {
-	if bin, ok := e.(*ast.BinaryOp); ok {
-		childPrec := binaryOpPrecedence(bin.Operator)
-		needParen := childPrec < parentPrec || (childPrec == parentPrec && !isLeft && !operatorIsAssociative(bin.Operator))
-		s := exprToColumnName(bin)
-		if needParen {
-			return "(" + s + ")"
-		}
-		return s
+// writeOperandName writes an operand of a binary operator of precedence
+// parentPrec, in parentheses when it binds less tightly. isLeft tells the right
+// operand of a left-associative parent at equal precedence (`a - (b - c)` differs
+// from `a - b - c`).
+func writeOperandName(b *strings.Builder, e ast.Expression, parentPrec int, isLeft bool) {
+	bin, ok := e.(*ast.BinaryOp)
+	if !ok {
+		writeColumnName(b, e)
+		return
 	}
-	return exprToColumnName(e)
+	prec := binaryOpPrecedence(bin.Operator)
+	if prec < parentPrec || prec == parentPrec && !isLeft && !operatorIsAssociative(bin.Operator) {
+		b.WriteByte('(')
+		writeColumnName(b, e)
+		b.WriteByte(')')
+		return
+	}
+	writeColumnName(b, e)
 }
 
 // binaryOpPrecedence returns the precedence level for a Cypher binary
