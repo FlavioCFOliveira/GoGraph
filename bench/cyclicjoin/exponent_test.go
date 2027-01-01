@@ -62,6 +62,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/expandinto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
@@ -180,6 +181,7 @@ func runCyclicSweep(t *testing.T, timedRuns int) *cyclicSweep {
 			t.Fatalf("SeedUniform(%d, %d): %v", cyclicSweepNodes, d, err)
 		}
 		fixture.CloseAtCleanup(t, g)
+		awaitPurged(t, g)
 		// Each node contributes d forward edges plus one back-edge.
 		sw.ms = append(sw.ms, cyclicSweepNodes*(d+1))
 
@@ -212,6 +214,28 @@ func runCyclicSweep(t *testing.T, timedRuns int) *cyclicSweep {
 	t.Logf("two-Expand mallocs:     %v", sw.twoAllocs)
 	t.Logf("fused mallocs:          %v", sw.fusedAllocs)
 	return sw
+}
+
+// awaitPurged waits until purge has cleared the history that seeding g left.
+// mallocsFor counts the allocations of the whole process, and a pass of purge
+// inside its window added about 2,000 objects to the 870 of the fused arm at the
+// smallest point (rmp #4262).
+func awaitPurged(t *testing.T, g *lpg.Graph[string, float64]) {
+	t.Helper()
+	p := fixture.PagedOf(g).Components().Purger
+	start := p.Stats().Passes
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+		p.Notify() // a purge at rest makes no pass by itself
+		if err := p.Err(); err != nil {
+			t.Fatalf("purge failed: %v", err)
+		}
+		if st := p.Stats(); st.History == 0 && st.Passes > start+1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("purge did not clear the history of the seed: %+v", p.Stats())
+		}
+	}
 }
 
 // checkCyclicStructure holds a sweep to the load-independent claims: the fused
