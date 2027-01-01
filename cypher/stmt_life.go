@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
@@ -73,6 +74,17 @@ type stmtLife struct {
 	// it, and nodes builds the nodes that row holds, nil until there is one.
 	open  memoryOpener
 	nodes *streamedNodes
+	// chunks are the rows the Result has read ahead, nil when it reads row by row.
+	chunks *streamChunks
+	// rows and bytes are those that the streamed Result has given out ([Result.life]).
+	rows, bytes int64
+	// tree is the kept tree that the statement runs, nil when it was built for this execution
+	// alone (read_tree.go), and ended that a streamed Result has given out its last row and
+	// nothing failed.
+	tree  *readTree
+	ended bool
+	// declined is the selection whose seek the cost gate has declined for this execution.
+	declined *ir.Selection
 }
 
 // own makes l the owner of snap, which l releases.
@@ -144,11 +156,16 @@ func (l *stmtLife) release() {
 	if l.cancel != nil {
 		l.cancel()
 	}
-	if l.rs != nil {
-		l.closeTree()
-	}
+	closed := l.rs != nil && l.closeTree()
 	if l.nodes != nil {
 		l.nodes.mem.close()
+	}
+	if l.chunks != nil {
+		l.chunks.drop()
+	}
+	if l.tree != nil {
+		l.nodes = nil // it holds the context of the tree
+		l.endTree(l.ended && closed)
 	}
 	if l.mem != nil {
 		endStmtMemory(l.memEntry, l.mem)
@@ -166,9 +183,10 @@ func (l *stmtLife) release() {
 // a panic may panic again as it closes; that second panic is dropped, because
 // the first one is already the iteration's error and the snapshot must still be
 // released.
-func (l *stmtLife) closeTree() {
+// It reports whether the tree closed without an error.
+func (l *stmtLife) closeTree() (clean bool) {
 	defer func() { _ = recover() }()
-	_ = l.rs.Close() // the tree's error, if any, is already on the ResultSet
+	return l.rs.Close() == nil // the tree's error, if any, is already on the ResultSet
 }
 
 // runMaterialised runs the operator tree op and returns its Result, drained. A
@@ -194,6 +212,7 @@ func (e *Engine) runMaterialised(ctx context.Context, op exec.Operator, cols []s
 		defer r.late.close()
 	}
 	r.materializeFresh(ctx, fresh)
+	r.guard(e)
 	ended = true
 	return r
 }

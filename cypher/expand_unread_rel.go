@@ -41,6 +41,7 @@ import (
 	"reflect"
 	"sync"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 )
 
@@ -98,6 +99,22 @@ func unreadRelExpands(root ir.LogicalPlan) map[*ir.Expand]struct{} {
 	return out
 }
 
+// callsHostKey is the key of the answer of [planCacheEntry.callsHost] in the memo of the entry.
+type callsHostKey struct{}
+
+// callsHost reports whether the plan of entry, a subquery body included, calls a procedure or a
+// function that the host supplies. The plan is walked once; one too large to walk calls them.
+func (entry *planCacheEntry) callsHost() bool {
+	v, ok := entry.scalarUse.refs.Load(callsHostKey{})
+	if !ok {
+		w := &unreadRelWalk{counts: map[string]int{}, visited: map[unreadRelVisit]struct{}{}}
+		w.walk(reflect.ValueOf(entry.plan))
+		v, _ = entry.scalarUse.refs.LoadOrStore(callsHostKey{}, w.host || w.aborted)
+	}
+	calls, _ := v.(bool)
+	return calls
+}
+
 // unreadRelVisit identifies a visited pointer by address and type, so a pointer
 // to a struct and a pointer to its first field are not confused.
 type unreadRelVisit struct {
@@ -112,6 +129,7 @@ type unreadRelWalk struct {
 	expands  []*ir.Expand
 	steps    int
 	pathNode bool
+	host     bool // the plan calls a procedure or a function of the host
 	aborted  bool
 }
 
@@ -120,6 +138,9 @@ var (
 	irNamedPathType        = reflect.TypeFor[*ir.NamedPath]()
 	irShortestPathType     = reflect.TypeFor[*ir.ShortestPath]()
 	irProjectEndpointsType = reflect.TypeFor[*ir.ProjectEndpoints]()
+	irProcedureCallType    = reflect.TypeFor[*ir.ProcedureCall]()
+	astCallType            = reflect.TypeFor[*ast.Call]()
+	astFunctionType        = reflect.TypeFor[*ast.FunctionInvocation]()
 )
 
 // walk visits v and everything reachable from it, counting every string.
@@ -165,6 +186,10 @@ func (w *unreadRelWalk) walk(v reflect.Value) {
 			}
 		case irNamedPathType, irShortestPathType, irProjectEndpointsType:
 			w.pathNode = true
+		case irProcedureCallType, astCallType:
+			w.host = true
+		case astFunctionType:
+			w.host = w.host || v.Elem().FieldByName("Host").Bool()
 		}
 		w.walk(v.Elem())
 	case reflect.Struct:

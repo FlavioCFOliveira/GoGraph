@@ -118,8 +118,8 @@ type Components struct {
 	Schema    *record.SchemaStore
 	UserKeys  *record.UserKeyStore
 	Stats     *record.StatsStore
-	// SynthKeys is the durable high-water of the synthetic node keys the
-	// Cypher engine mints (D585).
+	// SynthKeys is the durable high-water of the synthetic node keys that
+	// earlier versions of the Cypher engine minted (D585).
 	SynthKeys *record.SynthKeyCounter
 
 	Indexes     *index.Indexes
@@ -472,6 +472,8 @@ func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, 
 	if err != nil {
 		return nil, err
 	}
+	// Charged to an in-memory graph too, which has no buffer: the budget that it needs stays as
+	// it is documented (Options.MemoryBudgetBytes).
 	bufBytes := o.WALBufferBytes
 	if err := wacct.Reserve(bufBytes); err != nil {
 		return nil, fmt.Errorf("paged: WAL buffer: %w", err)
@@ -506,7 +508,7 @@ func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, 
 	case o.WALFS != nil:
 		c.WAL, err = wal.OpenFSCtx(ctx, o.WALFS, c.WALPath, walOpts)
 	case o.NoSync:
-		c.WAL, err = wal.OpenFSCtx(ctx, noSyncWALFS{}, c.WALPath, walOpts)
+		c.WAL, err = wal.OpenFSCtx(ctx, noSyncWALFS{drops: o.inMemory}, c.WALPath, walOpts)
 	default:
 		c.WAL, err = wal.OpenCtx(ctx, c.WALPath, walOpts)
 	}
@@ -554,7 +556,7 @@ func (c *Components) assembleTx(o *Options, streams int) error {
 	}
 	if c.Undo, err = undo.New(&undo.Config{
 		Arena: c.Arena, Frames: c.Frames, Pager: c.Pager, Logger: c.Logger, WAL: c.WAL,
-		Alloc: c.Allocs[pagefile.FileKindUndo], Acct: uacct, Streams: c.Status.Streams(), ATT: c.ATT,
+		Alloc: c.Allocs[pagefile.FileKindUndo], Acct: uacct, Streams: c.Status.Streams(), ATT: c.activeTxs(),
 		MaxTxUndoBytes: o.MaxTxUndoBytes, UndoSpaceLimit: o.UndoSpaceLimit,
 	}); err != nil {
 		return fmt.Errorf("paged: undo store: %w", err)
@@ -613,7 +615,7 @@ func (c *Components) recover(ctx context.Context, o *Options) error {
 	}
 	out, err := recovery.RecoverPaged(ctx, &recovery.PagedConfig{
 		WALPath: c.WALPath, LogFS: c.walLog, Pager: c.Pager, Frames: c.Frames, Arena: c.Arena,
-		Clock: c.Clock, ATT: c.ATT,
+		Clock: c.Clock, ATT: c.activeTxs(),
 		TxTables: func(_ context.Context, streams int) (*mvcc.CommitStatus, *undo.RollbackPool, error) {
 			if err := c.assembleTx(o, streams); err != nil {
 				return nil, nil, err
@@ -715,6 +717,11 @@ func (c *Components) assembleRecords(ctx context.Context, o *Options) error {
 	}); err != nil {
 		return fmt.Errorf("paged: synthetic-key counter: %w", err)
 	}
+	// The kernel hands it to its scans, which hint only once it is started (rmp #4227).
+	if c.Prefetch, err = pagecache.NewPrefetcher(&pagecache.PrefetcherConfig{Pager: c.Pager, Workers: o.PrefetchWorkers, QueueLen: o.PrefetchQueueLen, Label: o.Label}); err != nil {
+		return fmt.Errorf("paged: prefetcher: %w", err)
+	}
+	c.add(func() error { c.Prefetch.Close(); return nil })
 	return c.assembleIndexes(ctx)
 }
 
@@ -788,7 +795,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 		return fmt.Errorf("paged: dense purger: %w", err)
 	}
 	if c.UserKeys, err = record.NewUserKeyStore(ctx, &record.UserKeyStoreConfig{
-		Dir: c.Directory, Chains: c.Chains, Visibility: c.Vis, IDs: c.NodeIDs,
+		Dir: c.Directory, Chains: c.Chains, Visibility: c.Vis, IDs: c.NodeIDs, Nodes: c.Nodes,
 		PropsAlloc: c.Allocs[pagefile.FileKindProps], Pager: c.Pager, Frames: c.Frames,
 		Arena: c.Arena, Logger: c.Logger, WAL: c.WAL, Next: densePurger,
 	}); err != nil {
@@ -810,7 +817,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	if c.Kernel, err = kernel.New(&kernel.Config{
 		Vis: c.Vis, Nodes: c.Nodes, Rels: c.Rels, Dense: c.Dense, Chains: c.Chains,
 		NodeIDs: c.NodeIDs, RelIDs: c.RelIDs, FreeIDs: c.FreeIDs, Indexes: c.Indexes, Counts: c.Counts,
-		Pager: c.Pager, Evictor: c.Evictor,
+		Pager: c.Pager, Evictor: c.Evictor, Prefetcher: c.Prefetch,
 	}); err != nil {
 		return fmt.Errorf("paged: kernel: %w", err)
 	}
@@ -829,7 +836,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 }
 
 // assembleServices builds the background services: retention, purge,
-// prefetcher, checkpointer and the metrics publisher. None is started. The
+// checkpointer and the metrics publisher. None is started. The
 // checkpointer becomes the WAL's truncation hook (wal.Writer.Truncate writes
 // a CHECKPOINT record through it).
 func (c *Components) assembleServices(_ context.Context, o *Options) error {
@@ -837,10 +844,6 @@ func (c *Components) assembleServices(_ context.Context, o *Options) error {
 	if c.Retention, err = undo.NewRetention(&undo.RetentionConfig{Store: c.Undo, Horizon: c.Horizon, Clock: c.Clock, Bytes: o.UndoRetentionBytes}); err != nil {
 		return fmt.Errorf("paged: undo retention: %w", err)
 	}
-	if c.Prefetch, err = pagecache.NewPrefetcher(&pagecache.PrefetcherConfig{Pager: c.Pager, Workers: o.PrefetchWorkers, QueueLen: o.PrefetchQueueLen, Label: o.Label}); err != nil {
-		return fmt.Errorf("paged: prefetcher: %w", err)
-	}
-	c.add(func() error { c.Prefetch.Close(); return nil })
 	if c.Checkpoint, err = checkpoint.NewPaged(&checkpoint.PagedConfig{
 		WAL: c.WAL, Pager: c.Pager, Frames: c.Frames, Status: c.Status, Clock: c.Clock,
 		ATT: c.ATT, Counts: countFolder{c.Counts}, MaxAge: o.CheckpointInterval, WALBytes: o.CheckpointWALBytes,
@@ -1293,7 +1296,8 @@ const closeDrainTime = time.Second
 // metrics publisher and the prefetcher; let purge finish, for at most
 // [closeDrainTime]; stop purge and the rollback pool (pending
 // rollbacks stay ABORTING for the next open); return the id allocators'
-// unused extents; stop the page reclaimer; run the final checkpoint; then
+// unused extents; stop the page reclaimer; run the final checkpoint, unless nothing has
+// changed since the last one ([checkpoint.Paged.Close]); then
 // stop the evictor and close the pager, the arena, the data files and the
 // WAL. A store that was never started (Assemble's caller failed before
 // [Components.Start], for example after a recovery error) runs no final

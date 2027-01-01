@@ -163,7 +163,9 @@ func recogniseDegreePattern(pat *ast.Pattern, where *ast.Where, row expr.RowCont
 // binding, a deleted entity, or a value that is not a node — in which case the
 // caller must fall back to the inner plan rather than assume zero. Guessing here
 // would turn an unusual binding into a silently wrong answer.
-func (s *degreeShape) count(g *lpg.ReadView[string, float64], row expr.RowContext, limit int64) (int64, bool) {
+//
+// bound is what the caller knows of the nodes of the row, nil for nothing.
+func (s *degreeShape) count(g *lpg.ReadView[string, float64], bound *boundNodes, row expr.RowContext, limit int64) (int64, bool) {
 	if g == nil {
 		return 0, false
 	}
@@ -175,7 +177,7 @@ func (s *degreeShape) count(g *lpg.ReadView[string, float64], row expr.RowContex
 	// Paged engine (task 3456): the degree is counted through a traversal
 	// cursor, stopping at the cap; see [pagedOutDegree] for why the durable
 	// per-node counter is not read.
-	id, resolved := pagedValueNodeID(ps, v)
+	id, resolved := anchorNodeID(ps, bound, s.anchorVar, v, row)
 	if !resolved {
 		return 0, false
 	}
@@ -273,7 +275,7 @@ func (e *subqueryEvaluator) EvalCountBounded(ctx context.Context, sub *ast.Count
 	// so both recognisers refuse a pattern carrying an inline WHERE, which
 	// neither can evaluate (rmp #2242).
 	if sh := e.degreeShapeFor(sub, row); sh != nil {
-		if n, ok := sh.count(e.g, row, limit); ok {
+		if n, ok := sh.count(e.g, nil, row, limit); ok {
 			degreeRewriteCount.Add(1)
 			return expr.IntegerValue(n), nil
 		}
@@ -327,7 +329,7 @@ func (pe *patternEvaluator) CountPatternComp(_ context.Context, pc *ast.PatternC
 	if !ok {
 		return nil, false, nil
 	}
-	n, resolved := sh.count(pe.g, row, -1)
+	n, resolved := sh.count(pe.g, &pe.bound, row, -1)
 	if !resolved {
 		return nil, false, nil
 	}

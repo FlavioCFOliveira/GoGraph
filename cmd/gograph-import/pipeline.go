@@ -31,13 +31,13 @@ import (
 //  1. Every node row becomes a record (key, row number, cells) of an external
 //     sort by key. The sorted stream is grouped by key — duplicate keys merge
 //     as before: labels add up, a later property value replaces an earlier
-//     one — and yielded to bulk.Build, which assigns ids pagefile.FirstID,
-//     FirstID+1, … in stream order. The distinct keys are written, in that
-//     same (sorted) order, to a scratch key file: the n-th key there is node
-//     FirstID+n.
+//     one — and yielded to bulk.Build. The distinct keys are written, in that
+//     same (sorted) order, to a scratch key file: the n-th key there (from 0)
+//     is the node at position 1+n of the stream, the number by which a
+//     bulk.Rel names it.
 //  2. Every edge row becomes a record of an external sort by source key. A
 //     merge-join of that stream with the key file replaces the source key by
-//     its node id and feeds a sort by target key; a second merge-join
+//     its position and feeds a sort by target key; a second merge-join
 //     replaces the target key and feeds a sort by row number, which yields
 //     the relationships to bulk.Build in the edges file's order.
 //
@@ -526,9 +526,9 @@ func (p *pipeline) yieldNodes(ctx context.Context, cur *sortCursor, yield func(*
 		if !pending || !bytes.Equal(k, key) {
 			key = append(key[:0], k...)
 			pending = true
-		} else if _, generated := synthkey.Value(string(key)); generated {
-			return fmt.Errorf("nodes file %q has two rows with the key %q, which Cypher generated: every graph numbers its nodes "+
-				"from one, so the rows of two graphs name different nodes and cannot be joined", p.cfg.nodesPath, key)
+		} else if synthkey.Generated(string(key)) {
+			return fmt.Errorf("nodes file %q has two rows with the key %q, which Cypher generated: the rows of two graphs "+
+				"name different nodes with one such key and cannot be joined", p.cfg.nodesPath, key)
 		}
 		for cells := rest[seqBytes:]; len(cells) > 0; {
 			col, w := binary.Uvarint(cells)
@@ -594,7 +594,7 @@ func (s *labelSet) add(label []byte) {
 func (s *labelSet) reset() { s.list, s.seen = s.list[:0], nil }
 
 // keyReader reads the key file: the distinct node keys in ascending order,
-// the n-th (from 0) being node pagefile.FirstID+n.
+// the n-th (from 0) being the node at position 1+n of the node stream.
 type keyReader struct {
 	f   *os.File
 	r   *bufio.Reader
@@ -641,7 +641,7 @@ func (k *keyReader) advance() error {
 	return nil
 }
 
-// resolve returns the node id of key. Keys must be asked in ascending order.
+// resolve returns the position of the node with key in the node stream, from 1. Keys must be asked in ascending order.
 func (k *keyReader) resolve(key []byte) (id uint64, found bool, err error) {
 	if !k.ok && !k.eof {
 		if err := k.advance(); err != nil {

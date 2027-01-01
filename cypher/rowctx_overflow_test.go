@@ -106,14 +106,14 @@ func TestRowCtxOverflow_DegreeAndLabelledHop(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: degree shape not recognised with a bound anchor", label)
 		}
-		if n, ok := sh.count(view, row, -1); !ok || n != 3 {
+		if n, ok := sh.count(view, nil, row, -1); !ok || n != 3 {
 			t.Errorf("%s: degree count = (%d, %v), want (3, true)", label, n, ok)
 		}
 		hs, ok := recogniseLabelledHopPattern(hopPat, nil, row)
 		if !ok {
 			t.Fatalf("%s: labelled-hop shape not recognised with a bound anchor", label)
 		}
-		if n, ok := hs.count(view, row, -1); !ok || n != 2 {
+		if n, ok := hs.count(view, nil, row, -1); !ok || n != 2 {
 			t.Errorf("%s: labelled-hop count = (%d, %v), want (2, true)", label, n, ok)
 		}
 	}

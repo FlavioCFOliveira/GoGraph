@@ -101,6 +101,21 @@ func (io *frameIO) copyWordsSection(ctx context.Context, r *pagecache.Ring, k pa
 	}
 }
 
+// copyMore copies words [first, first+len(dst)) of the page copied in section sc
+// into dst, as a further piece of that section: it reports whether the page was
+// still the version of sc when the copy ended, so that the two copies are one
+// image of the page. When it reports false, dst holds nothing of use. The caller
+// checks that the range lies in the page, against values that sc validated. A
+// section without a version (ok false) has no further piece. It waits for
+// nothing and faults nothing.
+func (io *frameIO) copyMore(sc copySection, first int, dst []uint64) bool {
+	if !io.unchangedSince(sc) {
+		return false
+	}
+	io.arena.CopyWords(sc.frame, first, dst)
+	return io.unchangedSince(sc)
+}
+
 // noRecordThere reports whether err says that a page of node or relationship records lies far
 // past the end of its file. Its place follows from an id, and an id that a caller made up is
 // no damage: the page reads as empty, like one just past the end, and holds no record.

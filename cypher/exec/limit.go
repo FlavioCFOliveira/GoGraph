@@ -14,7 +14,26 @@ package exec
 import (
 	"context"
 	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
 )
+
+func init() {
+	planseam.RegisterRowCount(func(op any, n int64) {
+		switch o := op.(type) {
+		case *Limit:
+			o.n = n
+		case *ColumnarLimit:
+			o.n = n
+		case *Skip:
+			o.n = n
+		case *Top:
+			o.n = int(n) // from an int ([math.MaxInt] at most)
+		default:
+			panic(fmt.Sprintf("exec: %T has no row count", op))
+		}
+	})
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Limit
@@ -26,7 +45,7 @@ import (
 // Limit is NOT safe for concurrent use.
 type Limit struct {
 	child   Operator
-	ctx     context.Context //nolint:containedctx // stored for per-Next ctx check
+	ctx     context.Context //nolint:containedctx // looked at when the rows end
 	n       int64           // maximum rows to emit
 	emitted int64           // rows emitted so far
 }
@@ -50,18 +69,15 @@ func (op *Limit) Init(ctx context.Context) error {
 // Next forwards the next row from the child, unless the limit has been
 // reached, in which case it returns (false, nil) immediately.
 func (op *Limit) Next(out *Row) (bool, error) {
-	if err := op.ctx.Err(); err != nil {
-		return false, err
-	}
 	if op.emitted >= op.n {
-		return false, nil
+		return false, op.ctx.Err()
 	}
 	ok, err := op.child.Next(out)
 	if err != nil {
 		return false, err
 	}
 	if !ok {
-		return false, nil
+		return false, op.ctx.Err()
 	}
 	op.emitted++
 	return true, nil
@@ -82,7 +98,7 @@ func (op *Limit) Close() error {
 // Skip is NOT safe for concurrent use.
 type Skip struct {
 	child   Operator
-	ctx     context.Context //nolint:containedctx // stored for per-Next ctx check
+	ctx     context.Context //nolint:containedctx // looked at when the rows end
 	n       int64           // number of rows to skip
 	skipped int64           // rows discarded so far
 }
@@ -106,15 +122,12 @@ func (op *Skip) Init(ctx context.Context) error {
 // Next discards rows until n have been skipped, then forwards subsequent rows.
 func (op *Skip) Next(out *Row) (bool, error) {
 	for {
-		if err := op.ctx.Err(); err != nil {
-			return false, err
-		}
 		ok, err := op.child.Next(out)
 		if err != nil {
 			return false, err
 		}
 		if !ok {
-			return false, nil
+			return false, op.ctx.Err()
 		}
 		if op.skipped < op.n {
 			op.skipped++

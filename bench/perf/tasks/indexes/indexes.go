@@ -116,10 +116,9 @@ type rng struct{ lo, hi int64 }
 
 // countQuery is one count-store question and its naive answer.
 type countQuery struct {
-	nodes      bool   // Nodes(label) when true, else Relationships(start, LINK, end)
-	label      uint32 // Nodes: the label (count.AnyLabel for all)
-	start, end uint32 // Relationships: endpoint labels (count.AnyLabel for any)
-	expected   int64
+	nodes    bool   // Nodes(label) when true, else Relationships(LINK)
+	label    uint32 // Nodes: the label (count.AnyLabel for all)
+	expected int64
 }
 
 // state is the run state. Safe for concurrent use (see the package
@@ -153,6 +152,11 @@ type state struct {
 	expBSI [queryTable]bsiAnswer
 	bsi    atomic.Bool // the bit-sliced index exists
 
+	// lastU is the last Item.u IndexedWrite wrote to each item (0: none yet),
+	// so that every write changes the stored value, whatever block, round or
+	// pass wrote before.
+	lastU []atomic.Uint32
+
 	ids [3]atomic.Uint32 // schema id of nameNode, nameRel, nameWrite; 0 when absent
 	mu  sync.Mutex       // serialises schema changes
 }
@@ -180,20 +184,14 @@ func open(ctx context.Context, n, degree int, seed uint64) (*state, error) {
 		}
 		nodes[i] = fixture.Node{Key: "n" + strconv.Itoa(i), Labels: []string{lab},
 			Properties: map[string]lpg.PropertyValue{propV: lpg.Int64Value(s.v[i])}}
-		if s.item[i] {
-			s.items = append(s.items, uint64(i)+1)
-		}
 	}
 	edges := make([]fixture.Edge, 0, n*degree)
-	srcItem := make([]bool, 0, n*degree)
-	dstItem := make([]bool, 0, n*degree)
 	for i := range n {
 		for range degree {
 			d, w := r.IntN(n), r.Int64N(maxW)
 			edges = append(edges, fixture.Edge{Src: nodes[i].Key, Dst: nodes[d].Key, Type: relLink,
 				Properties: map[string]lpg.PropertyValue{propW: lpg.Int64Value(w)}})
 			s.relW = append(s.relW, w)
-			srcItem, dstItem = append(srcItem, s.item[i]), append(dstItem, s.item[d])
 		}
 	}
 	fx, err := fixture.OpenRecords(ctx, nodes, edges)
@@ -201,11 +199,41 @@ func open(ctx context.Context, n, degree int, seed uint64) (*state, error) {
 		return nil, err
 	}
 	s.fx, s.pg, s.eng = fx, fixture.PagedOf(fx.Graph()), cypher.NewEngine(fx.Graph())
+	ids, err := s.nodeIDs(ctx, nodes)
+	if err != nil {
+		return nil, errors.Join(err, fx.Close())
+	}
+	for i, id := range ids {
+		if s.item[i] {
+			s.items = append(s.items, id)
+		}
+	}
+	s.lastU = make([]atomic.Uint32, len(s.items))
 	if err := s.tokens(ctx); err != nil {
 		return nil, errors.Join(err, fx.Close())
 	}
-	s.queries(r, srcItem, dstItem)
+	s.queries(r, ids)
 	return s, nil
+}
+
+// nodeIDs returns the id of the node of each record, which the bulk load chose.
+func (s *state) nodeIDs(ctx context.Context, nodes []fixture.Node) ([]uint64, error) {
+	ids := make([]uint64, len(nodes))
+	tx, err := s.pg.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range nodes {
+		id, ok, err := tx.NodeID(ctx, nodes[i].Key)
+		if err == nil && !ok {
+			err = fmt.Errorf("indexes: node %q is not in the store", nodes[i].Key)
+		}
+		if err != nil {
+			return nil, errors.Join(err, tx.Rollback(ctx))
+		}
+		ids[i] = id
+	}
+	return ids, tx.Rollback(ctx) // it read only
 }
 
 // tokens resolves the vocabulary's token ids; the bulk load created them,
@@ -232,8 +260,8 @@ func (s *state) tokens(ctx context.Context) error {
 }
 
 // queries draws the fixed query tables and computes their naive answers from
-// the generated records.
-func (s *state) queries(r *rand.Rand, srcItem, dstItem []bool) {
+// the generated records, whose nodes have the ids of ids.
+func (s *state) queries(r *rand.Rand, ids []uint64) {
 	for q := range queryTable {
 		s.eqVals[q] = r.Int64N(s.card)
 		lo := r.Int64N(s.card)
@@ -246,7 +274,7 @@ func (s *state) queries(r *rand.Rand, srcItem, dstItem []bool) {
 		if !s.item[i] {
 			continue
 		}
-		id := mix(uint64(i) + 1)
+		id := mix(ids[i])
 		s.itemSum += id
 		for q := range queryTable {
 			if v == s.eqVals[q] {
@@ -271,27 +299,7 @@ func (s *state) queries(r *rand.Rand, srcItem, dstItem []bool) {
 		{nodes: true, label: s.lItem, expected: items},
 		{nodes: true, label: s.lOther, expected: int64(s.n) - items},
 	}
-	labels := []struct {
-		id   uint32
-		item bool
-	}{{s.lItem, true}, {s.lOther, false}}
-	add := func(start, end uint32, match func(j int) bool) {
-		q := countQuery{start: start, end: end}
-		for j := range s.relW {
-			if match(j) {
-				q.expected++
-			}
-		}
-		s.countQ = append(s.countQ, q)
-	}
-	add(count.AnyLabel, count.AnyLabel, func(int) bool { return true })
-	for _, a := range labels {
-		add(a.id, count.AnyLabel, func(j int) bool { return srcItem[j] == a.item })
-		add(count.AnyLabel, a.id, func(j int) bool { return dstItem[j] == a.item })
-		for _, b := range labels {
-			add(a.id, b.id, func(j int) bool { return srcItem[j] == a.item && dstItem[j] == b.item })
-		}
-	}
+	s.countQ = append(s.countQ, countQuery{expected: int64(len(s.relW))})
 }
 
 // pick returns the query index of worker w's next execution of a task salted
@@ -692,7 +700,7 @@ func (f *family) newLabelScan(perf.Params) (perf.Task, error) {
 }
 
 // newCountLookup reads one count-store answer (kernel.CountCursor: node counts
-// per label, relationship counts per endpoint labels) at a pinned snapshot;
+// per label, the relationship count of a type) at a pinned snapshot;
 // the answer must be exact and equal the naive one.
 func (f *family) newCountLookup(perf.Params) (perf.Task, error) {
 	var (
@@ -721,7 +729,7 @@ func (f *family) newCountLookup(perf.Params) (perf.Task, error) {
 			if q.nodes {
 				n, exact, err = cc.Nodes(ctx, q.label)
 			} else {
-				n, exact, err = cc.Relationships(ctx, q.start, s.rLink, q.end)
+				n, exact, err = cc.Relationships(ctx, s.rLink)
 			}
 			if err != nil {
 				return perf.Result{}, err
@@ -743,9 +751,9 @@ func (f *family) newCountLookup(perf.Params) (perf.Task, error) {
 
 // newIndexedWrite sets Item.u on one Item node in its own transaction.
 // Setup (unmeasured) makes the index on Item.u present (indexes: true) or
-// absent (false); the write itself then maintains it or not. Each worker
-// writes nodes of its own residue class modulo the block width, so
-// concurrent writers never touch one node.
+// absent (false); the write itself then maintains it or not. Every write
+// changes the value of its node (state.writeU), so each one moves an entry of
+// the index when it is present.
 func (f *family) newIndexedWrite(p perf.Params) (perf.Task, error) {
 	indexed, err := p.Bool("indexes")
 	if err != nil {
@@ -773,28 +781,46 @@ func (f *family) newIndexedWrite(p perf.Params) (perf.Task, error) {
 			return nil
 		},
 		do: func(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
-			// Worker Index owns items Index, Index+width, …: per of them, so
-			// concurrent writers never touch one node whatever the item count
-			// (the former (Iter·width + Index) mod len(items) collided across
-			// workers when len(items) is not a multiple of width).
-			width := int64(max(w.Width, 1))
-			per := int64(len(s.items)) / width
-			if per < 1 {
-				return perf.Result{}, fmt.Errorf("indexes: %d Item nodes cannot give each of %d workers its own node; raise %s", len(s.items), width, perf.PropScale)
+			id, u, err := s.writeU(ctx, rc.Round(), w)
+			if err != nil {
+				return perf.Result{}, err
 			}
-			slot := int(int64(w.Index) + (w.Iter%per)*width)
-			id := s.items[slot]
-			u := int64(mix(uint64(rc.Round())<<32^uint64(slot)) % 1024) //nolint:gosec // G115: bit patterns; < 1024
-			err := s.pg.Update(ctx, func(tx *paged.Tx[string, float64]) error {
-				return tx.SetNodeProperty(ctx, id, propU, lpg.Int64Value(u))
-			})
 			wrote = id ^ uint64(u)
-			return perf.Result{Count: 1}, err
+			return perf.Result{Count: 1}, nil
 		},
 		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
 			return mix(wrote), nil
 		},
 	}, nil
+}
+
+// valuesU is the number of distinct values IndexedWrite gives Item.u.
+const valuesU = 1024
+
+// writeU runs one IndexedWrite operation: it sets Item.u of the next node of
+// worker w to a value other than the one the node has, in its own
+// transaction, and returns the node and the value. Worker Index owns items
+// Index, Index+Width, …: concurrent writers of one block never touch one node,
+// whatever the item count.
+func (s *state) writeU(ctx context.Context, round int, w perf.Worker) (id uint64, u uint32, err error) {
+	width := int64(max(w.Width, 1))
+	per := int64(len(s.items)) / width
+	if per < 1 {
+		return 0, 0, fmt.Errorf("indexes: %d Item nodes cannot give each of %d workers its own node; raise %s", len(s.items), width, perf.PropScale)
+	}
+	slot := int64(w.Index) + (w.Iter%per)*width
+	id = s.items[slot]
+	// A step of 1 to valuesU-1 from the last value, so the value always
+	// changes. The first write to an item always changes it: it has no u.
+	step := 1 + mix(uint64(round)<<48^uint64(w.Iter/per)<<32^uint64(slot))%(valuesU-1) //nolint:gosec // G115: bit patterns
+	u = (s.lastU[slot].Load() + uint32(step)) % valuesU
+	if err := s.pg.Update(ctx, func(tx *paged.Tx[string, float64]) error {
+		return tx.SetNodeProperty(ctx, id, propU, lpg.Int64Value(int64(u)))
+	}); err != nil {
+		return 0, 0, err
+	}
+	s.lastU[slot].Store(u)
+	return id, u, nil
 }
 
 // newVerify checks the index on Item.u against the store, when it exists:

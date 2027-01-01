@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 )
 
 // writes.go — CREATE / MERGE / SET / REMOVE / DELETE translation.
@@ -775,6 +776,12 @@ func (t *translator) detachDeleteClause(d *ast.DetachDelete, child LogicalPlan) 
 // map can be fully parsed at plan-construction time without a row context.
 // Returns (true, true) when e is nil or not a *ast.MapLiteral.
 //
+// A value that is a parameter [parser.StripLiterals] put in the place of a literal
+// counts as that literal: the operators bind it once, when they are built, so the
+// statement has the plan its text describes and no value is computed for each row.
+// Inside a list such a parameter is none: a printed list is not decoded with the
+// parameters.
+//
 // The second return value mirrors the first and is exposed for symmetry
 // with callers that read both values with a single declaration.
 func allMapValuesLiteral(e ast.Expression) (allLiteral, _ bool) {
@@ -783,6 +790,9 @@ func allMapValuesLiteral(e ast.Expression) (allLiteral, _ bool) {
 		return true, true
 	}
 	for _, v := range ml.Values {
+		if p, isParam := v.(*ast.Parameter); isParam && parser.IsAutoParam(p.Name) {
+			continue
+		}
 		if !isLiteralExpr(v) {
 			return false, false
 		}

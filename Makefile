@@ -485,7 +485,7 @@ TESTFW_INVARIANTS_PKGS = \
 TESTFW_TESTPOINT_PKGS = \
 	./internal/crashpoint/ ./internal/testfw/tpoint/ ./internal/testfw/battery/crash/ \
 	./internal/testfw/battery/lifecycle/ ./internal/testfw/faultfs/ \
-	./internal/storecheck/ ./store/bulk/ ./store/btree/ ./store/txn/pagedcommit/
+	./internal/storecheck/ ./store/bulk/ ./store/btree/ ./store/txn/pagedcommit/ ./store/wal/
 
 .PHONY: test-fw
 test-fw: ## [layer: short]   Test framework: ./internal/testfw/... and every conformance suite, one printed seed, graph data under TESTFW_RAM=<RAM volume dir>

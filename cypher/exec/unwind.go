@@ -156,5 +156,6 @@ func (op *Unwind) Close() error {
 	op.closed = true
 	op.curList = nil
 	op.curRow = nil
+	op.pull = nil // the row of a child that was not read to its end
 	return op.child.Close()
 }

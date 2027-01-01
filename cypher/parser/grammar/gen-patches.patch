@@ -1,7 +1,7 @@
 diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parser.go
 --- a/cypher/parser/gen/cypher_parser.go
 +++ b/cypher/parser/gen/cypher_parser.go
-@@ -9167,7 +9167,7 @@
+@@ -9168,7 +9168,7 @@
  	if p.HasError() {
  		goto errorExit
  	}
@@ -10,7 +10,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  	if p.HasError() {
  		goto errorExit
  	}
-@@ -9188,7 +9188,7 @@
+@@ -9189,7 +9189,7 @@
  		if p.HasError() {
  			goto errorExit
  		}
@@ -19,7 +19,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  		if p.HasError() {
  			goto errorExit
  		}
-@@ -13051,11 +13051,18 @@
+@@ -13052,11 +13052,18 @@
  	p.EnterRule(localctx, 116, CypherParserRULE_atom)
  	p.SetState(770)
  	p.GetErrorHandler().Sync(p)
@@ -39,7 +39,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  	case 1:
  		p.EnterOuterAlt(localctx, 1)
  		{
-@@ -20215,4 +20222,55 @@
+@@ -20216,4 +20223,55 @@
  	}
  	p.ExitRule()
  	return localctx

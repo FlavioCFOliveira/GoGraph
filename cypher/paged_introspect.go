@@ -14,8 +14,9 @@ package cypher
 //   - a property key is in use when a visible node or relationship carries
 //     it: one scan of nodes then relationships, stopped as soon as every
 //     property-key token has been seen;
-//   - a triple (start label, type, end label) is in use when its counter is
-//     positive; where a counter declines, one scan of the relationships finds them.
+//   - a triple (start label, type, end label) is in use when a visible
+//     relationship of the type has the labels at its ends: one scan of the relationships, whose
+//     result serves every later call until a commit that can change it.
 //
 // Names come in token-id order. The snapshot is revocable and validated at
 // the end, so a long property-key scan never holds undo beyond the retention
@@ -26,8 +27,8 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync/atomic"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -44,7 +45,19 @@ const introspectCheckEvery = 1024
 type pagedIntrospect struct {
 	g  *lpg.Graph[string, float64]
 	pg *paged.Graph[string, float64]
+	// kept holds the triples that the last call read ([pagedIntrospect.triplesAt]); nil keeps none.
+	kept *atomic.Pointer[schemaTriples]
 }
+
+// schemaTriples are the triples (type, start label, end label) in use at the snapshot at, ascending. It is
+// immutable.
+type schemaTriples struct {
+	ids [][3]uint32
+	at  uint64
+}
+
+// maxKeptTriples bounds the triples that an engine keeps, at 12 bytes each.
+const maxKeptTriples = 1 << 16
 
 // withSnapshot runs fn at a revocable snapshot of the newest committed state
 // and validates the snapshot afterwards.
@@ -101,7 +114,7 @@ func (p pagedIntrospect) relationshipTypes(ctx context.Context) ([]string, error
 
 func (p pagedIntrospect) relationshipTypesAt(ctx context.Context, s mvcc.Snapshot) ([]record.Token, error) {
 	return p.inUse(ctx, s, record.TokenRelType, func(cc kernel.CountCursor, id uint32) (int64, bool, error) {
-		return cc.Relationships(ctx, count.AnyLabel, id, count.AnyLabel)
+		return cc.Relationships(ctx, id)
 	}, func(c *kernel.LabelScanCursor, id uint32) { c.InitRelType(ctx, s, id, 0, 0) })
 }
 
@@ -116,127 +129,140 @@ func tokenNames(toks []record.Token) []string {
 // schemaGraph lists the labels in use and every (start label, type, end label) of at
 // least one relationship, by type, start and end label in token-id order.
 func (p pagedIntrospect) schemaGraph(ctx context.Context) (labels []string, rels [][3]string, err error) {
+	var triples *schemaTriples
+	var labelToks, typeToks []record.Token
 	labels, err = p.withSnapshot(ctx, func(s mvcc.Snapshot) ([]string, error) {
-		labelToks, err := p.labelsAt(ctx, s)
-		if err != nil {
+		var err error
+		if labelToks, err = p.labelsAt(ctx, s); err != nil {
 			return nil, err
 		}
-		typeToks, err := p.relationshipTypesAt(ctx, s)
-		if err != nil {
+		if typeToks, err = p.relationshipTypesAt(ctx, s); err != nil {
 			return nil, err
 		}
-		cc := p.pg.Kernel().Counts(s, nil)
-		triples, exact, err := countedTriples(ctx, cc, labelToks, typeToks)
-		if err == nil && !exact {
-			triples, err = p.scannedTriples(ctx, s, labelToks, typeToks)
-		}
-		rels = triples
+		triples, err = p.triplesAt(ctx, s, labelToks, typeToks)
 		return tokenNames(labelToks), err
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	return labels, rels, nil
+	p.keep(triples) // the snapshot has held to the end of the read
+	return labels, triples.names(labelToks, typeToks), nil
 }
 
-// countedTriples reads the triples from the counters of cc. The label at each end is
-// asked for first, so a pair is looked up only when both occur with the type. exact is
-// false when a counter declines.
-func countedTriples(ctx context.Context, cc kernel.CountCursor, labels, types []record.Token) (out [][3]string, exact bool, err error) {
-	for _, t := range types {
-		var starts, ends []record.Token
-		for _, l := range labels {
-			n, okOut, err := cc.Relationships(ctx, l.ID, t.ID, count.AnyLabel)
-			if err != nil {
-				return nil, false, fmt.Errorf("cypher: count relationships of %q: %w", t.Name, err)
-			}
-			if n > 0 {
-				starts = append(starts, l)
-			}
-			n, okIn, err := cc.Relationships(ctx, count.AnyLabel, t.ID, l.ID)
-			if err != nil {
-				return nil, false, fmt.Errorf("cypher: count relationships of %q: %w", t.Name, err)
-			}
-			if n > 0 {
-				ends = append(ends, l)
-			}
-			if !okOut || !okIn {
-				return nil, false, nil
-			}
-		}
-		for _, a := range starts {
-			if err := ctx.Err(); err != nil {
-				return nil, false, err
-			}
-			for _, b := range ends {
-				n, ok, err := cc.Relationships(ctx, a.ID, t.ID, b.ID)
-				if err != nil {
-					return nil, false, fmt.Errorf("cypher: count relationships of %q: %w", t.Name, err)
-				}
-				if !ok {
-					return nil, false, nil
-				}
-				if n > 0 {
-					out = append(out, [3]string{a.Name, t.Name, b.Name})
-				}
-			}
+// keep keeps x for the calls after this one, unless a newer one is kept.
+func (p pagedIntrospect) keep(x *schemaTriples) {
+	if p.kept == nil || len(x.ids) > maxKeptTriples {
+		return
+	}
+	for {
+		old := p.kept.Load()
+		if old != nil && old.at >= x.at || p.kept.CompareAndSwap(old, x) {
+			return
 		}
 	}
-	return out, true, nil
 }
 
-// scannedTriples reads the triples from every relationship visible at s and the labels
-// of its nodes.
-func (p pagedIntrospect) scannedTriples(ctx context.Context, s mvcc.Snapshot, labels, types []record.Token) ([][3]string, error) {
-	k := p.pg.Kernel()
-	nc := k.NodeCursor()
-	defer nc.Close()
-	labelsOf := func(id uint64, dst []uint32) ([]uint32, error) {
-		if ok, err := nc.Single(ctx, s, id); err != nil || !ok {
-			return dst[:0], err
-		}
-		return nc.Labels(dst[:0])
-	}
-	seen := map[[3]uint32]bool{} // type, start label, end label
-	rc := k.RelCursor()
-	defer rc.Close()
-	rc.Scan(ctx, s, 0, 0)
-	var src, dst []uint32
-	for i := 0; rc.Next(); i++ {
-		if i%introspectCheckEvery == introspectCheckEvery-1 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		var err error
-		if src, err = labelsOf(rc.Source(), src); err != nil {
-			return nil, fmt.Errorf("cypher: labels of node %d: %w", rc.Source(), err)
-		}
-		if dst, err = labelsOf(rc.Target(), dst); err != nil {
-			return nil, fmt.Errorf("cypher: labels of node %d: %w", rc.Target(), err)
-		}
-		for _, a := range src {
-			for _, b := range dst {
-				seen[[3]uint32{rc.Type(), a, b}] = true
-			}
-		}
-	}
-	if err := rc.Err(); err != nil {
-		return nil, fmt.Errorf("cypher: relationship scan: %w", err)
-	}
-	names := func(toks []record.Token) map[uint32]string {
+// names returns the triples as (start label, type, end label). labels and types are those in use at a
+// snapshot that x serves, so they have the name of each.
+func (x *schemaTriples) names(labels, types []record.Token) [][3]string {
+	byID := func(toks []record.Token) map[uint32]string {
 		m := make(map[uint32]string, len(toks))
 		for i := range toks {
 			m[toks[i].ID] = toks[i].Name
 		}
 		return m
 	}
-	labelName, typeName := names(labels), names(types)
-	out := make([][3]string, 0, len(seen))
-	for _, x := range slices.SortedFunc(maps.Keys(seen), func(a, b [3]uint32) int { return slices.Compare(a[:], b[:]) }) {
-		out = append(out, [3]string{labelName[x[1]], typeName[x[0]], labelName[x[2]]})
+	labelName, typeName := byID(labels), byID(types)
+	out := make([][3]string, len(x.ids))
+	for i, t := range x.ids {
+		out[i] = [3]string{labelName[t[1]], typeName[t[0]], labelName[t[2]]}
 	}
-	return out, nil
+	return out
+}
+
+// tripleBytes approximates what one entry of a set of triples holds.
+const tripleBytes = 32
+
+// triplesNodes is the number of nodes whose labels a scan for the triples remembers: 4 MiB. In a graph
+// of no more nodes, each is read once, however many relationships it has.
+const triplesNodes = 1 << 18
+
+// triplesAt returns the triples in use at s. labels and types are all that are in use there.
+//
+// They are those that an earlier call kept, when no commit between its snapshot and s created or
+// deleted a relationship or changed the labels of a node ([mvcc.Clock.TopologyCommitTS]): only
+// those can change them. Otherwise it reads every relationship visible at s and the labels of its
+// nodes, in one scan: only the relationships that are there tell which triples are in use, and
+// each must be looked at to know that no other is (rmp #4247), unless every possible one is found
+// before. The labels of a relationship are paired once for each type and two label sets, and the memory
+// is charged to the statement, so it is bounded by its limit and by the triples that the answer holds.
+func (p pagedIntrospect) triplesAt(ctx context.Context, s mvcc.Snapshot, labels, types []record.Token) (*schemaTriples, error) {
+	if p.kept != nil {
+		if x := p.kept.Load(); x != nil && p.pg.Components().Clock.TopologyCommitTS() <= min(x.at, s.StartTS) {
+			return x, nil
+		}
+	}
+	if len(labels) == 0 || len(types) == 0 {
+		return &schemaTriples{at: s.StartTS}, nil
+	}
+	k := p.pg.Kernel()
+	sets := newLabelSets(ctx, k, s, 0)
+	defer sets.close()
+	sets.remember(labelSetNodes, min(p.pg.Components().NodeIDs.HighWater(), triplesNodes))
+	possible := len(types) * len(labels) * len(labels)
+	paired := map[[3]uint32]struct{}{} // type, set of the start, set of the end
+	seen := map[[3]uint32]struct{}{}   // type, start label, end label
+	pair := func(t, src, dst uint32) error {
+		if err := sets.mem.Grow(tripleBytes); err != nil {
+			return err
+		}
+		paired[[3]uint32{t, src, dst}] = struct{}{}
+		for _, a := range sets.sets[src] {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			for _, b := range sets.sets[dst] {
+				x := [3]uint32{t, a, b}
+				if _, ok := seen[x]; ok {
+					continue
+				}
+				if err := sets.mem.Grow(tripleBytes); err != nil {
+					return err
+				}
+				seen[x] = struct{}{}
+			}
+		}
+		return nil
+	}
+	rc := k.RelCursor()
+	defer rc.Close()
+	rc.Scan(ctx, s, 0, 0)
+	for i := 0; len(seen) < possible && rc.Next(); i++ {
+		if i%introspectCheckEvery == introspectCheckEvery-1 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		src, err := sets.of(ctx, rc.Source())
+		if err != nil {
+			return nil, err
+		}
+		dst, err := sets.of(ctx, rc.Target())
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := paired[[3]uint32{rc.Type(), src, dst}]; ok {
+			continue
+		}
+		if err := pair(rc.Type(), src, dst); err != nil {
+			return nil, err
+		}
+	}
+	if err := rc.Err(); err != nil {
+		return nil, fmt.Errorf("cypher: relationship scan: %w", err)
+	}
+	ids := slices.SortedFunc(maps.Keys(seen), func(a, b [3]uint32) int { return slices.Compare(a[:], b[:]) })
+	return &schemaTriples{ids: ids, at: s.StartTS}, nil
 }
 
 // inUse lists the tokens of kind that counted reports in use (an exact

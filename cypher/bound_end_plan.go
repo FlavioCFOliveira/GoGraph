@@ -177,7 +177,8 @@ func mirrorBoundEnd(s *anchorSite) ir.LogicalPlan {
 //     [anchorSwapNodeCost]. An outer arm that selects by a constant key is expected to
 //     keep one node of average degree, any other to keep all.
 //
-// A count that is not exact keeps the written plan.
+// The numbers of relationships are estimates: each is taken at the end of its error interval that
+// speaks for the written plan ([relTypeCount.decide]). One that is not known keeps the written plan.
 func boundEndWins(s *anchorSite, labelSrc labelResolverIface) bool {
 	written, walked := count.Out, count.In
 	switch s.exp.Direction {
@@ -192,22 +193,23 @@ func boundEndWins(s *anchorSite, labelSrc labelResolverIface) bool {
 		scanned = labelCardinalityEstimate(labelSrc, s.fromLabel)
 	}
 	bound := labelCardinalityEstimate(labelSrc, s.toLabel)
-	writtenRels := degreeCardinalityEstimate(labelSrc, s.fromLabel, s.relType, written)
-	walkedRels := degreeCardinalityEstimate(labelSrc, s.toLabel, s.relType, walked)
-	if scanned.source != estExact || planStaysDefault(bound, writtenRels, walkedRels) {
-		return false
+	if scanned.source != estExact || planStaysDefault(bound) {
+		return false // before the degrees, which can cost a sample
 	}
-	if walkedRels.rows > scanned.rows+writtenRels.rows {
-		return false
-	}
-	starts, hops := bound.rows, walkedRels.rows
-	if s.end.selective && starts > 1 {
-		starts, hops = 1, hops/starts
-	}
-	perHop := float64(anchorSwapEdgeCost)
-	if walked == count.In {
-		perHop += anchorSwapProbeBase + anchorSwapProbeCost*probeDepthEstimate(writtenRels.rows)
-	}
-	cost := anchorSwapEdgeCost*starts + perHop*hops
-	return cost*anchorSwapMargin <= anchorSwapNodeCost*scanned.rows+anchorSwapEdgeCost*writtenRels.rows
+	rels := countRelType(labelSrc, s.relType)
+	return rels.decide(relEnd{s.fromLabel, written, &scanned}, relEnd{s.toLabel, walked, &bound}, func(writtenRels, walkedRels float64) bool {
+		if walkedRels > scanned.rows+writtenRels {
+			return false
+		}
+		starts, hops := bound.rows, walkedRels
+		if s.end.selective && starts > 1 {
+			starts, hops = 1, hops/starts
+		}
+		perHop := float64(anchorSwapEdgeCost)
+		if walked == count.In {
+			perHop += anchorSwapProbeBase + anchorSwapProbeCost*probeDepthEstimate(writtenRels)
+		}
+		cost := anchorSwapEdgeCost*starts + perHop*hops
+		return cost*anchorSwapMargin <= anchorSwapNodeCost*scanned.rows+anchorSwapEdgeCost*writtenRels
+	})
 }

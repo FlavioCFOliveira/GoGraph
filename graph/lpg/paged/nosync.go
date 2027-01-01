@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/nolog"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -15,7 +16,8 @@ import (
 // as a durable store, but nothing is ever forced to the device, because the
 // directory is deleted at Close and nothing in it must survive a crash. The
 // two filesystems below are the only difference: every Sync and directory
-// sync is a no-op. They are used only for a directory created by
+// sync is a no-op. A graph that deletes its directory keeps no log at all ([Options.inMemory]): the
+// writer hands out positions and drops the records. The filesystems are used for a directory created by
 // os.MkdirTemp (mode 0700, owned by this process), so no other user can
 // plant a link inside it.
 
@@ -58,8 +60,15 @@ func (noSyncDataFile) Sync() error { return nil }
 // noSyncWALFS is the WAL filesystem of the in-memory mode: the
 // operating-system filesystem with every file and directory sync elided. It
 // satisfies the WAL writer's filesystem seam (wal.OpenFSWithOptions). It is
-// stateless and safe for concurrent use.
-type noSyncWALFS struct{ wal.OSIdentity }
+// safe for concurrent use.
+type noSyncWALFS struct {
+	wal.OSIdentity
+	// drops says that the graph deletes the log at its Close ([Options.inMemory]).
+	drops bool
+}
+
+// DropsLog tells the WAL writer to keep no record (store/wal, insert_v5.go; rmp #4188).
+func (f noSyncWALFS) DropsLog() nolog.Answer { return nolog.Answer(f.drops) }
 
 // OpenFile opens path with flag at mode 0600.
 func (noSyncWALFS) OpenFile(path string, flag int) (wal.WALFile, error) {

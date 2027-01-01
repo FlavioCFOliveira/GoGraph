@@ -16,6 +16,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
+	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -36,6 +37,7 @@ type fixture struct {
 	hub   uint64
 	keyed []uint64
 	uniq  []uint64
+	short uint64 // the node whose key is as long as a derived one
 }
 
 // fixtureKey returns the user key of keyed node i: long enough that a few
@@ -80,6 +82,10 @@ func buildFixture(t *testing.T, env *testfw.Env, b *backend) *fixture {
 				return err
 			}
 			f.uniq = append(f.uniq, id)
+		}
+		var err error
+		if f.short, _, err = tx.CreateKeyedNode(ctx, strings.Repeat("s", synthkey.DerivedLen), nil, nil); err != nil {
+			return err
 		}
 		hub, err := tx.CreateNode(ctx, []string{"H"}, nil)
 		if err != nil {

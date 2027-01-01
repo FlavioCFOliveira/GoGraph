@@ -15,6 +15,10 @@ import (
 // exists at the snapshot and carries the token; the caller reads the entity
 // with a [NodeCursor] or [RelCursor].
 //
+// Once the page cache has had to evict pages, a scan of a label that is not small reads its
+// nodes through a pagecache.BulkRead ring, as [NodeCursor.Scan] does, and one that finds a page
+// absent reads the pages of its next candidates ahead ([readahead.Nodes]).
+//
 // A LabelScanCursor is owned by one goroutine and is not safe for concurrent use. It may be
 // re-initialised any number of times; [LabelScanCursor.Close] ends its use.
 //
@@ -46,6 +50,7 @@ func (c *labelScan) InitLabel(ctx context.Context, s mvcc.Snapshot, label uint32
 	}
 	c.release()
 	c.tc, c.open = *c.k.idx.Labels().Scan(ctx, label, from, to, s), true
+	scanAhead(&c.tc, c.k.ahead)
 }
 
 // InitLabels starts an iteration over the nodes that carry EVERY label of
@@ -61,6 +66,7 @@ func (c *labelScan) InitLabels(ctx context.Context, s mvcc.Snapshot, labels []ui
 	}
 	c.release()
 	c.tc, c.open = *c.k.idx.Labels().ScanAll(ctx, labels, from, to, s), true
+	scanAhead(&c.tc, c.k.ahead)
 }
 
 // LabelsCountBound returns an upper bound of the number of nodes that carry

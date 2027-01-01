@@ -12,6 +12,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
+	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -188,8 +189,9 @@ func (c *checker) checkDegrees() error {
 }
 
 // checkCounts compares the count store with a recount of the live graph
-// (§12.7): nodes, nodes by label, WIDE(label), E(type), D(label, type, dir) and
-// T(labelA, type, labelB), the last three also under the any-type wildcard.
+// (§12.7): nodes, nodes by label, WIDE(label), and E(type) with its any-type wildcard. The
+// retired counters that a store of an earlier revision holds are not compared: nothing
+// reads or updates them ([count.Key.Retired]).
 func (c *checker) checkCounts() error {
 	x := c.s3
 	want := map[count.Key]uint64{}
@@ -202,20 +204,12 @@ func (c *checker) checkCounts() error {
 		if err := c.tick(); err != nil {
 			return err
 		}
-		var src, dst []uint32
-		if n, ok := x.nodes[r.slot.Src]; ok {
-			src = n.labels
-		}
-		if n, ok := x.nodes[r.slot.Dst]; ok {
-			dst = n.labels
-		}
-		for k := range count.RelKeys(src, r.slot.Type, dst, true) {
-			want[k]++
-		}
+		want[count.EdgesKey(r.slot.Type)]++
+		want[count.EdgesKey(count.AnyType)]++
 	}
 	stored := c.counts()
 	for k, v := range stored {
-		if k.Kind() == count.CounterDegree {
+		if k.Kind() == count.CounterDegree || k.Retired() {
 			continue
 		}
 		if w := want[k]; w != v.count {
@@ -230,8 +224,8 @@ func (c *checker) checkCounts() error {
 	return nil
 }
 
-// checkUserKeys checks KEY_BY_ID against ID_BY_KEY in both directions
-// (§12.4).
+// checkUserKeys checks KEY_BY_ID against ID_BY_KEY in both directions, and that no
+// stored key is the derived key of a live node without one (§12.4).
 func (c *checker) checkUserKeys() error {
 	x := c.s3
 	keys := map[uint64][]byte{}
@@ -303,8 +297,23 @@ func (c *checker) checkUserKeys() error {
 		if got, ok := idByKey[string(key)]; !ok || got != id {
 			c.addEntry(KindUserKey, keyEntry[id], "key %x of live node %d maps back to node %d (found %v)", enc, id, got, ok)
 		}
+		if d, ok := derivedText(enc); ok && d.Store == c.hdr.StoreID {
+			_, stored := keys[d.ID]
+			if n, live := x.nodes[d.ID]; live && !stored && n.rec.slot.Header.Epoch == d.Epoch {
+				c.addEntry(KindUserKey, keyEntry[id], "key %x of node %d is the derived key of node %d", enc, id, d.ID)
+			}
+		}
 	}
 	return nil
+}
+
+// derivedText returns what the stored key enc says when its text, which the string codec writes after
+// a length of 4 bytes, has the form of a derived key.
+func derivedText(enc []byte) (synthkey.Derived, bool) {
+	if len(enc) != 4+synthkey.DerivedLen {
+		return synthkey.Derived{}, false
+	}
+	return synthkey.ParseDerived(string(enc[4:]))
 }
 
 // decodeKeyByID decodes a KEY_BY_ID value (§12.4): the key inline, a chain

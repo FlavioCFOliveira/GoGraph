@@ -526,7 +526,7 @@ func TestV5Concurrent_PoisonReleasesEveryone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fsys.Arm(testfs.Rule{Ops: testfs.Ops(testfs.OpWrite), Path: testfs.PathBase("*.wal"), Err: testfs.ErrInjected, Skip: 20, Times: 1})
+	fsys.Arm(testfs.Rule{Ops: testfs.Ops(testfs.OpWrite), Path: testfs.PathBase("*.wal"), Err: testfs.ErrInjected, Skip: 20}) // all from then on: one alone can hit zeros that the writer can do without
 	const g = 8
 	var (
 		mu      sync.Mutex

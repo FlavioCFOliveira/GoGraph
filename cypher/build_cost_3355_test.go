@@ -89,11 +89,13 @@ MATCH (c:Contract {contractId: 'c2'}) RETURN c.contractId AS a, c.object AS b, c
 // TestBuildCost3355_PointLookupAllocBound pins the allocation cost of one
 // execution of the cached five-item point lookup. Measured with AllocsPerRun(500):
 // 37 per execution with the aliases-only root reset; 40 on 8608389c, where the
-// five expression keys grew the schema map to a table on every execution.
+// five expression keys grew the schema map to a table on every execution. One of them is
+// the kept node of the statement (rmp #4171), which saves four of its five node reads: 38
+// without it, 39 with it.
 // Serial: AllocsPerRun panics in a parallel test.
 func TestBuildCost3355_PointLookupAllocBound(t *testing.T) {
 	skipPooledAllocationGate(t)
-	const bound = 38
+	const bound = 39
 	e, _ := pointLookupEngine(t)
 	ctx := context.Background()
 	p := idParam3355(42)

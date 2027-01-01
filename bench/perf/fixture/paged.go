@@ -139,7 +139,7 @@ func CloseShared() error {
 }
 
 // OpenRecords builds nodes and edges into a new paged store with the paged
-// bulk builder (store/bulk.Build: node ids in record order, string keys,
+// bulk builder (store/bulk.Build: string keys,
 // float64 weights) in a temporary directory under TMPDIR, and opens it
 // without fsync: the in-memory mode with a bulk-loaded content, the fast path
 // for a benchmark that seeds a large graph it does not measure. The returned
@@ -163,7 +163,7 @@ func OpenRecords(ctx context.Context, nodes []Node, edges []Edge) (*Fixture, err
 }
 
 // Publish writes nodes and edges into a new paged store at dir with the paged
-// bulk builder (store/bulk.Build): node ids in record order, string keys
+// bulk builder (store/bulk.Build): string keys
 // (txn.NewStringCodec), float64 weights (txn.NewFloat64WeightCodec). dir must
 // be absent or empty; on error nothing remains. Open the store with
 // StoreOptions.

@@ -56,7 +56,8 @@ const localHandleBit uint64 = 1 << 63
 // An edge handle in ops is either the record id of an existing relationship
 // or the handle of an [OpAddEdgeH] earlier in ops. CommitOps must not retain
 // ops after it returns. Ops it cannot express are refused with an error
-// wrapping [ErrNotSupportedByPagedStore].
+// wrapping [ErrNotSupportedByPagedStore]. The store clears ops and gives them to a later
+// transaction.
 //
 // Implementations must be safe for concurrent use: every committing
 // transaction of the store calls CommitOps from its own goroutine.
@@ -108,15 +109,17 @@ func (s *Store[N, W]) IsPaged() bool { return s.paged != nil }
 func (t *Tx[N, W]) commitPaged(ctx context.Context) error {
 	t.markFinished()
 	if len(t.ops) == 0 {
+		t.dropOps()
 		return nil
 	}
 	if t.store.maxTxnOps > 0 && len(t.ops) > t.store.maxTxnOps {
 		metrics.IncCounter("store.txn.appendOnly.txnTooLarge", 1)
-		return fmt.Errorf("%w: %d ops > cap %d", ErrTransactionTooLarge, len(t.ops), t.store.maxTxnOps)
+		n := len(t.ops)
+		t.dropOps()
+		return fmt.Errorf("%w: %d ops > cap %d", ErrTransactionTooLarge, n, t.store.maxTxnOps)
 	}
 	err := t.store.paged.CommitOps(ctx, t.ops)
-	clear(t.ops)
-	t.ops = t.ops[:0]
+	t.dropOps() // not after a panic of the backend, which may still hold the buffer
 	return err
 }
 

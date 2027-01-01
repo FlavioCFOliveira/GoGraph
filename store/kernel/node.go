@@ -18,7 +18,9 @@ var ErrNoPosition = fmt.Errorf("%w: cursor not positioned on a record", ErrInval
 // NodeCursor reads nodes at a snapshot: one node by id ([NodeCursor.Single])
 // or every node of an id range in ascending id order ([NodeCursor.Scan]).
 // Once positioned, its accessors read the node version visible at the
-// snapshot: labels and, through a [PropertyCursor], properties.
+// snapshot: labels and, through a [PropertyCursor], properties. These two are
+// all it copies of a node, until its caller asks one node for its relationships
+// ([NodeCursor.Relationships]).
 //
 // A NodeCursor is owned by one goroutine and is not safe for concurrent use. It may be
 // re-initialised any number of times; [NodeCursor.Close] ends its use. It holds no latch or
@@ -40,9 +42,9 @@ type nodeCursor struct {
 	//nolint:containedctx // the context of the current Single or Scan, honoured by every Next and accessor
 	ctx   context.Context
 	snap  mvcc.Snapshot
-	nb    record.NodeBuffer // newest version, read through the scan's ring
-	vb    record.VisBuffer  // version walk and older bodies
-	body  record.NodeBody
+	vb    record.VisBuffer // the version walk and the visible version
+	view  *record.NodeView // the whole visible version, in vb; nil when only its body was read
+	body  record.NodeBody  // its labels, dense types and properties
 	scan  idScan
 	err   error
 	chain []byte // chained label list of the current node, when loaded
@@ -51,6 +53,10 @@ type nodeCursor struct {
 	scanning   bool
 	positioned bool
 	chainRead  bool
+	// rels is that a caller has asked for the relationships of a node since the
+	// cursor was taken: the nodes after it are read whole, so that a caller that
+	// wants those of each node costs one read for each.
+	rels bool
 }
 
 // reset clears the cursor for a new Single or Scan at snapshot s.
@@ -58,7 +64,7 @@ func (c *nodeCursor) reset(ctx context.Context, s mvcc.Snapshot) {
 	c.scan.stop()
 	c.ctx, c.snap, c.err = ctx, s, nil
 	c.scanning, c.positioned, c.chainRead = false, false, false
-	c.body = record.NodeBody{}
+	c.view, c.body = nil, record.NodeBody{}
 }
 
 // restart is reset for a call that reads at s; it fails, which Err then reports, for a
@@ -185,11 +191,8 @@ func (c *nodeCursor) ExistsWithLabel(ctx context.Context, s mvcc.Snapshot, id ui
 		return true, has, nil
 	}
 	ref, _ := labels.Chain()
-	b, err := c.k.chains.ReadChain(ctx, ref, id, c.chain[:0])
+	b, err := c.k.labelChain(ctx, ref, id, labels.Count(), c.chain[:0])
 	c.chain = b
-	if err == nil && (len(b)%4 != 0 || len(b)/4 != labels.Count()) {
-		err = fmt.Errorf("%w: chained label list of node %d does not match its label count", record.ErrCorrupt, id)
-	}
 	if err != nil {
 		c.err = err
 		return false, false, err
@@ -271,22 +274,31 @@ func (c *nodeCursor) fail(err error) bool {
 // positions the cursor on it when it exists. The newest version is read
 // through the scan's ring while a scan runs (nil for Single: the default
 // strategy); the version walk reads undo records and older bodies through
-// the default strategy.
+// the default strategy. The relationships of the version are read, when somebody
+// asks, and validated by [NodeCursor.Relationships], not here.
+//
+// The version is read whole when the relationships are likely to be wanted, and
+// when the snapshot sees every write of its own transaction: a second read could
+// then find another version.
 func (c *nodeCursor) load(id uint64) (bool, error) {
-	c.positioned, c.chainRead = false, false
-	rec, err := c.k.nodes.ReadVia(c.ctx, c.scan.ring, id, &c.nb)
-	if err != nil {
-		return false, err
+	c.positioned, c.chainRead, c.view = false, false, nil
+	if !c.rels && (c.snap.TxID == 0 || c.snap.CID != mvcc.AllOwnWrites) {
+		body, ok, err := c.k.vis.NodePropsVia(c.ctx, c.scan.ring, id, c.snap, &c.vb)
+		if err != nil || !ok {
+			return false, err
+		}
+		c.id, c.body, c.positioned = id, *body, true
+		return true, nil
 	}
-	view, ok, err := c.k.vis.NodeVersion(c.ctx, rec, c.snap, &c.vb)
+	view, ok, err := c.k.vis.NodeVia(c.ctx, c.scan.ring, id, c.snap, &c.vb)
 	if err != nil || !ok {
 		return false, err
 	}
-	body, err := view.Parse(c.k.entryBytes)
+	body, err := view.ParseProps(c.k.entryBytes)
 	if err != nil {
 		return false, err
 	}
-	c.id, c.body, c.positioned = id, body, true
+	c.id, c.view, c.body, c.positioned = id, view, body, true
 	return true, nil
 }
 
@@ -361,16 +373,23 @@ func (c *nodeCursor) chainedLabels() ([]byte, error) {
 		return nil, graph.ErrViewClosed // nothing keeps the chain any more
 	}
 	ref, _ := c.body.LabelChain()
-	b, err := c.k.chains.ReadChain(c.ctx, ref, c.id, c.chain[:0])
+	b, err := c.k.labelChain(c.ctx, ref, c.id, c.body.LabelCount(), c.chain[:0])
 	c.chain = b
 	if err != nil {
 		return nil, err
 	}
-	if len(b)%4 != 0 || len(b)/4 != c.body.LabelCount() {
-		return nil, fmt.Errorf("%w: chained label list of node %d does not match its label count", record.ErrCorrupt, c.id)
-	}
 	c.chainRead = true
 	return b, nil
+}
+
+// labelChain reads the chained label list ref of node id, which holds count labels, into
+// buf and returns it as little-endian u32 ids. The buffer is returned with an error too.
+func (k *Kernel) labelChain(ctx context.Context, ref record.ChainRef, id uint64, count int, buf []byte) ([]byte, error) {
+	b, err := k.chains.ReadChain(ctx, ref, id, buf)
+	if err == nil && (len(b)%4 != 0 || len(b)/4 != count) {
+		err = fmt.Errorf("%w: chained label list of node %d does not match its label count", record.ErrCorrupt, id)
+	}
+	return b, err
 }
 
 // PropBlock returns the property block of the current node version (§8.4) without copying it,
@@ -393,13 +412,16 @@ func (c *nodeCursor) Properties(pc *PropertyCursor) error {
 	if !c.positioned {
 		return ErrNoPosition
 	}
-	return pc.fromNode(c.ctx, c.snap, c.id, &c.body)
+	return pc.fromNode(c.ctx, c.snap, c.id, &c.body, false)
 }
 
 // Relationships starts tc on the relationships of the current node, as
 // [RelTraversalCursor.Init] at the snapshot of this cursor does, from the version this cursor
-// holds: the node is not read again. tc reads that version in place, so its iteration must end
-// before this cursor moves or is closed. Errors surface through tc's Next and Err.
+// stands on. The first call reads the relationships of that version, which the cursor has not
+// copied ([record.Visibility.NodeAdjacencyAgain]); from the next Single or Next on, the cursor
+// reads each node whole and this call reads nothing. tc may read the version in place, so its
+// iteration must end before this cursor moves or is closed. Errors surface through tc's Next
+// and Err, a revoked snapshot (mvcc.ErrSnapshotTooOld) included.
 func (c *nodeCursor) Relationships(tc *RelTraversalCursor, dir record.Direction, types []uint32) error {
 	c.inv.live("NodeCursor.Relationships")
 	if !c.positioned {
@@ -407,8 +429,20 @@ func (c *nodeCursor) Relationships(tc *RelTraversalCursor, dir record.Direction,
 	}
 	tc.inv.live("RelTraversalCursor.Init")
 	tc.inv.set(stateInitial)
-	if tc.begin(c.ctx, c.snap, c.id, dir, false, 0) {
-		tc.plan(&c.body, types)
+	c.rels = true
+	if !tc.begin(c.ctx, c.snap, c.id, dir, false, 0) {
+		return nil
+	}
+	if c.view == nil {
+		body, err := c.k.vis.NodeAdjacencyAgain(c.ctx, c.id, c.snap, &tc.nodeVB, types)
+		if tc.err = err; err == nil {
+			tc.plan(body, types)
+		}
+		return nil
+	}
+	body, err := c.view.Parse(c.k.entryBytes)
+	if tc.err = err; err == nil {
+		tc.plan(&body, types)
 	}
 	return nil
 }
@@ -423,7 +457,7 @@ func (h *NodeCursor) Close() {
 	}
 	c.inv.close("NodeCursor.Close")
 	c.reset(context.Background(), mvcc.Snapshot{})
-	c.ctx = nil
+	c.ctx, c.rels = nil, false
 	c.chain = trimBuf(c.chain, 1)
 	if !invariantsEnabled {
 		h.nodeCursor = closedNodeCursor

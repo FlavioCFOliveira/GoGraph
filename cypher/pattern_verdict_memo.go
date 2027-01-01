@@ -106,7 +106,7 @@ func (pe *patternEvaluator) verdictMemoKey(pp *ast.PathPattern, row expr.RowCont
 	if !bound {
 		return nil, 0, false
 	}
-	id, ok = pe.valueNodeID(v)
+	id, ok = pe.valueNodeID(m.keyVar, v, row)
 	if !ok {
 		return nil, 0, false
 	}

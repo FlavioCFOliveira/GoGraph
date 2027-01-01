@@ -601,7 +601,7 @@ func freeRetiredGroup(ctx context.Context, io *frameIO, logger *pagecache.PageLo
 		}
 	}
 	logger.BeginChange(mf)
-	sc.ops.Reset()
+	logger.ResetOps(&sc.ops)
 	for _, p := range pages {
 		ferr := alloc.Free(p, func(al pagefile.Allocation) error {
 			if al.MapPage != mapPage || al.Group != group {

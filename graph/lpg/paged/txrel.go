@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -32,8 +31,7 @@ func (t *Tx[N, W]) encodeWeight(w W) ([]byte, error) {
 // new) from node src to node dst with weight w and the given properties, and
 // returns its id. Both endpoints must exist at the transaction's snapshot.
 // The record is written first, then both endpoints' adjacency (claiming the
-// endpoint records, D19), then the relationship-type token index; the count
-// deltas E, D and T follow the endpoints' labels (§12.7).
+// endpoint records, D19), then the relationship-type token index.
 func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType string, w W, props []Property) (_ uint64, err error) {
 	defer t.endWrite(&err)
 	if err := t.validateProps(ctx, props); err != nil {
@@ -42,21 +40,15 @@ func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType strin
 	if err := t.ensureWriter(ctx); err != nil {
 		return 0, err
 	}
-	srcL, ok, err := t.countLabelsOf(ctx, src, t.scratch.srcLbl[:0])
-	t.scratch.srcLbl = srcL
-	if err != nil {
+	// Before anything is logged: a missing endpoint leaves the transaction usable. An endpoint
+	// deleted by another transaction is ruled on by the adjacency writes ([record.DenseStore.AddAdj]).
+	if err := t.requireNode(ctx, src, "source"); err != nil {
 		return 0, err
 	}
-	if !ok {
-		return 0, fmt.Errorf("%w: source %d", ErrNodeNotFound, src)
-	}
-	dstL, ok, err := t.countLabelsOf(ctx, dst, t.scratch.dstLbl[:0])
-	t.scratch.dstLbl = dstL
-	if err != nil {
-		return 0, err
-	}
-	if !ok {
-		return 0, fmt.Errorf("%w: target %d", ErrNodeNotFound, dst)
+	if dst != src {
+		if err := t.requireNode(ctx, dst, "target"); err != nil {
+			return 0, err
+		}
 	}
 	tok, err := t.token(ctx, record.TokenRelType, relType)
 	if err != nil {
@@ -102,10 +94,19 @@ func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType strin
 			return 0, err
 		}
 	}
-	for k := range count.RelKeys(srcL, tok, dstL, true) {
-		t.deltas.Add(k, 1)
-	}
+	t.deltas.AddRel(tok, 1)
+	t.reshaped = true
 	return id, nil
+}
+
+// requireNode returns [ErrNodeNotFound] when the transaction sees no node id. what names
+// the node in the error.
+func (t *Tx[N, W]) requireNode(ctx context.Context, id uint64, what string) error {
+	ok, err := t.g.c.Kernel.NodeExists(ctx, t.Snapshot(), id)
+	if err == nil && !ok {
+		err = fmt.Errorf("%w: %s %d", ErrNodeNotFound, what, id)
+	}
+	return err
 }
 
 // encodeProps encodes props as the property block of record owner, values
@@ -161,8 +162,7 @@ func (t *Tx[N, W]) sortedProps(ctx context.Context, ps []record.Prop, props []Pr
 }
 
 // DeleteRel deletes relationship id: its delete stamp, then the removal of
-// both endpoints' adjacency entries; the count deltas follow the endpoints'
-// labels.
+// both endpoints' adjacency entries.
 func (t *Tx[N, W]) DeleteRel(ctx context.Context, id uint64) (err error) {
 	defer t.endWrite(&err)
 	return t.deleteRel(ctx, id)
@@ -175,10 +175,9 @@ func (t *Tx[N, W]) deleteRel(ctx context.Context, id uint64) error {
 	}
 	cur := t.g.c.Kernel.RelCursor()
 	found, err := cur.Single(ctx, t.Snapshot(), id)
-	var src, dst uint64
 	var rt uint32
 	if found { // otherwise the cursor has no position to read (rmp #3764)
-		src, dst, rt = cur.Source(), cur.Target(), cur.Type()
+		rt = cur.Type()
 	}
 	cur.Close()
 	if err != nil {
@@ -187,25 +186,14 @@ func (t *Tx[N, W]) deleteRel(ctx context.Context, id uint64) error {
 	if !found {
 		return fmt.Errorf("%w: %d", ErrRelNotFound, id)
 	}
-	srcL, _, err := t.countLabelsOf(ctx, src, t.scratch.srcLbl[:0])
-	t.scratch.srcLbl = srcL
-	if err != nil {
-		return err
-	}
-	dstL, _, err := t.countLabelsOf(ctx, dst, t.scratch.dstLbl[:0])
-	t.scratch.dstLbl = dstL
-	if err != nil {
-		return err
-	}
 	rc, charged := t.getRelChange()
 	err = t.g.c.RelWriter.Delete(ctx, rc, id)
 	t.putRelChange(rc, charged)
 	if err != nil {
 		return err
 	}
-	for k := range count.RelKeys(srcL, rt, dstL, true) {
-		t.deltas.Add(k, -1)
-	}
+	t.deltas.AddRel(rt, -1)
+	t.reshaped = true
 	return nil
 }
 
@@ -235,7 +223,7 @@ func (t *Tx[N, W]) SetRelProperty(ctx context.Context, id uint64, key string, v 
 	if err := t.validateProp(ctx, key, v); err != nil {
 		return err
 	}
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return err
 	}
 	tok, err := t.token(ctx, record.TokenPropKey, key)
@@ -258,7 +246,7 @@ func (t *Tx[N, W]) EditRelProperties(ctx context.Context, id uint64, e PropEdit)
 	if err := t.validateProps(ctx, e.Set); err != nil {
 		return 0, 0, err
 	}
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, 0, err
 	}
 	list, err := t.propsEditOf(ctx, &e)
@@ -273,7 +261,7 @@ func (t *Tx[N, W]) EditRelProperties(ctx context.Context, id uint64, e PropEdit)
 // when the relationship has none.
 func (t *Tx[N, W]) RemoveRelProperty(ctx context.Context, id uint64, key string) (_ bool, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return false, err
 	}
 	tok, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenPropKey, key)
@@ -339,6 +327,9 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v v
 	// (indexmaint.go), is purge's.
 	if dropped || rec.PropsChain.Ptr != 0 || (replaced && t.editIndexed(index.EntityRel, types[:], key, all)) {
 		upd.UndoFlags = undo.FlagPurgeAction
+	}
+	if err := t.beginWriter(ctx); err != nil { // the plan rules on what came in between
+		return false, err
 	}
 	want := rec.Slot.Header
 	plan := func(cur *record.RelRecord, next *record.RelUpdate) error {

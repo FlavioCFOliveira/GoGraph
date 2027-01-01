@@ -43,6 +43,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 
@@ -50,6 +51,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -78,6 +80,41 @@ type PagedPropIndex struct {
 	prop   string
 	extra  []string
 	entity index.Entity
+	// taker takes the version of each node a seek finds, which the seek has read to check
+	// the index entry; nil for none. Set before the first lookup.
+	taker nodeseam.Taker
+}
+
+// versionPool recycles the memory that a seek hands versions on in.
+var versionPool = sync.Pool{New: func() any { return new(nodeseam.Version) }}
+
+func init() {
+	nodeseam.RegisterOperators(func(op any, t nodeseam.Taker) {
+		switch o := op.(type) {
+		case *PagedNodeScan:
+			o.taker = t
+		case *PagedPropIndex:
+			o.taker = t
+		case *Sort:
+			o.keysOnArrival = t != nil
+		case *NodeByIndexSeek:
+			if p, ok := o.idx.(*PagedPropIndex); ok {
+				p.taker = t
+			}
+		case *NodeByIndexSeekSet:
+			if p, ok := o.idx.(*PagedPropIndex); ok {
+				p.taker = t
+			}
+		case *NodeByIndexRangeScan:
+			if p, ok := o.idx.(*PagedPropIndex); ok && len(o.extra) == 0 {
+				p.taker = t
+			}
+		}
+	}, func(op any, t nodeseam.Test) {
+		if scan, ok := op.(*PagedNodeScan); ok {
+			scan.test = &scanTesting{test: t}
+		}
+	})
 }
 
 // NewPagedNodeIndex returns the lookup of the node property index on
@@ -154,7 +191,22 @@ func (p *PagedPropIndex) appendSeek(ctx context.Context, eq bool, v lpg.Property
 		nc = k.NodeCursor()
 		defer nc.Close()
 	}
+	taker := p.taker
+	if p.entity != index.EntityNode {
+		taker = nil
+	}
+	if taker != nil {
+		taker.BeginSeek()
+	}
 	from := len(dst)
+	var ver *nodeseam.Version
+	if taker != nil {
+		ver, _ = versionPool.Get().(*nodeseam.Version)
+		defer func() {
+			*ver = nodeseam.Version{} // it aliases the cursor
+			versionPool.Put(ver)
+		}()
+	}
 	for sc.Next() {
 		id := sc.ID()
 		if nc != nil {
@@ -165,6 +217,9 @@ func (p *PagedPropIndex) appendSeek(ctx context.Context, eq bool, v lpg.Property
 			if !keep {
 				continue
 			}
+		}
+		if taker != nil && nodeseam.SeekVersion(sc, ver) {
+			taker.TakeSought(id, snap, ver)
 		}
 		dst = append(dst, id)
 	}
@@ -309,7 +364,8 @@ func (p *PagedPropIndex) SeekRangeAppend(ctx context.Context, lo, hi *index.Boun
 
 // CountRange returns an upper bound of the number of entities between lo and hi at the
 // current snapshot, stopping past budget; see index.PropIndex.CountRangeBound. It serves
-// the choice of a plan, never an answer. A missing token
+// the choice of a plan, never an answer. One closed bound given as both lo and hi counts the
+// values equal to it, of any kind an equality seek serves. A missing token
 // counts zero; an index not usable at the snapshot reports an inexact count
 // and no error.
 func (p *PagedPropIndex) CountRange(ctx context.Context, lo, hi *index.Bound, budget uint64) (uint64, bool, error) {

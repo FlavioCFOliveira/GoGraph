@@ -8,6 +8,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 )
 
 // ErrRelTypeImmutable is returned on a graph with a storage backend by the
@@ -315,9 +316,22 @@ func (g *Graph[N, W]) bPropsByID(s *Snapshot, pv any, id graph.NodeID) map[strin
 	return out
 }
 
+// readerOf returns the backend reader for s without a call of the backend: pv when it is one, else
+// the view that s, opened by BeginRead, holds. It returns false for any other s, which
+// [Graph.bread] serves.
+func readerOf[N comparable](s *Snapshot, pv any) (BackendReader[N], bool) {
+	if pv == nil {
+		if st, ok := s.BackendState().(interface{ SnapshotReader() any }); ok {
+			pv = st.SnapshotReader()
+		}
+	}
+	r, ok := pv.(BackendReader[N])
+	return r, ok
+}
+
 // bProp is the lossy read of property key of the node keyed n.
 func (g *Graph[N, W]) bProp(s *Snapshot, pv any, n N, key string) (PropertyValue, bool) {
-	if r, isReader := pv.(BackendReader[N]); isReader {
+	if r, isReader := readerOf[N](s, pv); isReader {
 		// A view is at hand: no closure, and so nothing of this frame on the heap.
 		v, found, err := bNodeProp(context.Background(), r, n, key)
 		if err != nil {
@@ -340,7 +354,7 @@ func (g *Graph[N, W]) bProp(s *Snapshot, pv any, n N, key string) (PropertyValue
 
 // bPropByID is the lossy read of property key of node id.
 func (g *Graph[N, W]) bPropByID(s *Snapshot, pv any, id graph.NodeID, key string) (PropertyValue, bool) {
-	if r, isReader := pv.(BackendReader[N]); isReader {
+	if r, isReader := readerOf[N](s, pv); isReader {
 		v, found, err := r.NodePropertyOf(context.Background(), id, key)
 		if err != nil {
 			return PropertyValue{}, false
@@ -515,14 +529,14 @@ func (o *edgePropOp[N, W]) run(w BackendWriter[N, W]) error {
 // implicit storage transaction creating the relationship with its property.
 // [BackendWriter.CreateRel] reads the property slice during the call only, so
 // the op is reused after WriteImplicit returns.
-func (g *Graph[N, W]) addEdgePropBackend(src, dst N, w W, relType, key string, value PropertyValue) error {
+func (g *Graph[N, W]) addEdgePropBackend(src, dst N, w W, relType, key string, v PropertyValue) error {
 	o, _ := g.edgeOps.Get().(*edgePropOp[N, W])
 	if o == nil {
 		o = new(edgePropOp[N, W])
 		o.fn = o.run
 	}
 	o.src, o.dst, o.w, o.relType = src, dst, w, relType
-	o.props[0] = BackendProp{Key: key, Value: value}
+	o.props[0] = BackendProp{Key: key, Value: v}
 	err := g.bdata.WriteImplicit(context.Background(), o.fn)
 	// Drop the references the op holds before pooling it: keys, weight and
 	// property value belong to the caller.
@@ -553,6 +567,34 @@ func bwSetNodeLabel[N comparable, W any](ctx context.Context, w BackendWriter[N,
 		return err
 	}
 	return w.AddLabel(ctx, id, name)
+}
+
+// bwAddNodeWith creates the node keyed n with labels and props and reports whether it did; false when
+// a node has the key.
+func bwAddNodeWith[N comparable, W any](ctx context.Context, w BackendWriter[N, W], n N, labels []string, props []Property) (bool, error) {
+	if len(labels) > MaxNodeLabels {
+		distinct := make(map[string]struct{}, len(labels))
+		for _, l := range labels {
+			distinct[l] = struct{}{}
+		}
+		if err := value.CheckLabelCount(len(distinct)); err != nil {
+			return false, err
+		}
+	}
+	if c, ok := w.(writeChecker); ok {
+		for _, l := range labels {
+			if err := c.CheckLabel(l); err != nil {
+				return false, err
+			}
+		}
+		for i := range props {
+			if err := c.CheckProperty(ctx, props[i].Key, props[i].Value); err != nil {
+				return false, err
+			}
+		}
+	}
+	_, created, err := w.CreateNode(ctx, n, labels, props)
+	return created && err == nil, err
 }
 
 // bwRemoveNodeLabel removes label name from the node keyed n; a no-op when

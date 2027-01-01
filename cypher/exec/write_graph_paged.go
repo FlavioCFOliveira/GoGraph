@@ -10,7 +10,7 @@ package exec
 // relationship as one record whose every change writes a new version, and a
 // relationship's type is fixed when its record is written, so its mutator
 // creates the entity with its labels or type and its properties in one call.
-// [addNodeWith] and [addEdgeTypedWith] are the places the CREATE (and MERGE)
+// [createNode] and [addEdgeTypedWith] are the places the CREATE (and MERGE)
 // operators create entities: they take the one-write route when the mutator
 // offers it and the old route otherwise, so the in-memory engine's behaviour
 // is unchanged (D16a).
@@ -57,6 +57,18 @@ type NodeCreator interface {
 	// value — with their validation, constraint enforcement and effect
 	// counting.
 	AddNodeWith(key string, labels []string, props []PropEntry) (graph.NodeID, error)
+}
+
+// KeylessNodeCreator is the optional mutator capability of a storage engine whose nodes need no
+// user key (the paged engine's mutator). The CREATE and MERGE operators then mint no key: a later
+// write names the node by the key that [GraphMutator.ResolveNodeLabel] gives for its NodeID.
+//
+// Implementations follow [GraphMutator]'s concurrency contract: one operator
+// tree owns one instance.
+type KeylessNodeCreator interface {
+	// CreateNode creates a node without a user key carrying labels and props and returns its
+	// NodeID. For the labels and props its effect is that of [NodeCreator]'s AddNodeWith.
+	CreateNode(labels []string, props []PropEntry) (graph.NodeID, error)
 }
 
 // ListWriter is the optional mutator capability of a storage engine that writes several
@@ -218,6 +230,20 @@ func addEdgeTypedWith(mut GraphMutator, src, dst string, w float64, relType stri
 	srcID, dstID, handle, err = tc.AddEdgeTypedWith(src, dst, w, relType, ps)
 	clear(ps)
 	return srcID, dstID, handle, true, err
+}
+
+// createNode creates a node with labels and props through mut and returns its NodeID: without a
+// user key when mut implements [KeylessNodeCreator], else under a key minted with infix
+// ([mintNodeKey]). scratch is the caller's reusable conversion buffer.
+func createNode(mut GraphMutator, infix string, labels []string, props []propLiteral, scratch *[]PropEntry) (graph.NodeID, error) {
+	kc, ok := mut.(KeylessNodeCreator)
+	if !ok {
+		return addNodeWith(mut, mintNodeKey(mut, infix), labels, props, scratch)
+	}
+	ps := propEntries(props, scratch)
+	id, err := kc.CreateNode(labels, ps)
+	clear(ps)
+	return id, err
 }
 
 // addNodeWith creates the node keyed key with labels and props through mut:

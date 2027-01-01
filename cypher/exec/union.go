@@ -48,7 +48,7 @@ type UnionAll struct {
 	right Operator
 
 	// Runtime state.
-	ctx       context.Context //nolint:containedctx // stored for per-Next ctx check
+	ctx       context.Context //nolint:containedctx // looked at when a child ends
 	leftDone  bool
 	rightInit bool
 	leftWidth int // width of the first emitted row from the left side; -1 = unset
@@ -75,10 +75,6 @@ func (op *UnionAll) Init(ctx context.Context) error {
 // Returns ErrSchemaMismatch if the first right-side row has a different column
 // count than the first left-side row.
 func (op *UnionAll) Next(out *Row) (bool, error) {
-	if err := op.ctx.Err(); err != nil {
-		return false, err
-	}
-
 	if !op.leftDone {
 		ok, err := op.left.Next(out)
 		if err != nil {
@@ -89,6 +85,9 @@ func (op *UnionAll) Next(out *Row) (bool, error) {
 				op.leftWidth = len(*out)
 			}
 			return true, nil
+		}
+		if err := op.ctx.Err(); err != nil {
+			return false, err
 		}
 		op.leftDone = true
 		// If left emitted zero rows we have no reference width — skip schema check.
@@ -106,7 +105,7 @@ func (op *UnionAll) Next(out *Row) (bool, error) {
 		return false, err
 	}
 	if !ok {
-		return false, nil
+		return false, op.ctx.Err()
 	}
 
 	// Schema check on first right-side row.

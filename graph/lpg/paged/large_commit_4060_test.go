@@ -430,7 +430,7 @@ func TestLargeCommit_ManyTypes(t *testing.T) {
 		o.WALBufferBytes, o.MemoryBudgetBytes, o.UndoSpaceLimit, o.MaxTxUndoBytes = wal.MinBufferBytes, 0, 0, 0
 	}), storetest.WithSuppress(engcfg.ChoiceTinyCache))
 	g := s.Graph()
-	types := 14_000 // each changes 5 counters: E, D twice, T and the dense degree
+	types := 34_000 // each changes 2 counters: E and the dense degree
 	if raceEnabled {
 		types = 1400
 	}

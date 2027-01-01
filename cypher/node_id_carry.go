@@ -66,6 +66,15 @@ func collectNodeIDCarriers(root ir.LogicalPlan) []ir.LogicalPlan {
 	return out
 }
 
+// idCarriersOf is [collectNodeIDCarriers] of root, walked once for a cached plan (rmp
+// #3381). The result is read-only.
+func (b *buildOpts) idCarriersOf(root ir.LogicalPlan) []ir.LogicalPlan {
+	if b.layoutMemo == nil {
+		return collectNodeIDCarriers(root)
+	}
+	return planFact(b.layoutMemo, &b.layoutMemo.idCarriers, root, collectNodeIDCarriers)
+}
+
 // walkNodeIDCarriers is the walk of [collectNodeIDCarriers]: consumed reports
 // that a re-projection above p reads p's rows. A plain recursive function, not a
 // closure, so the walk allocates nothing but the result.

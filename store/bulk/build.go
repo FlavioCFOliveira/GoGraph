@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"iter"
 	"log/slog"
+	"math"
 	"path/filepath"
 	"slices"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -42,16 +44,19 @@ import (
 //
 // # Steps
 //
-//  1. Nodes: ids assigned (dense, in stream order) or preserved; labels,
-//     property keys and relationship types interned; property blocks encoded
-//     (big values, long blocks and long label lists in overflow chains);
-//     user keys, token-index words, property-index entries, constraint checks
-//     and node counts fed to the sorts; the node bodies spooled in id order.
-//  2. Relationships: records written in id order through the page cache's
+//  1. Nodes: ids assigned (the nodes of a frequent first label together,
+//     build_place.go) or preserved; labels, property keys and relationship
+//     types interned; property blocks encoded (big values, long blocks and
+//     long label lists in overflow chains, a page of packed chains for each
+//     group of nodes); user keys, property-index entries, constraint checks
+//     and node counts fed to the sorts; the node bodies spooled, one stream
+//     for each group.
+//  2. Relationships: endpoints translated from stream positions to ids; records written in id order through the page cache's
 //     BulkWrite ring; one adjacency entry per endpoint (one per self-loop)
 //     fed to the adjacency sort, keyed in the shared emission order
 //     (owner, type, dir, nbr, relID) of §8.5 and §12.10.
-//  3. Adjacency: node records written in id order, each with its inline
+//  3. Adjacency: node records and bodies written in id order, so the bodies
+//     follow the grouping, and label-index words, each node with its inline
 //     groups; a (node, type) group above T(t) (D12a), and the largest groups
 //     of a body over the page-fit guard (§8.6), become the node's dense
 //     sub-tree, bulk loaded bottom-up; degree-sum and dense-degree counts.
@@ -81,13 +86,15 @@ import (
 // # Resources
 //
 // Memory is bounded by [BuildOptions.MemoryBytes]: the page cache (fixed at
-// the start) plus the sort buffers, the token dictionary and the count
-// aggregation, all charged to one memtrack.Budget. A build that cannot fit
+// the start) plus the sort buffers, the token dictionary, the grouping of the
+// nodes and the count aggregation, all charged to one memtrack.Budget. A build that cannot fit
 // fails with an error wrapping [ErrBuildBudget] (D11a/D14a): the page cache's
 // bookkeeping and the fixed reservations of the sorts, the count aggregation
 // and the node adjacency buffer are checked together before step 1 reads any
 // input; only the token dictionary and the page table, which grow with the
-// input, can exhaust the budget later. Scratch files
+// input, can exhaust the budget later. The grouping takes at most a quarter of
+// what the fixed reservations leave, about 1.3 bytes for each node; the nodes
+// for which it does not suffice keep the order of the stream. Scratch files
 // (sort runs, the node spool) live under the target directory and are removed
 // on success and on failure. ctx is honoured between records, rounds and
 // steps.
@@ -185,14 +192,16 @@ type Node struct {
 	// Key is the node's encoded user key (the store codec's bytes, 1 to
 	// record.MaxUserKeyBytes); nil when the node has none.
 	Key []byte
-	// Labels are the label names (duplicates are ignored).
+	// Labels are the label names (duplicates are ignored). The first one
+	// decides which nodes Build stores together.
 	Labels []string
 	// Props are the properties; keys must be distinct.
 	Props []Property
 	// ID is the node id when BuildOptions.PreserveIDs is set: strictly
 	// ascending across the stream, from pagefile.FirstID (id 0 is reserved,
-	// format §5.4) to record.MaxNodeID. Ignored otherwise (ids are assigned
-	// 1, 2, 3, … in stream order).
+	// format §5.4) to record.MaxNodeID. Ignored otherwise: Build then chooses
+	// the ids, neighbouring ones for the nodes of a frequent first label. Look a
+	// node up by its key to learn its id.
 	ID uint64
 }
 
@@ -214,9 +223,9 @@ type Rel struct {
 	// record.MaxRelID. Ignored otherwise (ids are assigned 1, 2, 3, … in
 	// stream order).
 	ID uint64
-	// Src and Dst are the node ids of the endpoints (the ids Build assigns,
-	// from 1, or preserves); equal for a self-loop. Id 0 names no node and is
-	// refused.
+	// Src and Dst name the endpoints: the position of the node in the node
+	// stream, from 1, or its preserved id when BuildOptions.PreserveIDs is set;
+	// equal for a self-loop. 0 names no node and is refused.
 	Src, Dst uint64
 }
 
@@ -357,8 +366,8 @@ type BuildOptions struct {
 	// StatsSampleNodes is the size of the statistics sample; 0 selects
 	// DefaultStatsSampleNodes.
 	StatsSampleNodes int
-	// PreserveIDs keeps Node.ID and Rel.ID (migration, D5b, D6b) instead of
-	// assigning ids in stream order. A gap in the ids costs disk space: one page of 16 KiB
+	// PreserveIDs keeps Node.ID and Rel.ID (D5b, D6b) instead of assigning ids,
+	// and with them the order of the nodes on the pages. A gap in the ids costs disk space: one page of 16 KiB
 	// for every 127 node ids or 255 relationship ids, used or not.
 	PreserveIDs bool
 	// FS is the filesystem of the target directory, the data files and the
@@ -380,7 +389,8 @@ type BuildOptions struct {
 type BuildStats struct {
 	// Nodes and Rels are the records written.
 	Nodes, Rels uint64
-	// NodeHighWater and RelHighWater are the id high-waters (§5.2).
+	// NodeHighWater and RelHighWater are the id high-waters (§5.2). NodeHighWater
+	// can exceed Nodes+1: the ids between are free.
 	NodeHighWater, RelHighWater uint64
 	// DenseNodes is the number of nodes with a dense sub-tree.
 	DenseNodes uint64
@@ -500,10 +510,11 @@ func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 	if c.sample == 0 {
 		c.sample = DefaultStatsSampleNodes
 	}
-	// Three sorts may hold their buffers at once (adjacency, index streams,
-	// triple counts); a quarter of the shared memory stays for the
-	// dictionaries, the count aggregation and the page-cache metadata.
-	chunk := (c.memory - c.cache) * 3 / 4 / 3
+	// Two sorts hold their buffers at once (adjacency, index streams). Of the shared memory without the frame table, whose size is
+	// known, a quarter stays for the dictionaries, the count aggregation and the rest
+	// of the page-cache metadata.
+	frames := uint32(min(c.cache/pagefile.PageSize, math.MaxUint32))
+	chunk := (c.memory - c.cache - pagecache.FrameTableBytes(frames)) * 3 / 4 / 2
 	if chunk < minFanIn*readerBufBytes {
 		return nil, fmt.Errorf("%w: %d bytes outside the page cache leave sort buffers of %d bytes", ErrBuildBudget, c.memory-c.cache, chunk)
 	}

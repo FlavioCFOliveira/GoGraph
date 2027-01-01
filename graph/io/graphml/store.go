@@ -176,6 +176,8 @@ func (s *propSchema) assign(prefix, forElem string, budget *keyBudget) error {
 	return nil
 }
 
+// scanStoreSchema is the first pass of an export with properties. It reads no key and no weight,
+// but it finds a node without a key, so the export fails before its first byte.
 func scanStoreSchema(ctx context.Context, src *storeio.Source) (*storeSchema, error) {
 	sc := &storeSchema{}
 	var (
@@ -183,7 +185,7 @@ func scanStoreSchema(ctx context.Context, src *storeio.Source) (*storeSchema, er
 		labels []string
 		err    error
 	)
-	nodes := src.Nodes(ctx)
+	nodes := src.NodesWithoutKeys(ctx)
 	defer nodes.Close()
 	for nodes.Next(ctx) {
 		if props, err = nodes.Props(ctx, props); err != nil {
@@ -196,7 +198,7 @@ func scanStoreSchema(ctx context.Context, src *storeio.Source) (*storeSchema, er
 			}
 			sc.anyLabels = len(labels) > 0
 		}
-		err = src.OutRels(ctx, nodes.ID(), func(r *storeio.Rel) error {
+		err = src.OutRelTypes(ctx, nodes.ID(), func(r *storeio.Rel) error {
 			sc.anyTypes = sc.anyTypes || r.Type != ""
 			var err error
 			if props, err = r.Props(ctx, props); err == nil {

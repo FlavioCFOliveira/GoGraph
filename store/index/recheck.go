@@ -5,8 +5,13 @@ import (
 	"encoding/binary"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
+
+// labelsVia is [record.Visibility.NodeLabels] through the ring of a scan, nil for none.
+var labelsVia = readseam.Func[func(context.Context, *record.Visibility, *pagecache.Ring, uint64, mvcc.Snapshot, *record.VisBuffer) (record.NodeLabels, bool, error)](readseam.NodeLabelsVia)
 
 // The D9a recheck: an index entry is a candidate; a reader keeps it only when
 // the version of its entity visible at the reader's snapshot still justifies
@@ -28,11 +33,17 @@ type lookup struct {
 	props []byte
 	val   []byte
 	enc   []byte
+	// node is the version that value read last when it was a node's, in vb, else nil.
+	node *record.NodeBody
+	// ring, when not nil, is what the pages of nodes are faulted through: that of a large
+	// scan of a label.
+	ring *pagecache.Ring
 }
 
 // trim drops scratch buffers that grew past maxRetainedBytes, so a pooled
-// lookup does not pin the memory of one huge value.
+// lookup does not pin the memory of one huge value, and forgets the node it read.
 func (l *lookup) trim() {
+	l.node, l.ring = nil, nil
 	for _, b := range []*[]byte{&l.chain, &l.props, &l.val, &l.enc} {
 		if cap(*b) > maxRetainedBytes {
 			*b = nil
@@ -112,18 +123,11 @@ func propEnc(ctx context.Context, chains *record.ChainStore, block []byte, owner
 	return true, nil
 }
 
-// visibleNode returns the body of the version of node id visible to s, or
-// false when the node does not exist at s.
-func (l *lookup) visibleNode(ctx context.Context, x *Indexes, id uint64, s mvcc.Snapshot) (record.NodeBody, bool, error) {
-	view, ok, err := x.vis.Node(ctx, id, s, &l.vb)
-	if err != nil || !ok {
-		return record.NodeBody{}, false, err
-	}
-	body, err := view.Parse(x.nodes.EntryBytes())
-	if err != nil {
-		return record.NodeBody{}, false, err
-	}
-	return body, true, nil
+// visibleNode returns the labels and properties of the version of node id visible to s
+// ([record.Visibility.NodePropsVia]: the relationships are not read), or
+// false when the node does not exist at s. The version lies in l.vb, until its next use.
+func (l *lookup) visibleNode(ctx context.Context, x *Indexes, id uint64, s mvcc.Snapshot) (*record.NodeBody, bool, error) {
+	return x.vis.NodePropsVia(ctx, l.ring, id, s, &l.vb)
 }
 
 // hasToken reports whether the version of entity id of kind e visible to s
@@ -139,7 +143,7 @@ func (l *lookup) hasToken(ctx context.Context, x *Indexes, e Entity, id uint64, 
 		}
 		return typ == token, nil
 	}
-	labels, ok, err := x.vis.NodeLabels(ctx, id, s, &l.vb)
+	labels, ok, err := labelsVia(ctx, x.vis, l.ring, id, s, &l.vb)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -162,7 +166,7 @@ func (l *lookup) hasTokens(ctx context.Context, x *Indexes, e Entity, id uint64,
 		}
 		return true, nil
 	}
-	labels, ok, err := x.vis.NodeLabels(ctx, id, s, &l.vb)
+	labels, ok, err := labelsVia(ctx, x.vis, l.ring, id, s, &l.vb)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -179,6 +183,7 @@ func (l *lookup) hasTokens(ctx context.Context, x *Indexes, e Entity, id uint64,
 // the version of entity id visible to s, and reports whether that version
 // exists, carries def's token and holds the property.
 func (l *lookup) value(ctx context.Context, x *Indexes, def *PropDef, id uint64, s mvcc.Snapshot) (bool, error) {
+	l.node = nil
 	if def.Entity == EntityRel {
 		rec, ok, err := x.vis.Rel(ctx, id, s, &l.vb)
 		if err != nil || !ok || rec.Slot.Type != def.Token {
@@ -199,9 +204,10 @@ func (l *lookup) value(ctx context.Context, x *Indexes, def *PropDef, id uint64,
 	if err != nil || !has {
 		return false, err
 	}
-	block, err := nodePropBlock(ctx, x.chains, &body, id, &l.props)
+	block, err := nodePropBlock(ctx, x.chains, body, id, &l.props)
 	if err != nil {
 		return false, err
 	}
+	l.node = body
 	return propEnc(ctx, x.chains, block, id, def.PropKey, &l.val, &l.enc)
 }

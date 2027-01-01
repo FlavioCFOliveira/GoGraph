@@ -25,7 +25,8 @@ import (
 // §13.3; decisions D5b, D21, D23 and the user decisions of 2026-12-11). It is
 // the paged engine's successor of graph.Mapper for stored graphs: a user key
 // of generic type N, encoded with its codec.Codec[N], maps to a dense node id
-// from the node id allocator, and the node id maps back to the key.
+// from the node id allocator, and the node id maps back to the key. A node need
+// not have a stored key; see derivedkeys.go for what names it then.
 //
 //   - ID_BY_KEY (tree 5): key = 0x00 ‖ the encoded user key when its entry
 //     fits (len ≤ [MaxUserKeyShortBytes]), else the D21 form
@@ -157,10 +158,23 @@ const (
 	// in the same transaction, so node purge of the delete finds a newer head
 	// and does not release the id.
 	InternRevived
+	// InternDeferred: the key must be written, and the transaction has no undo handle yet
+	// and could not get one without waiting ([UserKeyStarter]). Nothing was written. The
+	// caller gets the handle, holding nothing, and calls Intern again.
+	InternDeferred
 )
 
-// UserKeyStoreConfig configures [NewUserKeyStore]. Every field but Stripes and
-// Next is required.
+// UserKeyStarter gives a transaction its undo handle when [UserKeyStore.Intern] finds that it
+// must write, so that a transaction that only finds its keys takes none (rmp #4223).
+type UserKeyStarter interface {
+	// StartWrite sets Tx, Chain and Hint of the transaction's [UserKeyWrite], or returns
+	// false, with nothing set, when it would have to wait for another transaction or for
+	// purge: the caller holds the stripe of the key, which those may wait for.
+	StartWrite(ctx context.Context) (bool, error)
+}
+
+// UserKeyStoreConfig configures [NewUserKeyStore]. Every field but Nodes, Stripes
+// and Next is required.
 //
 // A UserKeyStoreConfig is a plain value; NewUserKeyStore keeps the pointers,
 // not the struct.
@@ -174,6 +188,9 @@ type UserKeyStoreConfig struct {
 	Visibility *Visibility
 	// IDs allocates node ids (kind pagefile.IDNode).
 	IDs *pagefile.IDAllocator
+	// Nodes are the node records, from which [UserKeys] derives the string key of a
+	// node without a stored one (derivedkeys.go). Without them such a node has no key.
+	Nodes *NodeStore
 	// PropsAlloc is the props.bin page allocator Chains allocates from; purge
 	// frees KEY_BY_ID chain pages through it.
 	PropsAlloc *pagefile.Allocator
@@ -199,8 +216,11 @@ type UserKeyStoreConfig struct {
 // concurrent use.
 type UserKeyWrite struct {
 	// Tx is the transaction's undo handle; the write's undo records are
-	// appended to its stream and its stream allocates new node ids.
+	// appended to its stream and its stream allocates new node ids. It may be nil for
+	// [UserKeyStore.Intern] alone, with a Starter.
 	Tx *undo.Tx
+	// Starter sets Tx once Intern has to write. It is not used while Tx is set.
+	Starter UserKeyStarter
 	// Claims is the transaction's write-claim state; it rules on the heads
 	// the write replaces or builds on.
 	Claims *mvcc.Claimant
@@ -245,6 +265,7 @@ type UserKeyStore struct {
 	chains  *ChainStore
 	vis     *Visibility
 	ids     *pagefile.IDAllocator
+	nodes   *NodeStore // nil: no derived keys
 	props   *pagefile.Allocator
 	next    undo.RecordPurger
 	stripes []chan struct{}
@@ -283,6 +304,7 @@ type ukScratch struct {
 	log     pagecache.LogBuffer
 	main    []byte
 	credits wal.Credits
+	intern  internEdit
 }
 
 // NewUserKeyStore returns the user-key store over cfg. It opens (creating them
@@ -324,6 +346,7 @@ func NewUserKeyStore(ctx context.Context, cfg *UserKeyStoreConfig) (*UserKeyStor
 		chains:  cfg.Chains,
 		vis:     cfg.Visibility,
 		ids:     cfg.IDs,
+		nodes:   cfg.Nodes,
 		props:   cfg.PropsAlloc,
 		next:    cfg.Next,
 		stripes: make([]chan struct{}, n),
@@ -594,8 +617,8 @@ func decodeKeyByIDValue(v []byte, flags btree.EntryFlags) (keyByIDEntry, error) 
 	return keyByIDEntry{}, corrupt("KEY_BY_ID entry carries unknown entry flags")
 }
 
-// KeyOf appends the encoded user key of node id to dst and returns it with
-// true, or dst unchanged and false when id has no key (a node purge is
+// KeyOf appends the encoded stored key of node id to dst and returns it with
+// true, or dst unchanged and false when id has none (a node purge is
 // removing counts as none). The caller asks only for ids its snapshot sees:
 // KEY_BY_ID is unversioned and holds the key of every node record not yet
 // purged. It takes no lock.
@@ -609,6 +632,12 @@ func (s *UserKeyStore) KeyOf(ctx context.Context, id uint64, dst []byte) ([]byte
 	if err != nil {
 		return dst, false, err
 	}
+	return s.entryKey(ctx, &e, id, dst)
+}
+
+// entryKey appends the key that e, the KEY_BY_ID entry of id, holds to dst, as
+// [UserKeyStore.KeyOf] does.
+func (s *UserKeyStore) entryKey(ctx context.Context, e *keyByIDEntry, id uint64, dst []byte) ([]byte, bool, error) {
 	switch e.form {
 	case keyByIDInline:
 		return append(dst, e.inline...), true, nil
@@ -832,7 +861,12 @@ func (s *UserKeyStore) visibleID(ctx context.Context, h Header, id uint64, tkey 
 //   - [InternCreated]: the key has no entry — never interned, its only
 //     creation rolled back (unborn), or its delete purged — and maps to a
 //     newly allocated id. An id allocated by an Intern that fails is leaked,
-//     never handed out twice.
+//     never handed out twice;
+//   - [InternDeferred]: the key must be written, and w has no undo handle and could
+//     not get one at once.
+//
+// A key that maps to a node the writer sees needs no undo handle: the claim on its entry is
+// ruled on all the same, against the transaction's snapshot.
 //
 // The caller then writes the node record as the outcome requires (see the
 // outcome constants), in the same transaction.
@@ -841,6 +875,10 @@ func (s *UserKeyStore) visibleID(ctx context.Context, h Header, id uint64, tkey 
 // after the transaction's snapshot is a conflict: the transaction is doomed
 // through w.Claims and the [*mvcc.Conflict] is returned (the engine waits it
 // out per [mvcc.CommitStatus.MayWait] and retries).
+//
+// A short key is looked up and, when it is new, inserted in one descent of
+// ID_BY_KEY ([btree.Tree.Edit], rmp #4224). A long key takes one more: every entry
+// that shares its prefix has to be compared first.
 //
 // A creation is two WRITE records: the ID_BY_KEY entry with its UPDATE undo
 // record, then the KEY_BY_ID entry with its IDXINS undo record (a long key's
@@ -853,7 +891,7 @@ func (s *UserKeyStore) visibleID(ctx context.Context, h Header, id uint64, tkey 
 // corruption (ErrUserKeyCollision included), the store's fail-stop error and
 // ctx's error.
 func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) (uint64, InternOutcome, error) {
-	if err := checkWrite(w); err != nil {
+	if err := checkIntern(w); err != nil {
 		return 0, 0, err
 	}
 	if err := checkUserKey(enc); err != nil {
@@ -872,35 +910,43 @@ func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) 
 	}
 	defer func() { <-st }()
 
-	if err := s.entries(ctx, enc, sc); err != nil {
-		return 0, 0, err
-	}
-	txid := w.Tx.TxID()
 	var cur *userKeyEntry
-	for i := range sc.cands {
-		e := &sc.cands[i]
-		if e.unver && e.hdr.Stamp == txid {
-			return 0, 0, ErrIncompleteIntern
-		}
-		if err := w.Claims.Check(mvcc.StoreNodeExistence, e.hdr.Stamp); err != nil {
-			return 0, 0, err
-		}
-		switch {
-		case e.unver:
-			return 0, 0, corrupt("unverified ID_BY_KEY entry passed a write claim")
-		case cur != nil:
-			return 0, 0, corrupt("two ID_BY_KEY entries for one key")
-		}
-		cur = e
-	}
 	var eflags btree.EntryFlags
 	if long {
 		eflags = btree.FlagOversize
-	}
-	if cur != nil {
-		if !cur.hdr.Has(FlagDeleted) {
-			return cur.id, InternExisting, nil
+		var err error
+		if cur, err = s.longEntry(ctx, w, enc, sc); err != nil {
+			return 0, 0, err
 		}
+	} else {
+		ed := &sc.intern
+		*ed = internEdit{s: s, w: w, sc: sc}
+		defer ed.end()
+		created, err := s.byKey.Edit(ctx, sc.tkey, sc.val[:0], ed)
+		ed.end()
+		if err != nil {
+			return 0, 0, err
+		}
+		if created {
+			if err := s.insertKeyByID(ctx, w, ed.cur.id, enc, sc); err != nil {
+				return 0, 0, err
+			}
+			s.created.Add(1)
+			return ed.cur.id, InternCreated, nil
+		}
+		if ed.deferred {
+			return 0, InternDeferred, nil
+		}
+		cur = &ed.cur
+	}
+	if cur != nil && !cur.hdr.Has(FlagDeleted) {
+		return cur.id, InternExisting, nil
+	}
+	if started, err := w.start(ctx); err != nil || !started {
+		return 0, InternDeferred, err
+	}
+	txid := w.Tx.TxID()
+	if cur != nil {
 		// Revival: a new version of the same entry maps the key to the same
 		// id; KEY_BY_ID(id) still holds the key (purge has not started while
 		// the entry exists). entries verified it for a long key.
@@ -927,13 +973,12 @@ func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) 
 		return cur.id, InternRevived, nil
 	}
 
+	// A new long key: its tree key holds the id.
 	id, err := s.ids.Allocate(ctx, w.Tx.Stream())
 	if err != nil {
 		return 0, 0, err
 	}
-	if long {
-		sc.tkey = binary.BigEndian.AppendUint64(sc.tkey, id)
-	}
+	sc.tkey = binary.BigEndian.AppendUint64(sc.tkey, id)
 	u := undo.Update{Key: sc.tkey, TargetKind: undo.TargetUserKey, CID: w.CID, Flags: undo.FlagInserted}
 	hdr := Header{Stamp: txid, CID: w.CID, Flags: FlagInUse | FlagInserted}
 	if err := s.writeEntry(ctx, w, &u, hdr, id, eflags, true); err != nil {
@@ -944,6 +989,134 @@ func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) 
 	}
 	s.created.Add(1)
 	return id, InternCreated, nil
+}
+
+// checkIntern is [checkWrite] for [UserKeyStore.Intern], which takes a w without an undo handle when
+// it has a Starter.
+func checkIntern(w *UserKeyWrite) error {
+	if w != nil && w.Tx == nil && w.Starter != nil && w.Claims != nil {
+		return nil
+	}
+	return checkWrite(w)
+}
+
+// start gives w its undo handle through w.Starter, unless it has one. It reports false when that
+// would have to wait. The caller may hold the stripe of a key, but no latch.
+func (w *UserKeyWrite) start(ctx context.Context) (bool, error) {
+	if w.Tx != nil {
+		return true, nil
+	}
+	return w.Starter.StartWrite(ctx)
+}
+
+// longEntry returns the entry of the long key enc, whose tree key prefix is in sc.tkey, after the
+// claim of w has ruled on it, or nil when the key has none.
+func (s *UserKeyStore) longEntry(ctx context.Context, w *UserKeyWrite, enc []byte, sc *ukScratch) (*userKeyEntry, error) {
+	if err := s.entries(ctx, enc, sc); err != nil {
+		return nil, err
+	}
+	txid := uint64(0) // no entry carries it: a stamp of 0 is no writer's
+	if w.Tx != nil {
+		txid = w.Tx.TxID()
+	}
+	var cur *userKeyEntry
+	for i := range sc.cands {
+		e := &sc.cands[i]
+		if e.unver && e.hdr.Stamp == txid {
+			return nil, ErrIncompleteIntern
+		}
+		if err := w.Claims.Check(mvcc.StoreNodeExistence, e.hdr.Stamp); err != nil {
+			return nil, err
+		}
+		switch {
+		case e.unver:
+			return nil, corrupt("unverified ID_BY_KEY entry passed a write claim")
+		case cur != nil:
+			return nil, corrupt("two ID_BY_KEY entries for one key")
+		}
+		cur = e
+	}
+	return cur, nil
+}
+
+// internEdit is the [btree.EntryEditor] of [UserKeyStore.Intern] for a short key. It rules on the
+// entry the key has, or makes the entry of a new one: it allocates the id, and takes the undo
+// reservation and the WAL credits of the record, only when there is none. It lives in the scratch of
+// the call, whose goroutine holds the stripe of the key.
+type internEdit struct {
+	ukWriteLog
+	s  *UserKeyStore
+	w  *UserKeyWrite
+	sc *ukScratch
+	// cur is the entry found, or, when created is set, the one made.
+	cur     userKeyEntry
+	created bool
+	// deferred says that the key is new and the transaction could not become a writer at once.
+	deferred bool
+	undo     undo.Update
+	taken    wal.Credits
+	value    [userKeyValueBytes]byte
+}
+
+// EditEntry implements [btree.EntryEditor].
+func (e *internEdit) EditEntry(ctx context.Context, value []byte, flags btree.EntryFlags, found bool) ([]byte, btree.EntryFlags, bool, error) {
+	e.sc.val = value[:0]
+	if !found {
+		if !e.created {
+			started, err := e.w.start(ctx)
+			if err != nil || !started {
+				e.deferred = err == nil
+				return nil, 0, false, err
+			}
+			if err := e.create(ctx); err != nil {
+				return nil, 0, false, err
+			}
+		}
+		return e.value[:], 0, true, nil
+	}
+	if e.created { // an earlier run saw that the key had no entry
+		return nil, 0, false, corrupt("ID_BY_KEY entry changed under its key stripe")
+	}
+	if err := checkEntryForm(flags, false); err != nil {
+		return nil, 0, false, err
+	}
+	h, id, err := decodeUserKeyValue(value)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	e.cur = userKeyEntry{hdr: h, id: id}
+	return nil, 0, false, e.w.Claims.Check(mvcc.StoreNodeExistence, h.Stamp)
+}
+
+// create makes the entry of a new key. The credits come last: the allocator takes some of its own.
+func (e *internEdit) create(ctx context.Context) error {
+	tx := e.w.Tx
+	id, err := e.s.ids.Allocate(ctx, tx.Stream())
+	if err != nil {
+		return err
+	}
+	if err := tx.Reserve(ctx, undo.UpdateBytes(len(e.sc.tkey), 0)); err != nil {
+		return err
+	}
+	if err := e.s.env.wal.AcquireCredits(ctx, &e.taken, sysRecordCredits); err != nil {
+		return err
+	}
+	e.undo = undo.Update{Key: e.sc.tkey, TargetKind: undo.TargetUserKey, CID: e.w.CID, Flags: undo.FlagInserted}
+	hdr := Header{Stamp: tx.TxID(), CID: e.w.CID, Flags: FlagInUse | FlagInserted}
+	e.ukWriteLog = ukWriteLog{tx: tx, credits: &e.taken, cid: e.w.CID, hdr: hdr, update: &e.undo}
+	putUserKeyValue(e.value[:], hdr, id)
+	e.cur, e.created = userKeyEntry{hdr: hdr, id: id}, true
+	return nil
+}
+
+// end cancels an undo record that was prepared and not logged, returns the credits left, and drops
+// the references of the edit, which lives on in a pool. It keeps cur and deferred. It is idempotent.
+func (e *internEdit) end() {
+	e.AbandonFill()
+	if e.s != nil {
+		e.s.env.wal.ReleaseCredits(&e.taken)
+	}
+	*e = internEdit{cur: e.cur, deferred: e.deferred}
 }
 
 // Delete writes the delete stamp of the key of node id for w's transaction
@@ -1264,7 +1437,9 @@ func (s *UserKeyStore) Restore(ctx context.Context, rec *undo.Record, lg btree.L
 
 // UserKeys is the typed view of a [UserKeyStore] for user keys of type N,
 // encoded with a [codec.Codec] (§12.1 tree 5: ID_BY_KEY keys are codec.Codec[N]
-// bytes behind the form marker).
+// bytes behind the form marker). When N is string it also gives the nodes without a
+// stored key the key derived from their record (derivedkeys.go). A store has one
+// UserKeys: all writers of its keys use the same.
 //
 // UserKeys is safe for concurrent use by any number of goroutines when its
 // codec is (the codecs of store/txn are stateless).
@@ -1272,6 +1447,7 @@ type UserKeys[N comparable] struct {
 	s     *UserKeyStore
 	codec codec.Codec[N]
 	bufs  sync.Pool
+	held  atomic.Uint32 // heldUnknown, heldNo or heldYes (derivedkeys.go)
 }
 
 // userKeyBuf is a pooled encoding buffer of a UserKeys.
@@ -1314,47 +1490,77 @@ func (u *UserKeys[N]) put(b *userKeyBuf) {
 	u.bufs.Put(b)
 }
 
-// Intern is [UserKeyStore.Intern] for key.
+// Intern is [UserKeyStore.Intern] for key. The derived key of a node that the writer sees
+// gives that node, as [InternExisting].
 func (u *UserKeys[N]) Intern(ctx context.Context, w *UserKeyWrite, key N) (uint64, InternOutcome, error) {
 	b, err := u.encode(key)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer u.put(b)
+	if d, ok := u.parseDerived(key); ok {
+		return u.internDerived(ctx, w, d, b.b)
+	}
 	return u.s.Intern(ctx, w, b.b)
 }
 
-// Resolve is [UserKeyStore.Resolve] for key.
+// Resolve is [UserKeyStore.Resolve] for key. The derived key of a node gives that node as long as
+// it exists at snap; the node that has the id afterwards has another key.
 func (u *UserKeys[N]) Resolve(ctx context.Context, key N, snap mvcc.Snapshot, vb *VisBuffer) (uint64, bool, error) {
 	b, err := u.encode(key)
 	if err != nil {
 		return 0, false, err
 	}
 	defer u.put(b)
-	return u.s.Resolve(ctx, b.b, snap, vb)
+	id, ok, err := u.s.Resolve(ctx, b.b, snap, vb)
+	if ok || err != nil {
+		return id, ok, err
+	}
+	if d, own := u.parseDerived(key); own {
+		if ok, err = u.s.resolveDerived(ctx, d, snap, vb); ok {
+			return d.ID, true, nil
+		}
+	}
+	return 0, false, err
 }
 
-// KeyOf returns the user key of node id and true, or false when id has no
-// key (see [UserKeyStore.KeyOf]). Bytes the codec does not consume are
-// corruption.
+// KeyOf returns the key of node id and true, or false when id has none: the stored key
+// (see [UserKeyStore.KeyOf]), else, when N is string, the derived one. The caller asks only
+// for ids its snapshot sees. Bytes the codec does not consume are corruption.
 func (u *UserKeys[N]) KeyOf(ctx context.Context, id uint64) (N, bool, error) {
 	var zero N
+	if id > MaxNodeID {
+		return zero, false, nil
+	}
+	sc := u.s.scratch()
+	defer u.s.bufs.Put(sc)
+	e, err := u.s.readKeyByID(ctx, id, sc)
+	if err != nil {
+		return zero, false, err
+	}
+	return u.keyFrom(ctx, &e, id)
+}
+
+// keyFrom returns the key of node id, whose KEY_BY_ID entry is e.
+func (u *UserKeys[N]) keyFrom(ctx context.Context, e *keyByIDEntry, id uint64) (N, bool, error) {
+	var zero N
+	switch e.form {
+	case keyByIDAbsent:
+		return u.derive(ctx, id)
+	case keyByIDInline:
+		key, err := u.decode(e.inline)
+		return key, err == nil, err
+	}
 	b, ok := u.bufs.Get().(*userKeyBuf)
 	if !ok {
 		b = new(userKeyBuf)
 	}
 	defer u.put(b)
-	enc, found, err := u.s.KeyOf(ctx, id, b.b[:0])
+	enc, found, err := u.s.entryKey(ctx, e, id, b.b[:0])
 	b.b = enc[:0]
 	if err != nil || !found {
 		return zero, false, err
 	}
-	key, rest, err := u.codec.Decode(enc)
-	if err != nil {
-		return zero, false, fmt.Errorf("%w: KEY_BY_ID key does not decode: %w", ErrCorrupt, err)
-	}
-	if len(rest) != 0 {
-		return zero, false, corrupt("KEY_BY_ID key has bytes after the codec's value")
-	}
-	return key, true, nil
+	key, err := u.decode(enc)
+	return key, err == nil, err
 }

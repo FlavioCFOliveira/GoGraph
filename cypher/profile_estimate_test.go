@@ -590,14 +590,14 @@ func TestProfileEstimate_EveryEstimatedNodeShapeReachesThePhysicalPlan(t *testin
 		},
 		{
 			name: "Expand", query: "MATCH (n:Person)-[:KNOWS]->(m) RETURN n, m",
-			operator: "Expand", want: "3",
-			why: "the exact count-store degree D(Person, KNOWS, Out) — the rows the " +
+			operator: "Expand", want: "~3",
+			why: "the degree D(Person, KNOWS, Out) of a sample — the rows the " +
 				"expansion emits when driven by every Person",
 		},
 		{
 			name: "ExpandZero", query: "MATCH (n:Person)-[:FOLLOWS]->(m) RETURN n, m",
 			operator: "Expand", want: "0",
-			why: "a degree cell of zero is a REAL estimate and renders \"0\"; rendering " +
+			why: "a degree of zero is a REAL estimate and renders \"0\"; rendering " +
 				"it as \"-\" would hide the planner's prediction that nothing matches",
 		},
 	} {

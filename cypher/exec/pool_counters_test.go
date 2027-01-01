@@ -57,8 +57,12 @@ func TestPoolCounters_Emitted(t *testing.T) {
 	recordPoolCounters(t, []string{
 		"cypher.pool.node_id_chunk",
 		"cypher.pool.transpose_cursor",
+		"cypher.pool.path_arena",
 	}, func() {
 		releaseChunk(newNodeIDChunk(DefaultChunkCapacity))
 		releaseTransposeCursor(acquireTransposeCursor(8))
+		var s pagedPathSearch
+		s.takeArena()
+		s.putArena()
 	})
 }

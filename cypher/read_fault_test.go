@@ -26,6 +26,7 @@ import (
 
 // readFaultFS fails one page read, the one that brings left below zero, and with all set every
 // read after it. With all set, the reads of the store itself ([readOfTheStore]) neither fail nor count.
+// For the reads ahead see [readAhead].
 type readFaultFS struct {
 	pagefile.FS
 	left  *atomic.Int64 // reads until the failing one; negative: none fails
@@ -63,6 +64,12 @@ func (f *readFaultFile) ReadAt(p []byte, off int64) (int, error) {
 	if f.fs.all.Load() && readOfTheStore() {
 		return f.File.ReadAt(p, off)
 	}
+	if readAhead() {
+		if f.fs.all.Load() && f.fs.hits.Load() > 0 {
+			return 0, &fs.PathError{Op: "read", Path: "page", Err: syscall.EIO}
+		}
+		return f.File.ReadAt(p, off)
+	}
 	if f.fs.left.Load() >= 0 && f.fs.left.Add(-1) == -1 || f.fs.all.Load() && f.fs.hits.Load() > 0 {
 		f.fs.hits.Add(1)
 		f.fs.who.mu.Lock()
@@ -76,12 +83,19 @@ func (f *readFaultFile) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // readOfTheStore reports whether the read that calls it is made for the store and not for a
-// statement: by the purger, by the pool that ends the rollback of an earlier statement, or for a
-// block of synthetic keys, which a statement goes on without.
+// statement: by the purger, or by the pool that ends the rollback of an earlier statement.
 func readOfTheStore() bool {
 	return slices.ContainsFunc(readers(), func(f string) bool {
-		return strings.HasSuffix(f, "/undo.(*Purger).run") || strings.HasSuffix(f, "/undo.(*RollbackPool).work") ||
-			strings.HasSuffix(f, ").NextSynthKeyValue")
+		return strings.HasSuffix(f, "/undo.(*Purger).run") || strings.HasSuffix(f, "/undo.(*RollbackPool).work")
+	})
+}
+
+// readAhead reports whether the read that calls it is one of the prefetcher, or one of neighbouring pages
+// (store/pagecache, run.go): a statement may end without the page, and reads it again itself when it needs it. Such a read is never the one that
+// begins the failures. While all reads fail it fails too, and is not counted.
+func readAhead() bool {
+	return slices.ContainsFunc(readers(), func(f string) bool {
+		return strings.HasSuffix(f, "/pagecache.(*Prefetcher).loop") || strings.HasSuffix(f, "/pagecache.readRun")
 	})
 }
 

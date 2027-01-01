@@ -689,13 +689,14 @@ func TestPagedCrashPurge(t *testing.T) {
 		after                 int
 	}{
 		// Countdowns measured with the crashpoint disarmed (60 groups): the 60
-		// creating transactions log no purge action and one ADVANCE each; the
-		// second phase logs 660 (deletes) or 300 (rolled-back inserts) actions
-		// and 60 ADVANCEs. Each countdown lands in the second phase.
+		// creating transactions log no purge action, and one ADVANCE for all of a
+		// pass at most (rmp #4221); the second phase logs 660 (deletes) or 300
+		// (rolled-back inserts) actions and 60 ADVANCEs. Each countdown lands in the
+		// second phase.
 		{name: "deletes-record-purged", workload: "paged-purge", point: undo.CrashpointRecordPurged, after: 20},
-		{name: "deletes-advance-logged", workload: "paged-purge", point: undo.CrashpointAdvanceLogged, after: 75},
+		{name: "deletes-advance-logged", workload: "paged-purge", point: undo.CrashpointAdvanceLogged, after: 30},
 		{name: "aborts-record-purged", workload: "paged-abort", point: undo.CrashpointRecordPurged, after: 20},
-		{name: "aborts-advance-logged", workload: "paged-abort", point: undo.CrashpointAdvanceLogged, after: 75},
+		{name: "aborts-advance-logged", workload: "paged-abort", point: undo.CrashpointAdvanceLogged, after: 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

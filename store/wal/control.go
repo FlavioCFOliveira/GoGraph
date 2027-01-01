@@ -192,8 +192,8 @@ type Control struct {
 	Lineage uint64
 	// CheckpointSeq numbers the checkpoints: 1 at creation, one more for each.
 	CheckpointSeq uint64
-	// Incompat holds the feature flags a build must know to open the store. None is
-	// defined.
+	// Incompat holds the feature flags a build must know to open the store
+	// (storage format §3.4).
 	Incompat uint64
 	// DurableFloor is the end of the CHECKPOINT record of the last checkpoint: the
 	// log was durable up to it before this file was written.
@@ -247,8 +247,14 @@ const (
 	c4CRC           = 252
 )
 
+// featureNoPairCounts is the [Control.Incompat] bit of a store whose counters by label pair,
+// kinds 4 and 5 of the count store, are stale (storage format §12.7). A build that does not
+// know it still reads them. Every control file that this build writes has it, and the open of
+// a store without it publishes one before the first commit.
+const featureNoPairCounts uint64 = 1 << 0
+
 // knownIncompat is the set of the [Control.Incompat] bits this build reads.
-const knownIncompat uint64 = 0
+const knownIncompat = featureNoPairCounts
 
 // encodeControl returns the bytes of the control file c.
 func encodeControl(c Control) []byte { //nolint:gocritic // hugeParam: once per checkpoint

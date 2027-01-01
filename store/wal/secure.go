@@ -37,7 +37,9 @@ import (
 //
 // The first three are true whether or not they are durable themselves: the statement is about
 // the bytes before them. They speak of the files they were written for. In a copy of a store they
-// say nothing, so there the whole last segment is written again ([Options.Copied]).
+// say nothing, so there the whole last segment is written again ([Options.Copied]). Of its frames below
+// the redo point only those are checked that every open checks (redostart.go): damage of another one is no
+// reason to refuse a copy, as it is none to refuse the original.
 //
 // What is left is at most one segment, and usually the records of the last group commit. After a
 // clean close it is nothing: the control file names the end.
@@ -129,7 +131,9 @@ func (w *Writer) secureEnd(log *Log, all, cut bool) (bool, error) {
 	if err := f.Close(); err != nil {
 		return false, fmt.Errorf("wal: close segment %d: %w", seg.no, err)
 	}
-	metrics.IncCounter("store.wal.Open.rewrittenBytes", uint64(len(again)))
+	if len(again) > 0 { // a cut alone, of the zeros of a log that was in use, writes nothing again
+		metrics.IncCounter("store.wal.Open.rewrittenBytes", uint64(len(again)))
+	}
 	return true, nil
 }
 
@@ -152,7 +156,9 @@ func rewrite(f WALFile, b []byte, off, end int64, cut bool) error {
 }
 
 // readAgain returns the bytes of segment i from offset off, position from, to the end of the log,
-// and checks every frame in them.
+// and checks every frame in them, but below the redo point, when the scan began there, only what the scan
+// has checked: the first frame of the segment and the header of the frame before the redo point. A hole in
+// one of these would make the next open refuse the log.
 func (l *Log) readAgain(i int, off, from int64) ([]byte, error) {
 	rc, br, err := l.openSegmentAt(i, off)
 	if err != nil {
@@ -166,9 +172,22 @@ func (l *Log) readAgain(i int, off, from int64) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("wal: read segment %d: %w", l.list.segs[i].no, err)
 	}
-	r := bufio.NewReader(bytes.NewReader(b))
-	for pos := from; pos < l.end; {
-		f, err := decodeFrame(r, l.fam)
+	start := from
+	if from < l.skippedTo { // then from is the first frame of the segment
+		start = l.skippedTo
+		first, err := decodeFrame(bytes.NewReader(b), l.fam, nil)
+		if err != nil || int64(first.Pos) != from || first.StoreID != l.ctl.StoreID { //nolint:gosec // G115: positions are bounded by int64 file arithmetic
+			return nil, fmt.Errorf("%w: the first frame of the segment, at position %d: %v", errEndChanged, from, err) //nolint:errorlint // err may be nil, which %w prints as %!w(<nil>); errEndChanged is the cause
+		}
+		prev, err := parsePagedHeader(b[l.skippedPrev-from:])
+		if err != nil || !l.endsAt(&prev, l.skippedPrev, start) {
+			return nil, fmt.Errorf("%w: the frame before the redo point, at position %d: %v", errEndChanged, l.skippedPrev, err) //nolint:errorlint // err may be nil, which %w prints as %!w(<nil>); errEndChanged is the cause
+		}
+	}
+	r := bufio.NewReader(bytes.NewReader(b[start-from:]))
+	var buf frameBuf
+	for pos := start; pos < l.end; {
+		f, err := decodeFrame(r, l.fam, &buf)
 		if err != nil {
 			return nil, fmt.Errorf("%w: position %d: %w", errEndChanged, pos, err)
 		}

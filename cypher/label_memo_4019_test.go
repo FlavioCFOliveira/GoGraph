@@ -28,7 +28,7 @@ func TestFarLabelsOfManyRelationships_4019(t *testing.T) {
 	// Without the push the labels are tested by a filter above the expansion.
 	plain := NewEngineWithOptions(g, EngineOptions{DisableExpandLabelPush: true})
 	t.Cleanup(func() { _ = plain.Close() })
-	const nodes, rels = 400, 6000 // more than labelMemoAfter tests
+	const nodes, rels = 400, 6000 // each node is tested many times
 	rows4019(t, eng, "CREATE INDEX FOR (n:N) ON (n.i) OPTIONS {indexType: 'btree'}", nil)
 	rows4019(t, eng, fmt.Sprintf("UNWIND range(0, %d) AS i CREATE (:N {i: i})", nodes-1), nil)
 	rows4019(t, eng, "MATCH (n:N) WHERE n.i % 3 = 0 SET n:X", nil)
@@ -108,7 +108,7 @@ func TestFarLabelsOfManyRelationships_4019(t *testing.T) {
 		fewest = min(fewest, after.Hits+after.Faults-before.Hits-before.Faults)
 	}
 	env.Logf("%d pages for %d relationships", fewest, rels)
-	if fewest > 2*labelMemoAfter+10*nodes {
+	if fewest > 2*4096+10*nodes {
 		t.Errorf("%d pages for %d relationships between %d nodes", fewest, rels, nodes)
 	}
 }
@@ -137,10 +137,10 @@ func TestLabelMemoConcurrent_4019(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if m.tests <= labelMemoAfter || len(m.chunks) == 0 {
+	if m.more == nil || m.more.used == 0 {
 		t.Error("the memo remembered nothing")
 	}
-	if m.holds(labelMemoMaxID+1) || len(m.chunks) > labelMemoMaxID/labelMemoChunkIDs {
+	if m.holds(labelMemoMaxID+1) || len(m.more.chunks) > labelMemoMaxID/labelMemoChunkIDs {
 		t.Error("an id above the bound")
 	}
 }

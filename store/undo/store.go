@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
@@ -85,22 +86,28 @@ type ActiveTxTable interface {
 	ClearLocked(txid uint64)
 }
 
-// stream is the RAM state of one undo stream. owner is the only shared field;
-// the others are read and written only by the transaction that holds the
+// stream is the RAM state of one undo stream. Its owner and its notes are shared;
+// the other fields are read and written only by the transaction that holds the
 // stream, and the owner CAS orders successive holders (happens-before).
 type stream struct {
 	owner     atomic.Uint64 // txid holding the stream; 0 = free
 	tailPage  uint64        // 0 = the stream has no page yet
 	tailSeq   uint64
 	lastTxHdr Ptr // newest TXHDR of the stream; 0 = none
-	// gen counts TXHDR state changes (COMMIT, END) of the stream; purge
-	// re-reads a stream's history only when it moved (purge.go).
-	gen      atomic.Uint64
-	lower    uint16
-	loaded   bool
-	hasTxHdr bool // the tail page's firstTxHdrOff is set
-	_        [streamStateBytes - 8 - 8 - 8 - 8 - 8 - 2 - 1 - 1]byte
+	lower     uint16
+	loaded    bool
+	hasTxHdr  bool // the tail page's firstTxHdrOff is set
+	// unnoted reports that the stream has no notes for purge, notes is the ring of them, noted the
+	// number written so far, and passed the number that a purge had taken when it was closed
+	// (note.go). Purge reads the first three; a purge alone uses the last.
+	unnoted atomic.Bool
+	notes   *txNotes
+	noted   atomic.Uint64
+	passed  uint64
 }
+
+// A stream fills one cache line, so two streams share none.
+var _ [streamStateBytes]byte = [unsafe.Sizeof(stream{})]byte{}
 
 // Stats is a point-in-time view of the store's utilisation. It is a plain
 // value.
@@ -153,15 +160,19 @@ type Store struct {
 	livePages  atomic.Int64
 	floorPages atomic.Int64
 	purger     atomic.Pointer[Purger]
-	admitWait  atomic.Uint64
-	admitFail  atomic.Uint64
-	paceWait   atomic.Uint64
+	// ended marks the streams in which a transaction ended (COMMIT or END logged) since purge
+	// last took the marks: it reads the history of those only (wake.go).
+	ended     streamMarks
+	admitWait atomic.Uint64
+	admitFail atomic.Uint64
+	paceWait  atomic.Uint64
 
 	txPool   sync.Pool // *Tx
 	pagePool sync.Pool // *[pagefile.PageSize / 8]uint64, stream loading
 
 	acct      *memtrack.Account
 	acctBytes int64
+	noteBytes atomic.Int64 // charged for the notes of the streams (note.go)
 
 	failed atomic.Pointer[error]
 
@@ -173,12 +184,13 @@ type Store struct {
 	// stream si. Test-only seam (task 4127).
 	loadStep atomic.Pointer[func(si int)]
 
-	pagesInit    atomic.Uint64
-	records      atomic.Uint64
-	bytes        atomic.Uint64
-	transactions atomic.Uint64
-	commits      atomic.Uint64
-	overwrites   atomic.Uint64
+	counts    txCounters
+	pagesInit atomic.Uint64
+
+	// cuts counts the back-links that purge cut, lastCut is the record of the last one
+	// ([Purger.takeCuts]).
+	cuts    atomic.Uint64
+	lastCut atomic.Uint64
 }
 
 // New returns the undo store over cfg. It validates the configuration
@@ -244,7 +256,7 @@ func New(cfg *Config) (*Store, error) {
 // every [Tx] was released (format §15.8: Close drains transactions first).
 func (s *Store) Close() {
 	if s.acct != nil && s.acctBytes > 0 {
-		s.acct.Release(s.acctBytes)
+		s.acct.Release(s.acctBytes + s.noteBytes.Swap(0))
 		s.acctBytes = 0
 	}
 }
@@ -253,7 +265,8 @@ func (s *Store) Close() {
 func (s *Store) Streams() int { return len(s.streams) }
 
 // Stats returns a point-in-time view of the store's utilisation. It takes no
-// lock: one atomic load per stream and per counter.
+// lock: one atomic load per stream and per counter bank. The totals of Records, Bytes,
+// Transactions, Commits and Overwrites are exact while no transaction is running.
 func (s *Store) Stats() Stats {
 	held := 0
 	for i := range s.streams {
@@ -261,16 +274,13 @@ func (s *Store) Stats() Stats {
 			held++
 		}
 	}
-	return Stats{
+	st := Stats{
 		StreamsHeld:      held,
 		Streams:          len(s.streams),
 		PagesInitialised: s.pagesInit.Load(),
-		Records:          s.records.Load(),
-		Bytes:            s.bytes.Load(),
-		Transactions:     s.transactions.Load(),
-		Commits:          s.commits.Load(),
-		Overwrites:       s.overwrites.Load(),
 	}
+	s.counts.addTo(&st)
+	return st
 }
 
 // Err returns nil while the store is healthy, and the fail-stop error
@@ -286,6 +296,7 @@ func (s *Store) Err() error {
 func (s *Store) fail(cause error) error {
 	e := fmt.Errorf("%w: %w", ErrFailed, cause)
 	s.failed.CompareAndSwap(nil, &e)
+	s.wakePurge() // a purge that waits for work would not see the failure
 	return s.Err()
 }
 

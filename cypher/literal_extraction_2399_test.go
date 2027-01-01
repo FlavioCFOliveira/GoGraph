@@ -328,7 +328,7 @@ func TestLiteralExtraction_MergeBindsTypedValues(t *testing.T) {
 	if !ok {
 		t.Fatal("not rewritten")
 	}
-	got := mergeAutoParams(user, auto)
+	got := mergeAutoParams(user, hoistedLiterals{params: auto})
 	if len(user) != 1 || len(got) != 3 {
 		t.Fatalf("user %v, merged %v", user, got)
 	}

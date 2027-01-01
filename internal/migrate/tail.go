@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/keyident"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalbound"
@@ -266,7 +267,7 @@ func ReplayTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W], 
 		// the precondition of RatchetTo.
 		g.Components().Clock.RatchetTo(f)
 	}
-	r := newReplayer(backend, len(gate.Refs), cfg.Constraints, gate.Constraints)
+	r := newReplayer(backend, keyident.New(cfg.Codec), len(gate.Refs), cfg.Constraints, gate.Constraints)
 	r.pairTyped, r.split, r.secondType = gate.PairTyped, gate.Split, gate.SecondType
 	r.byPair = gate.ByPair || gate.PairTyped
 	for h, refs := range gate.Refs {
@@ -424,24 +425,26 @@ type replayer[N comparable, W any] struct {
 	// gone holds the relationships of the store that the window removes, localOf the places
 	// in local of those of a pair, and models the pairs the window asked for.
 	gone    map[uint64]struct{}
-	localOf map[[2]N][]int
-	models  map[[2]N][]*pairRel
+	localOf *keyident.Map[[2]N, []int]
+	models  *keyident.Map[[2]N, []*pairRel]
+	keys    *keyident.Keys[N]
 }
 
 // newReplayer returns a replayer that knows no relationship yet, with room for refs, of a
 // store with the constraints of sets.
-func newReplayer[N comparable, W any](b *pagedcommit.Backend[N, W], refs int, sets ...[]legacylog.ConstraintRecord) *replayer[N, W] {
+func newReplayer[N comparable, W any](b *pagedcommit.Backend[N, W], keys *keyident.Keys[N], refs int, sets ...[]legacylog.ConstraintRecord) *replayer[N, W] {
 	return &replayer[N, W]{
 		backend: b, window: windowBytes,
 		remap:   make(map[uint64]uint64, refs),
 		splits:  make(map[uint64][]RelRef),
 		inBatch: make(map[uint64]uint64),
-		order:   newOrderer[N, W](sets...),
+		order:   newOrderer[N, W](keys, sets...),
 		cons:    slices.Concat(sets...),
 		known:   make(map[uint64]oldRel),
 		gone:    make(map[uint64]struct{}),
-		localOf: make(map[[2]N][]int),
-		models:  make(map[[2]N][]*pairRel),
+		localOf: keyident.NewPairMap[N, []int](keys),
+		models:  keyident.NewPairMap[N, []*pairRel](keys),
+		keys:    keys,
 	}
 }
 
@@ -491,6 +494,14 @@ func (r *replayer[N, W]) add(ctx context.Context, op txn.Op[N, W]) error {
 	switch op.Kind {
 	case txn.OpCreateConstraint, txn.OpDropConstraint, txn.OpCreateIndex, txn.OpDropIndex:
 		return nil
+	}
+	if !r.keys.EqualsItself(op.Src) || !r.keys.EqualsItself(op.Dst) {
+		// The previous engine never found such a key again: each operation that names one made a
+		// node of its own, and the paged engine has one node for a key. A snapshot with one of them
+		// is migrated, one with more is refused (bulk.ErrDuplicateKey).
+		return fmt.Errorf("%w: a node key that holds a NaN", ErrTailNeedsOldRecovery)
+	}
+	switch op.Kind {
 	case txn.OpAddEdge:
 		var zero W
 		op.Weight = zero
@@ -613,8 +624,8 @@ func (r *replayer[N, W]) commit(ctx context.Context) error {
 		delete(r.known, id)
 	}
 	clear(r.gone)
-	clear(r.localOf)
-	clear(r.models)
+	r.localOf.Clear()
+	r.models.Clear()
 	clear(r.inBatch)
 	clear(r.local)
 	r.local = r.local[:0]
@@ -627,7 +638,8 @@ func (r *replayer[N, W]) commit(ctx context.Context) error {
 // returned.
 func (r *replayer[N, W]) joins(ctx context.Context, op *txn.Op[N, W], h uint64) (bool, error) {
 	if h&localHandleBit != 0 {
-		return r.localAt(h).pair == [2]N{op.Src, op.Dst}, nil
+		p := r.localAt(h).pair
+		return r.keys.Same(p[0], op.Src) && r.keys.Same(p[1], op.Dst), nil
 	}
 	// It is in the store since an earlier window, and so are its ends.
 	return r.backend.Joins(ctx, op.Src, op.Dst, h)

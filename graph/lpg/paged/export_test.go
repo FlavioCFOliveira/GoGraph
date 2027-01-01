@@ -2,10 +2,8 @@ package paged
 
 import (
 	"context"
-	"fmt"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
@@ -19,25 +17,6 @@ func PurgeActionsForTest(c *Components) undo.RecordPurger { return c.purgeAction
 // SetCloseQuiesceWaitForTest replaces DefaultCloseQuiesceWait for c, so a test
 // can prove Close's bound without waiting the default (task 3488).
 func SetCloseQuiesceWaitForTest(c *Components, d time.Duration) { c.quiesceWait = d }
-
-// CountReadCheckForTest copies node id's newest version now and returns a
-// function that runs t's commit-time count-read check of id against that
-// copy, resolving its stamp when called. Between the two a test ends a
-// concurrent writer's rollback: the interleaving where the version
-// [Tx.validateCountReads] copied is withdrawn before its stamp is resolved
-// (task 3484). t must have recorded a count read of id.
-func CountReadCheckForTest[N comparable, W any](ctx context.Context, t *Tx[N, W], id uint64) (func() error, error) {
-	want, ok := t.creads.labels[id]
-	if !ok {
-		return nil, fmt.Errorf("node %d: no count read recorded", id)
-	}
-	buf := new(record.NodeBuffer)
-	rec, err := t.g.c.Nodes.Read(ctx, id, buf)
-	if err != nil {
-		return nil, err
-	}
-	return func() error { return t.validateCountRead(ctx, id, want, rec) }, nil
-}
 
 // AdmissionForTest returns the write-admission limit of g and the slots held now.
 func AdmissionForTest[N comparable, W any](g *Graph[N, W]) (limit, held int) {

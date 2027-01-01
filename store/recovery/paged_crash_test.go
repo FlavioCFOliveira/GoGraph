@@ -781,6 +781,7 @@ func TestPagedRecovery_InvalidOpsFailStop(t *testing.T) {
 		t.Fatalf("only %d WRITE records after the redo floor", len(targets))
 	}
 	target := targets[len(targets)/2]
+	cutZeros(t, img, recs) // the open cuts the zeros after the log before it redoes it
 	resealFrame(t, img, target.pos, func(payload []byte) {
 		rv, err := wal.DecodeRecord(payload)
 		if err != nil {

@@ -139,6 +139,9 @@ func (w *Writer) AppendRecordFPI(build func(horizon int64) ([]byte, error)) (int
 // change is in memory but not in the log, so the pages must not be written back
 // (the writer's own write failures poison it, see [Writer]).
 //
+// The writer of an in-memory graph keeps no record: it does not call build and returns the
+// position after the record all the same (insert_v5.go, rmp #4188).
+//
 // It returns [ErrNotPaged] on a writer that is not a [PagedVersion] writer.
 // Safe for concurrent use with distinct c.
 func (w *Writer) AppendRecordFPIWith(c *Credits, build func(horizon int64) ([]byte, error)) (int64, error) {
@@ -146,6 +149,9 @@ func (w *Writer) AppendRecordFPIWith(c *Credits, build func(horizon int64) ([]by
 	if p == nil {
 		metrics.IncCounter("store.wal.AppendRecordFPI.errors", 1)
 		return 0, ErrNotPaged
+	}
+	if p.drop {
+		return p.dropFrame()
 	}
 	for {
 		h := w.fpiHorizon.Load()
@@ -167,7 +173,21 @@ func (w *Writer) AppendRecordFPIWith(c *Credits, build func(horizon int64) ([]by
 // DurablePos returns the log position covered by the last successful fsync,
 // as of some moment during the call. It is one atomic load and takes no lock;
 // it never decreases. Safe for concurrent use.
-func (w *Writer) DurablePos() int64 { return w.durableAt.Load() }
+func (w *Writer) DurablePos() int64 { return w.durableEnd() }
+
+// durableEnd returns the position up to which the log is durable. That of a writer that keeps no
+// record is its insert position: nobody will read the log (insert_v5.go).
+func (w *Writer) durableEnd() int64 {
+	if w.pl != nil && w.pl.drop {
+		return w.insertPos.Load()
+	}
+	return w.durableAt.Load()
+}
+
+// KeepsRecords reports whether w writes the records appended to it. The writer of an in-memory
+// graph does not: it hands out positions only (insert_v5.go, rmp #4188). The answer never changes
+// after the open. Safe for concurrent use.
+func (w *Writer) KeepsRecords() bool { return w.pl == nil || !w.pl.drop }
 
 // EnsureDurable returns once the log is durable at least up to lsn, a page LSN
 // (the end position of the last record applied to the page, storage format
@@ -188,7 +208,7 @@ func (w *Writer) EnsureDurable(lsn uint64) error {
 		return fmt.Errorf("%w: %d", ErrLSNBeyondLog, lsn)
 	}
 	target := int64(lsn)
-	if target <= w.durableAt.Load() {
+	if target <= w.durableEnd() {
 		return nil
 	}
 	if end := w.insertPos.Load(); target > end {

@@ -101,6 +101,14 @@ type ctxFile struct {
 	file io.ReadCloser
 }
 
+// Seek moves in the file when the wrapped one can. Nothing was read through f before.
+func (f *ctxFile) Seek(off int64, whence int) (int64, error) {
+	if s, ok := f.file.(io.Seeker); ok {
+		return s.Seek(off, whence)
+	}
+	return 0, errors.ErrUnsupported
+}
+
 // Close closes the file.
 func (f *ctxFile) Close() error { return f.file.Close() }
 

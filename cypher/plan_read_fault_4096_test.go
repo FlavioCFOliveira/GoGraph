@@ -85,8 +85,8 @@ func TestFailedPlanReadEndsStatement_4096(t *testing.T) {
 	}
 	shift := env.Rand().IntN(every)
 	decisions := map[string]int{}
-	missing := []string{"pagedRangeCountFn.func1", "pagedPostingCountWithinBudget", "readNodeCount",
-		"pagedNumericIndexCoversScan", "pagedRelRangeSelective", "pagedLabelsCountBound", "pagedRelCountEstimate"}
+	missing := []string{"pagedRangeCountFn.func1", "pagedPostingCount", "readNodeCount",
+		"pagedIndexHoldsKeys", "pagedRelRangeSelective", "pagedLabelsCountBound", "countRelType"}
 	seen := func(by string) bool { return decisions[by] > 0 }
 	// A third can miss one of them, and so can all three of a store: a page that is in the cache when
 	// the planner looks at it is not read, and what the small cache holds differs from run to run. Then
@@ -182,12 +182,20 @@ func TestFailedStatisticsReadEndsStatement_4096(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed := 0
-	// Each read in the soak layer, and in the short one a random one of every four.
+	// Each read in the soak layer; in the short one the first eight, where the reads of the
+	// statistics are, and then a random one of every four. How many of them miss the small cache
+	// differs from run to run, from one to six, so that one of every four alone could hit none.
+	const first = 8
 	every := int64(4)
 	if testfw.Layer() >= testfw.Soak {
 		every = 1
 	}
-	for k := env.Rand().Int64N(every); ; k += every {
+	skip := env.Rand().Int64N(every)
+	for k := int64(0); ; k++ {
+		if k >= first && k%every != skip {
+			continue
+		}
+		s.chill(t) // twice: the pages of the statistics were just read, and one sweep may spare them
 		s.chill(t)
 		_, _ = s.failedReads()
 		e := cypher.NewEngineWithOptions(s.g, cypher.EngineOptions{DisableParallelScan: true})

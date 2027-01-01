@@ -1,6 +1,7 @@
 package paged
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -21,8 +22,8 @@ import (
 )
 
 // Tx is one storage transaction of the paged engine: a snapshot registered in
-// the horizon, a write sequence (cid) per statement, and — from its first
-// write — a txid, an undo stream and the claim state of first-updater-wins.
+// the horizon, the claim state of first-updater-wins, a write sequence (cid) per
+// statement, and — from its first change on — a txid and an undo stream.
 // Every write stamps the newest version of a record in place with the txid
 // (D1a) and appends the previous version to the undo stream; [Tx.Commit]
 // publishes them all at once (format §15.4) and [Tx.Rollback] undoes them
@@ -78,6 +79,9 @@ type txWork[N comparable, W any] struct {
 	flags     uint64
 	inherited mvcc.WaitQueue
 	entered   bool
+	// began reports that the transaction has called a write, whether or not that changed
+	// anything ([Tx.prepareWrite]).
+	began bool
 	// keepQ, when set ([Graph.UpdateTS] for a writer woken by a hand-off),
 	// receives the wait queue the transaction holds if it does not commit,
 	// instead of handing it on (task 3550): the writer keeps its place.
@@ -86,6 +90,8 @@ type txWork[N comparable, W any] struct {
 
 	info *mvcc.CommitInfo
 	utx  *undo.Tx
+	// member is the commit of the transaction in its fsync round (groupcommit.go).
+	member commitMember
 
 	claimant mvcc.Claimant
 	claims   *record.Claims
@@ -95,10 +101,11 @@ type txWork[N comparable, W any] struct {
 	// ([Tx.CountDeltas]) and may still hold them when the transaction has ended.
 	deltas     *count.TxDeltas
 	deltasLent atomic.Bool
-	// creads is the read set of the count deltas, re-checked at commit
-	// (countreads.go, D593).
-	creads   countReads
-	prepared bool
+	prepared   bool
+	// reshaped reports that the transaction created or deleted a relationship or changed the labels
+	// of a node, which its commit records ([mvcc.Clock.NoteTopologyCommit]). The counters cannot tell:
+	// a label that moves from one node to another changes none.
+	reshaped bool
 	// writeErr is the first write failure that left a part of its change in
 	// the transaction; settled is utx.Writes() at the end of the last write
 	// that left none ([Tx.endWrite]).
@@ -120,11 +127,18 @@ type txWork[N comparable, W any] struct {
 	iw  index.Writer
 
 	scratch    scratch
-	spill      record.ChainTx // spiller's value; zero outside a use
+	spill      txSpill[N, W] // spiller's value; zero outside a use
 	walDeltas  []wal.CountDelta
 	schema     []schemaChange
 	createdIDs []uint64
 	written    writtenSet
+	// tokens reports that the transaction asked for a token that did not exist. Its record is
+	// in the log without an undo record, so [undo.Tx.Writes] does not count it ([Tx.empty]).
+	tokens bool
+	// lastKey is the user key resolved last, encoded, and lastNode its node ([Tx.cachedNode]).
+	lastKey  []byte
+	lastNode uint64
+	keyKnown bool
 }
 
 // newTxWork returns the working memory of a transaction of g.
@@ -146,10 +160,11 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 	t.claims.Reset(&t.claimant)
 	t.cid.Store(1)
 	t.info, t.utx, t.prepared, t.pastLimit = nil, nil, false, false
+	t.began, t.tokens, t.keyKnown, t.reshaped = false, false, false, false
+	t.ukw = record.UserKeyWrite{Claims: &t.claimant, Starter: (*keyStarter[N, W])(t)}
 	t.writeErr, t.settled = nil, 0
 	t.deltas.Reset()
 	t.g.c.Counts.Bind(t.deltas)
-	t.creads.reset()
 	t.schema = t.schema[:0]
 	t.createdIDs = t.createdIDs[:0]
 	t.written.reset(t.g.c.Constraints.Generation())
@@ -189,11 +204,12 @@ func (t *Tx[N, W]) AdvanceSnapshot() (bool, error) {
 		return false, nil
 	}
 	t.startTS = ts
+	t.keyKnown = false // another transaction may have deleted the node
 	t.claimant.Advance(ts)
 	return true, nil
 }
 
-// TxID returns the transaction's txid, or 0 before its first write.
+// TxID returns the transaction's txid, or 0 before its first change.
 func (t *Tx[N, W]) TxID() uint64 { return t.txid.Load() }
 
 // CID returns the current statement's write sequence.
@@ -415,33 +431,98 @@ func (t *Tx[N, W]) admitWriter(ctx context.Context) error {
 	return nil
 }
 
-// ensureWriter makes the transaction a writer at its first write: it mints
-// the txid on an undo stream (mvcc.CommitStatus.Begin), enters the wait table
-// when bounded (before the first stamp reaches a page), binds the claim state
-// and starts the undo side, then sets the cid of every working write.
-func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
+// # A write that changes nothing (rmp #4223)
+//
+// A write first calls [Tx.prepareWrite], and [Tx.beginWriter] only when it has found that it
+// changes something. So a property set to the value it has, a label that the node has, or the merge
+// of a node that is there takes no undo stream, no txid and no commit timestamp, and logs nothing.
+//
+// No conflict is lost by it. The write reads the newest version of its record and rules on it with
+// its snapshot ([record.Claims]) before it compares anything, and that ruling does not use the txid but
+// for the transaction's own versions, of which it has none yet. So a version of a transaction
+// in flight, or committed after the snapshot, refuses the write whether or not the value
+// is the same. A write that finds no change has never stamped the record, so what another transaction does to
+// it later was never this one's to refuse. And a write that does change something rules once more
+// under the page latch, by which it finds what happened while it waited for its undo stream.
+
+// prepareWrite readies the transaction for a write: it checks that it can go on, admits it, and
+// gives its working writes the statement's cid. It logs nothing.
+func (t *Tx[N, W]) prepareWrite(ctx context.Context) error {
 	if err := t.checkUsable(ctx); err != nil {
 		return err
 	}
 	t.deltas.BindStatement(memtrack.FromContext(ctx))
-	if t.utx != nil {
-		t.setCID()
-		return nil
+	if t.utx == nil {
+		if err := t.admitWriter(ctx); err != nil {
+			return err
+		}
 	}
-	g := t.g
-	if err := t.admitWriter(ctx); err != nil {
+	t.began = true
+	t.setCID()
+	return nil
+}
+
+// ensureWriter readies the transaction for a write that is sure to change something: it is
+// [Tx.prepareWrite] and [Tx.beginWriter].
+func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
+	if err := t.prepareWrite(ctx); err != nil {
 		return err
 	}
-	txid, info, err := g.c.Status.Begin(ctx, t.flags&(mvcc.ImplicitTxBit|mvcc.BoundedTxBit))
+	return t.beginWriter(ctx)
+}
+
+// beginWriter makes the transaction a writer, unless it is one, before its first change: it mints
+// the txid on an undo stream (mvcc.CommitStatus.Begin), enters the wait table when bounded
+// (before the first stamp reaches a page), binds the claim state and starts the undo side, whose
+// header the first undo record of the transaction brings into the log. It can wait for a stream and for
+// purge, so the caller holds no latch and no lock.
+func (t *Tx[N, W]) beginWriter(ctx context.Context) error {
+	if t.utx != nil {
+		return nil
+	}
+	_, err := t.startWriter(ctx, true)
+	return err
+}
+
+// keyStarter is a Tx as the user-key store sees it ([record.UserKeyStarter]).
+type keyStarter[N comparable, W any] Tx[N, W]
+
+// StartWrite implements [record.UserKeyStarter].
+func (k *keyStarter[N, W]) StartWrite(ctx context.Context) (bool, error) {
+	return (*Tx[N, W])(k).startWriter(ctx, false)
+}
+
+// startWriter is the body of [Tx.beginWriter]. Without wait it returns false, with nothing done,
+// when it would have to wait for another transaction or for purge.
+func (t *Tx[N, W]) startWriter(ctx context.Context, wait bool) (bool, error) {
+	g := t.g
+	flags := t.flags & (mvcc.ImplicitTxBit | mvcc.BoundedTxBit)
+	var (
+		txid uint64
+		info *mvcc.CommitInfo
+		err  error
+	)
+	if wait {
+		txid, info, err = g.c.Status.Begin(ctx, flags)
+	} else {
+		if !t.pastLimit && g.c.Undo.Crowded() {
+			return false, nil
+		}
+		var ok bool
+		txid, info, ok, err = g.c.Status.TryBegin(flags)
+		if err == nil && !ok {
+			return false, nil
+		}
+	}
 	if errors.Is(err, mvcc.ErrNoUndoStream) {
 		if cause := g.c.Rollback.Retrying(); cause != nil {
 			// Rollbacks hold the streams, and wait for what this error names (rmp #4054).
-			return fmt.Errorf("paged: begin write transaction: %w; rollbacks wait: %w%s", err, cause, g.c.heldText())
+			return false, fmt.Errorf("paged: begin write transaction: %w; rollbacks wait: %w%s", err, cause, g.c.heldText())
 		}
-		return fmt.Errorf("paged: begin write transaction: %w%s", err, g.c.heldText())
+		return false, fmt.Errorf("paged: begin write transaction: %w%s", err, g.c.heldText())
 	}
 	if err != nil {
-		return fmt.Errorf("paged: begin write transaction: %w", err)
+		return false, fmt.Errorf("paged: begin write transaction: %w", err)
 	}
 	if t.flags&mvcc.BoundedTxBit != 0 {
 		g.c.Waits.Enter(txid, t.inherited)
@@ -458,24 +539,26 @@ func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
 		}
 	}()
 	begin := g.c.Undo.Begin
-	if t.pastLimit {
+	switch {
+	case t.pastLimit:
 		begin = g.c.Undo.BeginPastLimit
+	case !wait:
+		begin = g.c.Undo.BeginAdmitted
 	}
 	utx, err := begin(ctx, txid)
 	begun = true
 	if err != nil {
 		aerr := t.abortEmpty(txid)
-		return g.stopIfFatal(errors.Join(fmt.Errorf("paged: begin undo stream: %w", err), aerr))
+		return false, g.stopIfFatal(errors.Join(fmt.Errorf("paged: begin undo stream: %w", err), aerr))
 	}
 	t.txid.Store(txid)
 	t.info, t.utx = info, utx
 	t.claimant.Bind(txid)
 	g.counters.BeginWriter(txid)
-	stream := uint32(utx.Stream())
-	t.ukw = record.UserKeyWrite{Tx: utx, Claims: &t.claimant, Chain: utx.ChainUndo(), Hint: stream}
+	t.ukw.Tx, t.ukw.Chain, t.ukw.Hint = utx, utx.ChainUndo(), uint32(utx.Stream())
 	t.iw.Tx = utx
 	t.setCID()
-	return nil
+	return true, nil
 }
 
 // setCID stamps the current cid on the transaction's own working writes;
@@ -500,9 +583,26 @@ func (t *Tx[N, W]) putRelChange(rc *record.RelChange, charged bool) {
 	t.g.work.relChanges.put(rc, charged)
 }
 
-// chainWrite names a chain written for record owner in this transaction.
+// chainWrite names a chain written for record owner in this transaction, which is a writer.
 func (t *Tx[N, W]) chainWrite(owner uint64) record.ChainWrite {
 	return record.ChainWrite{Undo: t.utx.ChainUndo(), TxID: t.txid.Load(), Owner: owner, Hint: t.ukw.Hint}
+}
+
+// txSpill is the [record.Spiller] of a transaction. It makes the transaction a writer before the
+// first chain it writes: a value too large to stay inline is a change always.
+type txSpill[N comparable, W any] struct {
+	record.ChainTx
+	t     *Tx[N, W]
+	owner uint64
+}
+
+// SpillValue implements [record.Spiller].
+func (s *txSpill[N, W]) SpillValue(ctx context.Context, data []byte) (record.ChainRef, error) {
+	if err := s.t.beginWriter(ctx); err != nil {
+		return record.ChainRef{}, err
+	}
+	s.W = s.t.chainWrite(s.owner)
+	return s.ChainTx.SpillValue(ctx, data)
 }
 
 // spiller returns the transaction's chain spiller for values owned by owner,
@@ -510,11 +610,14 @@ func (t *Tx[N, W]) chainWrite(owner uint64) record.ChainWrite {
 // record.MaxPackedChains packed chains (keeps nil); one that keeps the
 // out-of-line values of the block keeps takes what that block leaves
 // (record.ChainTx.Keeps). It is a field of the pooled working memory rather
-// than a composite literal: a &record.ChainTx{} literal escapes through the
+// than a composite literal: a &txSpill{} literal escapes through the
 // record.Spiller interface and cost one allocation per property write
 // (task 3527). finish clears it.
-func (t *Tx[N, W]) spiller(owner uint64, keeps []byte) *record.ChainTx {
-	t.spill = record.ChainTx{Store: t.g.c.Chains, W: t.chainWrite(owner), Packs: record.MaxPackedChains, Keeps: keeps}
+func (t *Tx[N, W]) spiller(owner uint64, keeps []byte) record.Spiller {
+	t.spill = txSpill[N, W]{
+		ChainTx: record.ChainTx{Store: t.g.c.Chains, Packs: record.MaxPackedChains, Keeps: keeps},
+		t:       t, owner: owner,
+	}
 	return &t.spill
 }
 
@@ -547,8 +650,10 @@ func (t *Tx[N, W]) leaveRefused(txid uint64) {
 // the deltas, wait for it to be durable (group commit), then publish —
 // COMMITTED in the commit-status table, the deltas in the count store, the
 // frontier — and release the stream. A transaction that wrote nothing only
-// releases its snapshot. A store that has fail-stopped refuses the commit
-// with its fail-stop error and rolls the transaction back. A transaction with
+// releases its snapshot, and so does one whose writes changed nothing: it has no undo
+// stream and no record in the log. One that became a writer and changed nothing all the
+// same ends without a COMMIT record and without a wait for the disk ([Tx.empty]). A store
+// that has fail-stopped refuses the commit with its fail-stop error and rolls the transaction back. A transaction with
 // a write that failed half-way is rolled back and refused with
 // [ErrWriteFailed], and one whose final state violates a schema constraint in
 // force with an *index.ConstraintError. A durability
@@ -590,7 +695,7 @@ func (t *Tx[N, W]) ended(fate, err error) error {
 // this one blocks then waits for it to end instead of being refused with a
 // serialization conflict, and reports the violation when it committed.
 // [Tx.CommitTS] marks it, before it checks the constraints. It is idempotent, a no-op for a
-// transaction that wrote nothing, and returns [ErrTxDone] for one that has ended.
+// transaction that changed nothing, and returns [ErrTxDone] for one that has ended.
 func (t *Tx[N, W]) MarkCommitting() error {
 	if t.done.Load() {
 		return ErrTxDone
@@ -603,7 +708,7 @@ func (t *Tx[N, W]) MarkCommitting() error {
 
 // CommitTS is [Tx.Commit] returning the transaction's commit timestamp: the
 // instant a session records (lpg.Session). It is 0 when the
-// transaction wrote nothing (it published no instant) and when the commit
+// transaction changed nothing (it published no instant) and when the commit
 // failed. Once the commit is published the timestamp is non-zero, even when
 // a schema change the transaction carried then fails to apply: that error is
 // returned with the timestamp, because the commit stands.
@@ -644,15 +749,13 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	return t.commit(ctx)
 }
 
-// awaitVisible waits, after the end of the transaction, until its commit is visible, if it has one,
-// and notes it as acknowledged.
+// awaitVisible waits, after the end of the transaction, until its commit is visible, if it has one. What a
+// transaction without a change has read is visible already: a bookmark taken next is as new as that
+// ([Graph.LastAcknowledged]).
 func (t *Tx[N, W]) awaitVisible(ctx context.Context) {
-	if t.fate != ErrCommitted { //nolint:errorlint // fate is one of two values
-		return
+	if t.fate == ErrCommitted { //nolint:errorlint // fate is one of two values
+		_ = t.g.awaitCommit(context.WithoutCancel(ctx), t.commitTS) // it fails only with its context
 	}
-	c := t.g.c.Clock
-	_ = c.AwaitVisible(context.WithoutCancel(ctx), t.commitTS) // it fails only with its context
-	t.g.acknowledged(t.commitTS)
 }
 
 // commit is [Tx.CommitTS] without the wait, for [Graph.UpdateTS], which first retires the hand-off
@@ -691,7 +794,7 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 	if err := t.writeFailure(); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
-	if t.utx == nil {
+	if t.utx == nil && !t.began {
 		return 0, nil
 	}
 	// A store that fail-stopped since the transaction began (a background
@@ -699,17 +802,19 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 	if err := t.g.failStopCause(); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
+	if t.utx == nil {
+		t.endUnchanged()
+		return 0, nil
+	}
+	if t.empty() {
+		return 0, t.endEmpty(ctx)
+	}
 	if err := t.MarkCommitting(); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	if err := t.checkConstraints(ctx); err != nil {
 		// The check reads the store, so it can also meet a failure that stops it.
 		return 0, t.g.stopIfFatal(errors.Join(err, t.rollback(context.WithoutCancel(ctx))))
-	}
-	// The labels and adjacency the count deltas were computed from must
-	// still hold (D593): refused with a serialization conflict otherwise.
-	if err := t.validateCountReads(ctx); err != nil {
-		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	g := t.g
 	txid := t.txid.Load()
@@ -720,13 +825,20 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	t.prepared = true
+	// Before the timestamp, for whose end all later commits wait: it can need a new undo page.
+	if err := t.utx.LogHeader(ctx); err != nil {
+		return 0, g.stopIfFatal(errors.Join(err, t.rollback(context.WithoutCancel(ctx))))
+	}
 	if err := g.c.Status.AwaitCommitSlot(ctx, g.c.Clock); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	ts = g.c.Clock.AllocateFor(t.info, false)
 	stage = commitLogging
 	t.commitTS = ts
-	t.walDeltas = t.deltas.AppendWAL(t.walDeltas[:0])
+	t.walDeltas = t.walDeltas[:0]
+	if !g.InMemory() { // the record carries them for recovery only
+		t.walDeltas = t.deltas.AppendWAL(t.walDeltas)
+	}
 	var err error
 	lsn, err = t.utx.LogCommit(ctx, ts, t.walDeltas)
 	if cap(t.walDeltas)*32 > maxRetainedScratch { // 32 B each
@@ -743,7 +855,7 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	stage = commitSyncing
-	if err := g.c.WAL.SyncGroup(lsn); err != nil {
+	if err := t.commitDurable(lsn); err != nil {
 		stage = commitPublished
 		t.abandonUndurable(ts)
 		return 0, t.ended(ErrCommitUnknown, storeerr.Map(g.failStop(fmt.Errorf("commit record not durable: %w", err))))
@@ -763,6 +875,75 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 		h.AfterPublish(txid, ts) // test seam (rmp #3962); nil in production
 	}
 	return ts, t.ended(ErrCommitted, t.applySchema(ctx, ts))
+}
+
+// endUnchanged ends a transaction whose writes changed nothing, so that it never became a writer: it has
+// nothing in the log and nothing to undo. For its counters it has committed.
+func (t *Tx[N, W]) endUnchanged() {
+	t.began = false
+	t.g.counters.Commit(uint64(t.slot))
+}
+
+// empty reports whether the transaction, which is a writer, changed nothing that outlives
+// it: a write that was refused after it had begun, for example. What a transaction can change is:
+//
+//   - records, user keys, index entries, schema definitions, value chains and the pages and trees
+//     they name: each has an undo record, or rewrites a version of the same statement, and
+//     [undo.Tx.Writes] counts both;
+//   - tokens (labels, relationship types, property keys): a system record without undo, which is
+//     never taken back and which nothing forces to the disk before the next commit;
+//   - counters: they follow the record writes;
+//   - registries of indexes and constraints: they follow the schema definitions.
+//
+// The counters and the definitions are asked for all the same. An id that was allocated and not used
+// is not a change: an open finds it free, whether the transaction commits or not.
+func (t *Tx[N, W]) empty() bool {
+	return t.utx.Writes() == 0 && !t.tokens && t.deltas.Empty() && len(t.schema) == 0
+}
+
+// endEmpty ends a transaction that is [Tx.empty] as a commit that has nothing to say. It has no undo
+// record, so its undo header was never logged either and nothing is ([undo.RollbackPool.Rollback]).
+//
+// Nothing the transaction read needs a wait either. A commit is published only after its record is
+// durable ([Tx.commit]), so all that a snapshot shows is on the disk already.
+func (t *Tx[N, W]) endEmpty(ctx context.Context) error {
+	g, txid, utx := t.g, t.txid.Load(), t.utx
+	t.utx, t.began = nil, false
+	ended := false
+	// Deferred for the reason given in rollback. For its counters and its waiters a
+	// transaction that ends here has committed.
+	defer func() {
+		if ended {
+			t.leaveWaits(txid)
+			g.counters.Commit(txid)
+		} else {
+			t.leaveRefused(txid)
+			g.counters.Abort(txid)
+		}
+		g.counters.EndWriter(txid)
+	}()
+	if err := g.c.Rollback.Rollback(context.WithoutCancel(ctx), utx); err != nil {
+		if errors.Is(err, undo.ErrTxState) {
+			utx.Release() // as in rollback
+			return g.failStop(err)
+		}
+		return g.stopIfFatal(err)
+	}
+	ended = true
+	return nil
+}
+
+// logDurable makes the log durable up to lsn, the end of a COMMIT record. In the in-memory mode
+// ([Graph.InMemory]) nothing can read the log after a crash, so it waits for nothing (rmp #4176). There
+// is no log then (rmp #4188), unless a test gave a filesystem for it ([Options.WALFS]): that one goes to
+// its file when its buffer is full or a page is written back, and a commit after a failure of that
+// write fails as one whose own write fails. A store on a directory that is kept
+// always waits, with [Options.NoSync] too: somebody may open that directory again.
+func (g *Graph[N, W]) logDurable(lsn int64) error {
+	if g.InMemory() {
+		return g.c.WAL.Poisoned()
+	}
+	return g.c.WAL.SyncGroup(lsn)
 }
 
 // Stages of [Tx.CommitTS], for settling a panic raised inside it (D653).
@@ -790,25 +971,31 @@ func (t *Tx[N, W]) abandonUndurable(ts uint64) {
 // the count store, the clock's frontier; then it releases the undo stream,
 // the waiters it blocked and the writer. A failure fail-stops the store. The
 // indexes and constraints the transaction drops leave the registries first
-// ([Tx.unapplyDrops]).
+// ([Tx.unapplyDrops]). It does only the rest when the leader of the fsync round has published the
+// commit ([commitMember.PublishGroup]).
 func (t *Tx[N, W]) publishCommit(txid, ts uint64) error {
-	g := t.g
-	t.enterCreated()
-	t.unapplyDrops()
-	if err := g.c.Status.Commit(txid, ts); err != nil {
-		g.c.Clock.AbandonCommit(t.info, ts) // else every later commit would wait for ever (rmp #4148)
-		return g.failStop(fmt.Errorf("publish commit: %w", err))
+	g, m := t.g, &t.member
+	if m.state == unpublished {
+		t.enterCreated()
+		t.unapplyDrops()
+		m.enter()
 	}
-	g.c.Counts.Apply(t.utx.Stream(), ts, t.deltas)
+	if m.state != entered && m.state != announced {
+		// Refused, or the leader panicked while it entered this one.
+		g.c.Clock.AbandonCommit(t.info, ts) // else every later commit would wait for ever (rmp #4148)
+		return g.failStop(fmt.Errorf("publish commit: %w", cmp.Or(m.err, errHalfPublished)))
+	}
 	t.prepared = false
-	g.c.Clock.PublishCommit(t.info, ts)
+	if m.state == entered {
+		g.c.Clock.PublishCommit(t.info, ts)
+		m.state = announced
+	}
 	t.utx.Release()
 	t.utx = nil
 	rerr := g.c.Status.Release(txid)
 	t.leaveWaits(txid)
 	g.counters.Commit(txid)
 	g.counters.EndWriter(txid)
-	g.c.Purger.Notify()
 	if rerr != nil {
 		return g.failStop(fmt.Errorf("release stream: %w", rerr))
 	}
@@ -906,11 +1093,15 @@ func (t *Tx[N, W]) rollback(ctx context.Context) error {
 		g.counters.Conflict(mvcc.ConflictStoreIndex(d.Store))
 	}
 	if t.utx == nil {
+		if t.began { // refused, or given up, before it changed anything
+			t.began = false
+			g.counters.Abort(uint64(t.slot))
+		}
 		return nil
 	}
 	txid := t.txid.Load()
 	utx := t.utx
-	t.utx = nil
+	t.utx, t.began = nil, false
 	// Deferred, so a panic raised inside the undo rollback (its steps call
 	// the store's metrics backend) still releases the waiters and the
 	// writer; the undo pool finishes that rollback (sprint 382 D653).
@@ -918,7 +1109,6 @@ func (t *Tx[N, W]) rollback(ctx context.Context) error {
 		t.leaveRefused(txid)
 		g.counters.Abort(txid)
 		g.counters.EndWriter(txid)
-		g.c.Purger.Notify()
 	}()
 	err := g.c.Rollback.Rollback(ctx, utx)
 	if errors.Is(err, undo.ErrTxState) {
@@ -978,6 +1168,9 @@ func (t *Tx[N, W]) finish() {
 		t.g.admit.release()
 	}
 	t.scratch.trim()
+	if cap(t.lastKey) > maxRetainedScratch {
+		t.lastKey = nil
+	}
 	t.written.release()
 	t.deltas.Reset()
 	if t.deltasLent.Load() {
@@ -985,7 +1178,9 @@ func (t *Tx[N, W]) finish() {
 		t.deltas = new(count.TxDeltas) // the caller may still read the old ones
 	}
 	t.denseSeen.Reset()
-	t.spill = record.ChainTx{}
+	t.spill = txSpill[N, W]{}
+	t.ukw = record.UserKeyWrite{} // it names the transaction
+	t.member = commitMember{infos: t.member.infos}
 	w := t.txWork
 	t.txWork = nil
 	t.g.txPool.Put(w)

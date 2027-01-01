@@ -106,8 +106,11 @@ const (
 	// stepPurge: a purge record, after purge chose what to free and before
 	// the first latch.
 	stepPurge
-	// stepRelRun: a read of a relationship's body run, before the copy.
+	// stepRelRun: a read of a relationship's body run, before the copy. The last
+	// attempt of [RelStore.Read] holds the relationship page's shared latch.
 	stepRelRun
+	// stepRelRunCopied: the same read, after the copy.
+	stepRelRunCopied
 	// stepChain: a read of an overflow chain, before its first page or head
 	// run; the id is the chain's owner.
 	stepChain
@@ -219,6 +222,48 @@ func (s *DynStore) readRunPrefix(ctx context.Context, r *pagecache.Ring, ref Pag
 		return 0, sc, dynCorrupt(page, "run does not belong to the record that references it")
 	}
 	return h.units, sc, nil
+}
+
+// runGuessWords is what [DynStore.readRunUnsized] copies of a run before it knows
+// its length: four units.
+const runGuessWords = 4 * dynUnitWords
+
+// readRunUnsized is [DynStore.readRun] for a caller that does not know the
+// payload length: it copies the page head and the first runGuessWords words of
+// the run, whose header gives the length, and the words after them, if any, as
+// a further piece of the same section ([frameIO.copyMore]). Only when the page
+// has changed in between, or was copied under the shared latch, does it copy the
+// run again in a section of its own. dst must hold maxRunWords words. It returns
+// the run header, whose payload is the length, and the section the run was copied
+// in, a failed check included.
+func (s *DynStore) readRunUnsized(ctx context.Context, r *pagecache.Ring, ref PagePtr, owner uint64, kind OwnerKind,
+	head *[dynHeadWords]uint64, dst *[maxRunWords]uint64,
+) (runHeader, copySection, error) {
+	page, unit, ok := runLocation(ref)
+	if !ok {
+		return runHeader{}, copySection{}, corrupt("run reference malformed")
+	}
+	if err := s.checkRunPage(page); err != nil {
+		return runHeader{}, copySection{}, err
+	}
+	first := runWord(unit)
+	guess := min(runGuessWords, pageWords-first)
+	sc, err := s.io.copyWordsSection(ctx, r, pagefile.FileKindProps, page, head[:], first, dst[:guess])
+	if err != nil {
+		return runHeader{}, copySection{}, err
+	}
+	h, err := checkRunHeader(head, page, unit, dst[0], dst[1])
+	if err != nil {
+		return runHeader{}, sc, err
+	}
+	if h.owner != owner || h.kind != kind {
+		return runHeader{}, sc, dynCorrupt(page, "run does not belong to the record that references it")
+	}
+	// The header check bounds the payload by MaxRunPayloadBytes and by the page.
+	if n := (DynRunHeaderBytes + h.payload + 7) / 8; n > guess && !s.io.copyMore(sc, first+guess, dst[guess:n]) {
+		h.units, sc, err = s.readRunPrefix(ctx, r, ref, owner, kind, h.payload, h.payload, head, dst[:])
+	}
+	return h, sc, err
 }
 
 // checkRun validates the page head and the run header at unit of page and
@@ -521,6 +566,29 @@ func (s *DynStore) storeRun(f uint32, unit int, h runHeader, payload []byte, sc 
 	return len(sc.bytes)
 }
 
+// storeChangedRun is storeRun for a run that is there already: it stores and logs only the words that
+// differ from those in the frame, one PUT for each stretch of them (rmp #4177). Redo applies a record
+// only to a page in the state the record met, as every op of a page needs, so the words left out
+// are there already. A PUT has 5 bytes before its data, fewer than a word, so the ops
+// are never larger than one PUT of the whole run.
+func (s *DynStore) storeChangedRun(f uint32, unit int, h runHeader, payload []byte, sc *runScratch, ops *wal.OpBuffer) int {
+	sc.bytes = appendRunBytes(sc.bytes[:0], h, payload)
+	n, first := len(sc.bytes)/8, runWord(unit)
+	bytesToWords(sc.words[:n], sc.bytes)
+	now := s.io.arena.Words(f)[first : first+n]
+	for i := 0; i < n; i++ {
+		from := i
+		for i < n && atomic.LoadUint64(&now[i]) != sc.words[i] {
+			i++
+		}
+		if i > from {
+			s.io.arena.StoreWords(f, first+from, sc.words[from:i])
+			ops.Put(uint16((first+from)*8), sc.bytes[8*from:8*i]) //nolint:gosec // G115: run offset < PageSize
+		}
+	}
+	return len(sc.bytes)
+}
+
 // applyNewRun writes a new run of payload for owner at the reserved units
 // of frame f (exclusive latch held; dh is its head as latched), initialising a
 // fresh page first, and appends the redo ops: INIT (fresh page), UNITS_SET,
@@ -560,7 +628,7 @@ func (s *DynStore) storeItemCount(f uint32, n int, ops *wal.OpBuffer) {
 func (s *DynStore) applyRewrite(f uint32, unit int, h runHeader, payload []byte, sc *runScratch, ops *wal.OpBuffer) {
 	oldEnd := pad8(DynRunHeaderBytes + h.payload)
 	h.payload = len(payload)
-	newEnd := s.storeRun(f, unit, h, payload, sc, ops)
+	newEnd := s.storeChangedRun(f, unit, h, payload, sc, ops)
 	if oldEnd > newEnd {
 		zero := sc.words[:(oldEnd-newEnd)/8]
 		clear(zero)

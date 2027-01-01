@@ -59,6 +59,8 @@ type Tier struct {
 	mem       *csr.CSR[int64]
 	live      []graph.NodeID
 
+	degree int // arcs per node of the feed
+
 	mu     sync.Mutex
 	reader *csrfile.Reader
 }
@@ -105,7 +107,7 @@ func newTier(dir string, seed uint64, nodes, degree int) (*Tier, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Tier{dir: dir, path: filepath.Join(dir, "graph.csr"), edges: make([]bulk.Edge, len(arcs)), mapper: graph.NewMapper[string]()}
+	t := &Tier{degree: degree, dir: dir, path: filepath.Join(dir, "graph.csr"), edges: make([]bulk.Edge, len(arcs)), mapper: graph.NewMapper[string]()}
 	for i, e := range arcs {
 		s, d := strconv.FormatUint(e.Src, 10), strconv.FormatUint(e.Dst, 10)
 		w := int64(1 + csrfix.Mix(seed^uint64(i))%100)
@@ -230,6 +232,10 @@ func bulkLoadTask(key perf.StateKey[*Tier]) *perf.TaskType {
 				SetupFn: func(_ context.Context, rc *perf.RunContext) error {
 					built = nil
 					if s, ok := key.Get(rc); ok {
+						if s.degree != int(degree) {
+							return fmt.Errorf("%w: BulkLoad(degree: %d): this run has loaded its feed with degree %d; ResetSystem comes before another one",
+								perf.ErrInvalidValue, degree, s.degree)
+						}
 						t = s
 						return nil
 					}

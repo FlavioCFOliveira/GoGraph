@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Post-process the ANTLR4-generated Cypher parser/lexer for the GoGraph build.
 
-This script performs two deterministic, behaviour-neutral transformations on the
+This script performs three deterministic, behaviour-neutral transformations on the
 freshly generated files in ``cypher/parser/gen/``:
 
 1. **'go vet' clean-up of cypher_parser.go.** ANTLR4's Go generator emits two
@@ -29,6 +29,14 @@ freshly generated files in ``cypher/parser/gen/``:
    ``cypher/parser/grammar/<X>.g4``. This is what makes a clean
    ``make generate-cypher-parser`` reproduce the checked-in gen byte-for-byte
    regardless of where the repository is checked out.
+
+3. **Reuse of the rule contexts (cypher_parser.go).** ANTLR makes a new context for
+   each rule a parse enters. The parser gets a field ``Contexts``, and the constructor
+   of each context takes it from there: ``new(XContext)`` becomes
+   ``newContext[XContext](parser, CypherParserRULE_x)``. The hand-written
+   ``cypher/parser/gen/contexts.go`` has both names. A parser whose field is nil works
+   as ANTLR wrote it. The script fails when it does not find the struct of the parser,
+   or a constructor for each rule, as another version of ANTLR may write them.
 
 The remaining reproducibility steps — import grouping (``goimports``) and
 re-applying the hand-written parser patches (``cypher/parser/grammar/gen-patches.patch``)
@@ -96,6 +104,45 @@ def fix_vet(path: str) -> None:
         fh.writelines(result)
 
 
+_CONTEXT_RE = re.compile(
+    r"(func New(?P<name>\w+)\(parser antlr\.Parser, parent antlr\.ParserRuleContext,"
+    r" invokingState int\) \*(?P=name) \{\n\tvar p = )new\((?P=name)\)"
+    r"(\n(?:(?!\n\}).)*?\n\tp\.RuleIndex = (?P<rule>CypherParserRULE_\w+)\n)",
+    re.DOTALL,
+)
+_RULE_RE = re.compile(r"^\s*CypherParserRULE_\w+\s*= \d+$", re.MULTILINE)
+_PARSER_STRUCT = "type CypherParser struct {\n\t*antlr.BaseParser\n"
+_CONTEXTS_FIELD = "\tContexts *Contexts // where the rules take their contexts from; nil makes new ones\n"
+
+
+def reuse_contexts(path: str) -> None:
+    """Take the rule contexts from the parser's Contexts (see module doc)."""
+    with open(path, "r") as fh:
+        text = fh.read()
+    if _CONTEXTS_FIELD in text:
+        return  # done by an earlier run over the same files
+    if text.count(_PARSER_STRUCT) != 1:
+        sys.exit(f"fix-antlr-gen: the struct of the parser was not found in {path}")
+    text = text.replace(_PARSER_STRUCT, _PARSER_STRUCT + _CONTEXTS_FIELD)
+
+    seen: set[str] = set()
+
+    def replace(m: re.Match) -> str:
+        seen.add(m["rule"])
+        return f"{m[1]}newContext[{m['name']}](parser, {m['rule']}){m[3]}"
+
+    text, made = _CONTEXT_RE.subn(replace, text)
+    rules = len(_RULE_RE.findall(text))
+    if not made == len(seen) == rules:
+        sys.exit(
+            f"fix-antlr-gen: {made} constructors of contexts for {len(seen)} rules, "
+            f"want one for each of {rules} rules in {path}"
+        )
+    print(f"fix-antlr-gen: {made} contexts can be used again in {path}", file=sys.stderr)
+    with open(path, "w") as fh:
+        fh.write(text)
+
+
 def normalize_header(path: str) -> None:
     """Rewrite the absolute grammar path in the codegen header to a repo-relative one."""
     with open(path, "r") as fh:
@@ -120,6 +167,7 @@ def process_dir(gen_dir: str) -> None:
     parser_path = os.path.join(gen_dir, PARSER_FILE)
     if os.path.isfile(parser_path):
         fix_vet(parser_path)
+        reuse_contexts(parser_path)
     else:
         print(
             f"fix-antlr-gen: warning: {PARSER_FILE} not found in {gen_dir}",

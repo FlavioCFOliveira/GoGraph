@@ -226,7 +226,7 @@ func (e *subqueryEvaluator) EvalExists(ctx context.Context, sub *ast.ExistsSubqu
 	// recogniser. Reading sub.Pattern here is what made the block form
 	// structurally unreachable.
 	if sh := e.degreeShapeFor(sub, row); sh != nil {
-		if n, ok := sh.count(e.g, row, 1); ok {
+		if n, ok := sh.count(e.g, nil, row, 1); ok {
 			degreeRewriteCount.Add(1)
 			return expr.BoolValue(n > 0), nil
 		}
@@ -289,7 +289,7 @@ func (e *subqueryEvaluator) EvalCount(ctx context.Context, sub *ast.CountSubquer
 	// (rmp #2242). That holds identically for a block form's `MATCH … WHERE …`
 	// since rmp #2648.
 	if sh := e.degreeShapeFor(sub, row); sh != nil {
-		if n, ok := sh.count(e.g, row, -1); ok {
+		if n, ok := sh.count(e.g, nil, row, -1); ok {
 			degreeRewriteCount.Add(1)
 			return expr.IntegerValue(n), nil
 		}

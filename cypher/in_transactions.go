@@ -354,6 +354,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 		r := newResultWithLimit(exec.Run(context.WithoutCancel(ctx), exec.NewStaticRows(nil), nil), nil, 0, 0)
 		r.notifications = withHintNotes(entry.notifications, hintNotes)
 		r.counters = &counters
+		r.guard(e)
 		return r, nil
 	}
 
@@ -381,6 +382,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	r := e.runMaterialised(endLife.ctx, op, cols, e.maxResultRows, e.maxResultBytes, nil, nil)
 	r.notifications = withHintNotes(entry.notifications, hintNotes)
 	r.counters = &counters
+	r.endRun()
 	if serr := endLife.check(); serr != nil {
 		_ = r.Close()
 		return nil, fail(0, fmt.Errorf("cypher: %w", serr))

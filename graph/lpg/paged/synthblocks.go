@@ -9,7 +9,8 @@ import (
 
 // Synthetic node-key values in per-writer blocks (sprint 382 decision D599).
 //
-// The Cypher engine gives every node a CREATE or MERGE makes a hidden key
+// The Cypher engine used them until rmp #4246, and stores no key for the nodes it creates since
+// (docs/design-derived-node-keys.md). It gave every node a CREATE or MERGE made a hidden key
 // "__cx_<hex>" from the graph's key sequence (graph/value.KeySequence). Drawn
 // one value at a time from the shared sequence, the keys of concurrent
 // writers are consecutive, so every insert lands in, and every lookup reads,

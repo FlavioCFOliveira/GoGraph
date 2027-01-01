@@ -289,27 +289,28 @@ type node struct {
 	entryWidth uint16
 }
 
-// decodeNode decodes header words w[1..7] (w[0], the page LSN, is ignored).
-func decodeNode(w *[8]uint64) node {
-	return node{
-		typ:        pagefile.PageType(lo8(w[wTypeWord] >> 32)),
-		fmtVersion: lo8(w[wTypeWord] >> 40),
-		pageFlags:  uint16(w[wTypeWord] >> 48),
-		owner:      w[wOwner],
-		lower:      lo16(w[wHole]),
-		upper:      lo16(w[wHole] >> 16),
-		count:      lo16(w[wHole] >> 32),
-		reserved:   uint16(w[wHole] >> 48),
-		right:      w[wRight],
-		left:       w[wLeft],
-		level:      lo8(w[wShape]),
-		layout:     Layout(lo8(w[wShape] >> 8)),
-		keyFormat:  KeyFormat(lo8(w[wShape] >> 16)),
-		flags:      lo8(w[wShape] >> 24),
-		keyWidth:   lo16(w[wShape] >> 32),
-		entryWidth: uint16(w[wShape] >> 48),
-		leftmost:   w[wLeftmost],
-	}
+// decodeNode decodes header words w[1..7] into n (w[0], the page LSN, is ignored). It fills the
+// memory of its caller: a header returned by value is copied in wide words right after its narrow
+// fields were written, and the processor waits there until each of them has left the store
+// buffer. A descent does this for each level.
+func decodeNode(w *[8]uint64, n *node) {
+	n.typ = pagefile.PageType(lo8(w[wTypeWord] >> 32))
+	n.fmtVersion = lo8(w[wTypeWord] >> 40)
+	n.pageFlags = uint16(w[wTypeWord] >> 48)
+	n.owner = w[wOwner]
+	n.lower = lo16(w[wHole])
+	n.upper = lo16(w[wHole] >> 16)
+	n.count = lo16(w[wHole] >> 32)
+	n.reserved = uint16(w[wHole] >> 48)
+	n.right = w[wRight]
+	n.left = w[wLeft]
+	n.level = lo8(w[wShape])
+	n.layout = Layout(lo8(w[wShape] >> 8))
+	n.keyFormat = KeyFormat(lo8(w[wShape] >> 16))
+	n.flags = lo8(w[wShape] >> 24)
+	n.keyWidth = lo16(w[wShape] >> 32)
+	n.entryWidth = uint16(w[wShape] >> 48)
+	n.leftmost = w[wLeftmost]
 }
 
 // shapeWord encodes word 6 of the node header.

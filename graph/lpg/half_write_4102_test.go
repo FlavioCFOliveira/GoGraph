@@ -135,6 +135,10 @@ func (x *tx4102) MergeNode(ctx context.Context, n string) (graph.NodeID, error) 
 	return x.BackendTx.MergeNode(x.g.use(ctx), n)
 }
 
+func (x *tx4102) CreateNode(ctx context.Context, n string, labels []string, props []lpg.Property) (graph.NodeID, bool, error) {
+	return x.BackendTx.CreateNode(x.g.use(ctx), n, labels, props)
+}
+
 func (x *tx4102) DeleteNode(ctx context.Context, id graph.NodeID) error {
 	return x.BackendTx.DeleteNode(x.g.use(ctx), id)
 }
@@ -327,6 +331,10 @@ func writes4102() []write4102 {
 	long := lpg.StringValue(strings.Repeat("x", 6000)) // stored in a chain of its own
 	return []write4102{
 		{"AddNode", "new", false, func(w view4102, _ *store4102) error { return w.AddNode("new") }},
+		{"AddNodeWith", "", true, func(w view4102, _ *store4102) error {
+			_, err := w.AddNodeWith("new", []string{"L", "M"}, []lpg.Property{{Key: "p", Value: long}, {Key: "q", Value: two}})
+			return err
+		}},
 		{"Revive", "new", false, func(w view4102, _ *store4102) error { return w.Revive("new") }},
 		{"RemoveNode", "", false, func(w view4102, _ *store4102) error {
 			_, err := w.RemoveNode("d")
@@ -481,6 +489,15 @@ func (r *refuse4102) Validate(key string, _ lpg.PropertyValue) error {
 	return nil
 }
 
+// manyLabels returns n different labels.
+func manyLabels(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprint("l", i)
+	}
+	return out
+}
+
 // TestRefusedWriteChangesNothing_4102: a name, a value or the schema validator that refuses
 // a write does so before its first change, so the transaction goes on and commits.
 func TestRefusedWriteChangesNothing_4102(t *testing.T) {
@@ -504,14 +521,26 @@ func TestRefusedWriteChangesNothing_4102(t *testing.T) {
 		name string
 		do   func(w view4102) error
 	}
-	cases := make([]refusal, 0, 3+2*len(props))
+	cases := make([]refusal, 0, 5+3*len(props))
 	cases = append(cases, []refusal{
 		{"label too long", func(w view4102) error { return w.SetNodeLabel("new", long) }},
 		{"label not UTF-8", func(w view4102) error { return w.SetNodeLabel("new", "\xff") }},
+		{"whole node: label too long", func(w view4102) error {
+			_, err := w.AddNodeWith("new", []string{"L", long}, nil)
+			return err
+		}},
+		{"whole node: too many labels", func(w view4102) error {
+			_, err := w.AddNodeWith("new", manyLabels(lpg.MaxNodeLabels+1), nil)
+			return err
+		}},
 		{"type too long", func(w view4102) error { return w.AddEdgeLabeledWithProperty("new", "new2", 1, long, "p", one) }},
 	}...)
 	for _, p := range props {
 		cases = append(cases,
+			refusal{"whole node: " + p.what, func(w view4102) error {
+				_, err := w.AddNodeWith("new", []string{"L"}, []lpg.Property{{Key: "q", Value: one}, {Key: p.key, Value: p.v}})
+				return err
+			}},
 			refusal{"node property: " + p.what, func(w view4102) error { return w.SetNodeProperty("new", p.key, p.v) }},
 			refusal{"edge property: " + p.what, func(w view4102) error {
 				return w.AddEdgeLabeledWithProperty("new", "new2", 1, "T", p.key, p.v)

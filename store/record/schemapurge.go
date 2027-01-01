@@ -486,7 +486,7 @@ func (l *schemaPurgeLog) LogLeaf(leaf pagecache.PageChange) error {
 	for mi := range p.maps {
 		m := &p.maps[mi]
 		ops := &p.ops[mi]
-		ops.Reset()
+		env.logger.ResetOps(ops)
 		env.logger.BeginChange(m.frame)
 		w := env.arena.Words(m.frame)
 		for _, cp := range p.pages[m.first : m.first+m.n] {

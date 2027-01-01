@@ -105,6 +105,9 @@ const (
 	// reads in O(1) instead of an exact count that would need an MVCC correction
 	// (rmp #3010). It renders with the approximation marker.
 	EstimateBound
+	// EstimateSample is a count from a small sample of a relationship type that the planner
+	// took itself. It renders with the approximation marker.
+	EstimateSample
 )
 
 // Known reports whether the source designates an estimate at all.
@@ -128,6 +131,8 @@ func (s EstimateSource) String() string {
 		return "heuristic"
 	case EstimateBound:
 		return "bound"
+	case EstimateSample:
+		return "sample"
 	case EstimateAbsent:
 		return ""
 	default:

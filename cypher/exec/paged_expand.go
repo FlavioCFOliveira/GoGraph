@@ -37,6 +37,11 @@ package exec
 // relationship-record id (D6b), which every paged materialiser decodes. A row
 // whose source cell is not a node is skipped, or, for an OPTIONAL expansion,
 // NULL-extended.
+//
+// # Read-ahead
+//
+// The far nodes of a source are known before the operators above read them. Once the page cache
+// is full, the operator reads their pages ahead (paged_expand_ahead.go).
 
 import (
 	"context"
@@ -93,8 +98,13 @@ type PagedExpand struct {
 	// for the current row, valid when intoOn is set.
 	intoFilter bool
 	intoOn     bool
-	intoDst    uint64
-	dstAdmit   DstAdmit
+	// noType is set when the hop names types and none of them exists: no
+	// relationship can match.
+	noType   bool
+	active   bool // the cursor is positioned on the current input row's node
+	emitted  bool // the current input row has produced a row
+	intoDst  uint64
+	dstAdmit DstAdmit
 	// intoSeeks and intoSeeksRev count the bound-destination seeks of the
 	// outgoing and incoming segments since the last Close, which adds them to
 	// [ExpandIntoSeekCount] and [ExpandIntoSeekReverseCount], as [Expand]
@@ -106,9 +116,8 @@ type PagedExpand struct {
 	snap  mvcc.Snapshot
 	tc    *kernel.RelTraversalCursor
 	types []uint32
-	// noType is set when the hop names types and none of them exists: no
-	// relationship can match.
-	noType bool
+	// far is the read-ahead of the far nodes, nil until the page cache is full.
+	far *expandFar
 
 	inputRow Row
 	pull     Row
@@ -116,8 +125,6 @@ type PagedExpand struct {
 	srcVal   expr.Value
 	srcID    uint64
 	box      idBoxer
-	active   bool // the cursor is positioned on the current input row's node
-	emitted  bool // the current input row has produced a row
 
 	slots    int64 // relationships read, for the db-hits cell
 	rejected int64 // relationships read and discarded
@@ -130,6 +137,7 @@ type PagedExpand struct {
 	cScratchLen int
 	cRow        int
 	cScanDone   bool
+	ahead       *expandAhead // nil without a chunkChild
 }
 
 // NewPagedExpand returns the expansion of input's rows over src.
@@ -194,6 +202,9 @@ func (op *PagedExpand) startCursor(src, dst uint64, hasDst bool) {
 		return
 	}
 	op.tc.Init(op.ctx, op.snap, src, op.dir, op.types)
+	if op.far != nil {
+		op.far.ended = false
+	}
 }
 
 // WithDstAdmit installs the far-endpoint predicate; see [DstAdmit].
@@ -211,10 +222,14 @@ func (op *PagedExpand) Init(ctx context.Context) error {
 	op.inputRow = nil
 	op.noType = false
 	op.cRow, op.cScratchLen, op.cScanDone = -1, 0, false
+	if op.ahead != nil {
+		*op.ahead = expandAhead{}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	op.snap = op.src.PagedSnapshot()
+	op.endFar() // the rows it holds are of the snapshot before
 	op.types = op.types[:0]
 	if len(op.cfg.Types) > 0 {
 		ts := op.src.PagedTokens()
@@ -239,6 +254,9 @@ func (op *PagedExpand) Next(out *Row) (bool, error) {
 			return false, err
 		}
 		if op.active {
+			if op.far != nil {
+				op.far.nodes.Given()
+			}
 			emitted, err := op.nextRel(out)
 			if err != nil || emitted {
 				return emitted, err
@@ -273,6 +291,7 @@ func (op *PagedExpand) Next(out *Row) (bool, error) {
 // release gives the cursor back, with its page buffers. The end of the input does it too,
 // as [PagedNodeScan.release] says.
 func (op *PagedExpand) release() {
+	op.endFar()
 	if op.tc != nil {
 		op.tc.Close()
 		op.tc = nil
@@ -324,10 +343,12 @@ func (op *PagedExpand) nextRel(out *Row) (bool, error) {
 	if op.noType {
 		return false, nil
 	}
-	for op.tc.Next() {
+	for {
+		rel, other, in, ok := op.step()
+		if !ok {
+			break
+		}
 		op.slots++
-		rel := op.tc.RelID()
-		other := op.tc.Other()
 		if op.intoOn && other != op.intoDst {
 			op.rejected++
 			continue
@@ -340,7 +361,7 @@ func (op *PagedExpand) nextRel(out *Row) (bool, error) {
 			op.rejected++
 			continue
 		}
-		op.buildRow(out, rel, other, op.tc.Dir() == record.DirIn)
+		op.buildRow(out, rel, other, in)
 		op.emitted = true
 		return true, nil
 	}
@@ -429,6 +450,7 @@ func (op *PagedExpand) rowsRemovedByFilter() int64 { return op.rejected }
 func (op *PagedExpand) Close() error {
 	op.active = false
 	op.inputRow = nil
+	op.snap = mvcc.Snapshot{} // it refers to the state of the reader, which ends
 	if op.intoSeeks != 0 {
 		expandIntoSeekCount.Add(op.intoSeeks)
 		op.intoSeeks = 0

@@ -100,7 +100,7 @@ func planIndependent(tree ast.Query) bool {
 }
 
 // literalTemplates hold a literal in each position the extractor may hoist
-// (parser.AutoParamsAdmitted, rules A1 to A3); # is an integer, @ a string.
+// (parser.AutoParamsAdmitted, rules A1 to A3); # is an integer, @ a string, % a float.
 var literalTemplates = []string{
 	"MATCH (a:A {i: #}) RETURN a.s AS x",
 	"MATCH (a {s: @, i: #})-[r]->(b) RETURN id(a) AS x, id(b) AS y",
@@ -120,11 +120,18 @@ var literalTemplates = []string{
 	"MATCH (a) WHERE a.i = # RETURN a.i = #",
 	"MATCH (a) WHERE COUNT { (a)-->() } > # RETURN id(a) AS x",
 	"MATCH (a)-[*1..2]->(b {i: #}) RETURN id(a) AS x, id(b) AS y",
+	"MATCH (a:A {i: -#}) RETURN id(a) AS x",
+	"MATCH (a:A) WHERE a.i > -# AND a.i < % RETURN id(a) AS x",
+	"MATCH (a {f: %}) WHERE a.f IN [%, -%, #] RETURN id(a) AS x",
+	"MATCH (a) WHERE -% < a.f OR a.i - # = -# RETURN id(a) AS x",
 }
 
 func literal(r *rand.Rand, kind parser.AutoParamKind) string {
-	if kind == parser.AutoInteger {
+	switch kind {
+	case parser.AutoInteger:
 		return strconv.Itoa(r.IntN(4))
+	case parser.AutoFloat:
+		return strconv.Itoa(r.IntN(4)) + testfw.Pick(r, []string{".0", ".5"})
 	}
 	return "'" + testfw.Pick(r, []string{"a", "ab", "b", "", "0", "it\\'s"}) + "'"
 }
@@ -137,6 +144,8 @@ func fillTemplate(r *rand.Rand, tmpl string) string {
 			b.WriteString(literal(r, parser.AutoInteger))
 		case '@':
 			b.WriteString(literal(r, parser.AutoString))
+		case '%':
+			b.WriteString(literal(r, parser.AutoFloat))
 		default:
 			b.WriteRune(c)
 		}

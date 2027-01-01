@@ -81,6 +81,9 @@ func writeGateFixture(t *testing.T, n int) *Engine {
 	eng := NewEngineWithOptions(g, EngineOptions{DisableBitmapIntersection: true})
 	// The re-anchor counter counts only on engines that ask for it (rmp #3370).
 	eng.countMemoHitsForTest = true
+	// The hash join tests of this file join on the indexed sid, which the index
+	// nested-loop join would serve (rmp #4216).
+	eng.disableIndexNestedLoopForTest = true
 	// drain() rather than a bare RunAny: an abandoned Result is collected by a
 	// later forced GC and counted by TestResult_Close_DisarmsFinalizer, which
 	// samples the process-global leak counter across its own GC. Discarding the

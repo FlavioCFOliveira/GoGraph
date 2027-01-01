@@ -369,13 +369,17 @@ func TestPrefixSeekDifferentialNegatives(t *testing.T) {
 		name  string
 		query string
 		want  []string
+		// other is the range of another condition, which finds the nodes in both arms.
+		other string
 	}{{
 		// The single most dangerous shape: the complement is not a range.
 		name:  "negated_prefix",
 		query: lbl + `NOT p.name STARTS WITH "name000" RETURN p.name`,
 		want:  negatedOracle("name000"),
 	}, {
+		// The negated prefix gives no bound; the range beside it does (rmp #4256).
 		name:  "negated_prefix_in_conjunction",
+		other: `range=-inf.."name0100"(excl)`,
 		query: lbl + `NOT p.name STARTS WITH "name000" AND p.name < "name0100" RETURN p.name`,
 		want: func() []string {
 			out := make([]string, 0, 16)
@@ -441,11 +445,17 @@ func TestPrefixSeekDifferentialNegatives(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Explain %s: %v", arm, err)
 				}
-				if strings.Contains(plan, "NodeByIndexRangeScan") {
-					t.Fatalf("%s arm must NOT seek for this shape\nplan:\n%s", arm, plan)
-				}
-				if !strings.Contains(plan, "NodeByLabelScan") {
-					t.Fatalf("%s arm: expected the label-scan plan\nplan:\n%s", arm, plan)
+				if tc.other != "" {
+					if !strings.Contains(plan, tc.other) {
+						t.Fatalf("%s arm: no seek of %s\nplan:\n%s", arm, tc.other, plan)
+					}
+				} else {
+					if strings.Contains(plan, "NodeByIndexRangeScan") {
+						t.Fatalf("%s arm must NOT seek for this shape\nplan:\n%s", arm, plan)
+					}
+					if !strings.Contains(plan, "NodeByLabelScan") {
+						t.Fatalf("%s arm: expected the label-scan plan\nplan:\n%s", arm, plan)
+					}
 				}
 				assertSameStrings(t, arm+" vs Go oracle", runPrefixRows(t, eng, tc.query, nil), tc.want)
 			}

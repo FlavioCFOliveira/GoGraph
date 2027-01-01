@@ -8,7 +8,7 @@
 |    └─ Projection                             |        - | c.name, n   |
 |       └─ EagerAggregation                    |        - | c.name, n   |
 |          └─ Selection                        |        - | __anon_0, c |
-|             └─ Expand (p)-[:LIVES_IN]->(c)   |       12 | __anon_0, c |
+|             └─ Expand (p)-[:LIVES_IN]->(c)   |      ~12 | __anon_0, c |
 |                └─ NodeByLabelScan [p:Person] |       12 | p           |
 +----------------------------------------------+----------+-------------+
 
@@ -18,6 +18,6 @@ ProduceResults
    └─ Projection
       └─ EagerAggregation
          └─ Selection
-            └─ Expand (p)-[:LIVES_IN]->(c) (est. rows=12, exact)
+            └─ Expand (p)-[:LIVES_IN]->(c) (est. rows~12, sample)
                └─ NodeByLabelScan [p:Person] (est. rows=12, exact)
 

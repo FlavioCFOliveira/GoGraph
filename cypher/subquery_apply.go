@@ -132,7 +132,7 @@ func liftProjectionSubqueries(
 		// it across executions (rmp #3097), keyed on the first item as
 		// buildIRProjection keys it.
 		if bp == nil {
-			rs := bopts.projGeneralRowSchema(&items[0], schema)
+			rs := bopts.projInputSchema(&items[0], schema).withWalk()
 			// One use serves every name: it is never written after this point.
 			use := &nodeScalarUse{needsWholeNode: true, nodeRefOnly: true}
 			uses := make(map[string]*nodeScalarUse, len(rs.walk))

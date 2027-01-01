@@ -41,7 +41,8 @@ import (
 )
 
 // clauseKeywordsControl is the keyword set the pre-change switch listed, in the
-// order it listed them.
+// order it listed them. Since rmp #4248 four of the kinds are told apart that were
+// all clauseHoistOff.
 var clauseKeywordsControl = []string{
 	"MATCH", "WHERE",
 	"RETURN", "WITH", "CREATE", "MERGE", "DELETE", "DETACH", "SET",
@@ -55,8 +56,13 @@ func classifyClauseKeywordControl(tok string) clauseKind {
 	switch strings.ToUpper(tok) {
 	case "MATCH", "WHERE":
 		return clauseHoistOn
-	case "RETURN", "WITH", "CREATE", "MERGE", "DELETE", "DETACH", "SET",
-		"REMOVE", "UNWIND", "CALL", "YIELD", "FOREACH", "OPTIONAL",
+	case "CREATE", "MERGE":
+		return clausePattern
+	case "SET":
+		return clauseSet
+	case "RETURN", "WITH":
+		return clauseProjection
+	case "DELETE", "DETACH", "REMOVE", "UNWIND", "CALL", "YIELD", "FOREACH", "OPTIONAL",
 		"UNION", "ON", "ORDER", "SKIP", "LIMIT", "FOR", "ADD", "DROP":
 		return clauseHoistOff
 	}

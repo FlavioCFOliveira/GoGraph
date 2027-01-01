@@ -12,7 +12,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -56,13 +55,19 @@ func TestPagedOutcomeTailErrReportsDiscardedTornTail(t *testing.T) {
 	})
 
 	t.Run("torn tail", func(t *testing.T) {
-		// Cut one byte off the active segment: its last frame is torn.
-		seg := activeSegment(t, filepath.Join(torn, paged.WALFileName))
-		fi, err := os.Stat(seg)
+		// Cut one byte off the last frame, and the zeros after it.
+		walPath := filepath.Join(torn, paged.WALFileName)
+		lg, err := wal.OpenLogWithOptions(walPath, wal.LogOptions{FrameVersion: wal.PagedVersion})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Truncate(seg, fi.Size()-1); err != nil {
+		for range lg.Frames() {
+		}
+		no, end := lg.TailSegment()
+		if err := lg.TailError(); err != nil || end == 0 {
+			t.Fatalf("the image's log ends at %d of segment %d with %v", end, no, err)
+		}
+		if err := os.Truncate(wal.SegmentPath(walPath, no), end-1); err != nil {
 			t.Fatal(err)
 		}
 		r, err := t3489Open(ctx, t, torn)
@@ -118,46 +123,4 @@ func tailErrCopy(t *testing.T, src, dst string) {
 			t.Fatal(err)
 		}
 	}
-}
-
-// activeSegment returns the segment of the WAL at walPath that holds its last
-// frame: the highest-numbered segment longer than an empty spare.
-func activeSegment(t *testing.T, walPath string) string {
-	t.Helper()
-	entries, err := os.ReadDir(wal.SegmentDir(walPath))
-	if err != nil {
-		t.Fatal(err)
-	}
-	type seg struct {
-		path string
-		size int64
-	}
-	var segs []seg
-	minSize := int64(-1)
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		fi, err := e.Info()
-		if err != nil {
-			t.Fatal(err)
-		}
-		segs = append(segs, seg{filepath.Join(wal.SegmentDir(walPath), e.Name()), fi.Size()})
-		if minSize < 0 || fi.Size() < minSize {
-			minSize = fi.Size()
-		}
-	}
-	slices.SortFunc(segs, func(a, b seg) int {
-		if a.path < b.path {
-			return -1
-		}
-		return 1
-	})
-	for i := len(segs) - 1; i >= 0; i-- {
-		if segs[i].size > minSize || len(segs) == 1 {
-			return segs[i].path
-		}
-	}
-	t.Fatalf("no WAL segment holds a frame: %v", segs)
-	return ""
 }

@@ -17,7 +17,7 @@ import (
 )
 
 // atNewUndoPage is a metrics backend that calls do once, when a transaction has logged its new
-// undo page and not yet its TX_BEGIN. The goroutines of the store count too.
+// undo page and not yet its TXHDR. The goroutines of the store count too.
 type atNewUndoPage struct{ do atomic.Pointer[func()] }
 
 func (b *atNewUndoPage) IncCounter(name string, _ uint64) {
@@ -32,9 +32,9 @@ func (*atNewUndoPage) ObserveLatency(string, time.Duration) {}
 func (*atNewUndoPage) SetGauge(string, float64)             {}
 
 // TestCheckpointBeforeTxBegin takes a checkpoint between the first record of a transaction, the
-// UNDO_PAGE_INIT of its new undo page, and its TX_BEGIN. The checkpoint does not list the
+// UNDO_PAGE_INIT of its new undo page, and the one with its TXHDR. The checkpoint does not list the
 // transaction, which has written nothing. After a crash the transaction is still rolled back,
-// as its TX_BEGIN lies behind the capture. Not parallel: it installs the metrics backend of
+// as its TXHDR lies behind the capture. Not parallel: it installs the metrics backend of
 // the process.
 func TestCheckpointBeforeTxBegin(t *testing.T) {
 	testfw.Begin(t)
@@ -123,7 +123,7 @@ func TestCheckpointBeforeTxBegin(t *testing.T) {
 }
 
 // requireBetween checks in the log of dir that the last checkpoint was captured between the
-// UNDO_PAGE_INIT and the TX_BEGIN of txid, and does not list it.
+// UNDO_PAGE_INIT and the TXHDR of txid, and does not list it.
 func requireBetween(t *testing.T, dir string, txid uint64) {
 	t.Helper()
 	lg, err := wal.OpenLogWithOptions(filepath.Join(dir, "wal"), wal.LogOptions{FrameVersion: wal.PagedVersion})
@@ -140,7 +140,7 @@ func requireBetween(t *testing.T, dir string, txid uint64) {
 		switch {
 		case rv.Type() == wal.RecUndoPageInit && rv.TxID() == txid:
 			initAt = f.Pos
-		case rv.Type() == wal.RecTxBegin && rv.TxID() == txid:
+		case rv.Type() == wal.RecWrite && rv.TxID() == txid && beginAt == 0: // it brings the TXHDR (rmp #4252)
 			beginAt = f.Pos
 		case rv.Type() == wal.RecCheckpoint:
 			v, err := wal.DecodeCheckpointMain(rv.Main())
@@ -160,6 +160,6 @@ func requireBetween(t *testing.T, dir string, txid uint64) {
 		t.Fatal(err)
 	}
 	if initAt == 0 || initAt >= capture || capture > beginAt || listed {
-		t.Fatalf("UNDO_PAGE_INIT at %d, capture at %d, TX_BEGIN at %d, listed %t: not the case to test", initAt, capture, beginAt, listed)
+		t.Fatalf("UNDO_PAGE_INIT at %d, capture at %d, TXHDR at %d, listed %t: not the case to test", initAt, capture, beginAt, listed)
 	}
 }

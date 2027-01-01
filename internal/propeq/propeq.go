@@ -33,18 +33,10 @@ func Equal(a, b value.PropertyValue) bool {
 	switch a.Kind() {
 	case value.PropInt64:
 		x, _ := a.Int64()
-		if y, ok := b.Int64(); ok {
-			return x == y
-		}
-		y, ok := b.Float64()
-		return ok && intEqualsFloat(x, y)
+		return EqualInt64(b, x)
 	case value.PropFloat64:
 		x, _ := a.Float64()
-		if y, ok := b.Float64(); ok {
-			return x == y
-		}
-		y, ok := b.Int64()
-		return ok && intEqualsFloat(y, x)
+		return EqualFloat64(b, x)
 	case value.PropString:
 		x, _ := a.String()
 		y, ok := b.String()
@@ -82,6 +74,26 @@ func Equal(a, b value.PropertyValue) bool {
 		return ok && slices.EqualFunc(x, y, Equal)
 	}
 	return false
+}
+
+// EqualInt64 is [Equal] of a and the integer i, for a caller that has i without a value around
+// it.
+func EqualInt64(a value.PropertyValue, i int64) bool {
+	if x, ok := a.Int64(); ok {
+		return x == i
+	}
+	x, ok := a.Float64()
+	return ok && intEqualsFloat(i, x)
+}
+
+// EqualFloat64 is [Equal] of a and the float f, for a caller that has f without a value around
+// it.
+func EqualFloat64(a value.PropertyValue, f float64) bool {
+	if x, ok := a.Float64(); ok {
+		return x == f
+	}
+	x, ok := a.Int64()
+	return ok && intEqualsFloat(x, f)
 }
 
 // intEqualsFloat reports whether i and f are the same number.

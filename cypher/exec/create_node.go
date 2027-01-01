@@ -7,23 +7,12 @@ package exec
 // the new node's NodeID to a new column in the row. When no NodeVar is given
 // the row passes through without extension.
 //
-// # Node key generation
+// # Node keys
 //
-// lpg.Graph[string, float64] uses arbitrary strings as user-facing node
-// identifiers. Cypher CREATE does not require a user-visible stable key;
-// the runtime only needs a NodeID to refer to the node downstream. We
-// generate a unique string key per created node using a monotonic counter
-// embedded in the operator. The generated key has the form
-// "__cx_<hex>" and is stored as a hidden internal key; downstream
-// operators reference the node by the emitted NodeID (IntegerValue), not
-// by the string key.
-//
-// The counter is process-local; across process restarts it would reset to
-// zero and collide with __cx_<hex> keys interned by an earlier process and
-// reloaded via WAL / snapshot recovery. To defend against that, the first
-// CreateNode.Init in each process seeds the counter from the maximum
-// __cx_<hex> suffix present in the mapper, advancing it via a CAS loop. The
-// seed runs once per process (sync.Once) so the O(N) cost is amortised.
+// Cypher names a created node by its NodeID only. A mutator whose nodes need no user key
+// ([KeylessNodeCreator], the paged engine's) is given none. For any other [GraphMutator] the
+// operators mint a unique key, "__cx_<hex>" or "__cx_merge_<hex>", from the graph's
+// [lpg.KeySequence] ([mintNodeKey]).
 //
 // # Side effects
 //
@@ -153,12 +142,11 @@ func exprScalarToProperty(v expr.Value) (lpg.PropertyValue, error) {
 }
 
 // synthKeyPrefix is the fixed prefix of every synthetic node key produced by
-// [CreateNode.freshNodeKey]. Kept as a constant so the sequence-seeding scan in
-// [maxSynthKeySuffix] and the formatter in [CreateNode.freshNodeKey] cannot
-// drift apart.
+// [mintNodeKey]. Kept as a constant so the sequence-seeding scan in
+// [maxSynthKeySuffix] and the formatter in [mintNodeKey] cannot drift apart.
 const synthKeyPrefix = synthkey.Prefix
 
-// mergeKeyInfix is the extra segment [Merge.freshNodeKey] inserts between
+// mergeKeyInfix is the extra segment the MERGE operators give [mintNodeKey] between
 // synthKeyPrefix and the hex counter, so merge-created keys take the form
 // "__cx_merge_<hex>" while CreateNode keys are "__cx_<hex>". Both operators
 // draw from the target graph's [lpg.KeySequence]; the infix only distinguishes
@@ -201,7 +189,7 @@ type CreateNode struct {
 	// and this scratch never alias past the return.
 	childRow Row
 	// propScratch is the conversion buffer of the one-write creation
-	// ([addNodeWith]), reused across rows.
+	// ([createNode]), reused across rows.
 	propScratch []PropEntry
 }
 
@@ -277,7 +265,7 @@ func (op *CreateNode) WithParams(params map[string]expr.Value) (*CreateNode, err
 	}
 	props, err := propMapWithParams(op.propsMap, params, false)
 	if err != nil {
-		return nil, fmt.Errorf("exec: CreateNode: parse properties %q: %w", propMapText(op.propsMap), err)
+		return nil, fmt.Errorf("exec: CreateNode: parse properties %q: %w", propMapTextAsWritten(op.propsMap, params), err)
 	}
 	op.params = params
 	op.props = props
@@ -336,14 +324,13 @@ func (op *CreateNode) Next(out *Row) (bool, error) {
 
 	// UNIQUE is reserved inside SetNodeProperty, at the mutator choke point
 	// (rmp #2358). The labels are attached BEFORE any property is written
-	// ([addNodeWith]), so the property write sees the node's full label set and
+	// ([createNode]), so the property write sees the node's full label set and
 	// reserves under exactly the constraints the new node is subject to. A
 	// violation aborts the statement, and the storage abort (the paged engine
 	// writes the node, its labels and its properties as one record version)
 	// removes the partially built node, so the CREATE is still
 	// all-or-nothing.
-	nodeKey := op.freshNodeKey()
-	nodeID, err := addNodeWith(op.mutator, nodeKey, op.labels, props, &op.propScratch)
+	nodeID, err := createNode(op.mutator, "", op.labels, props, &op.propScratch)
 	if err != nil {
 		return false, err
 	}
@@ -394,13 +381,6 @@ func mergeProps(static []propLiteral, fn PropsEvalFn, row Row) ([]propLiteral, e
 		merged = append(merged, propLiteral{key: dp.Key, value: dp.Value})
 	}
 	return merged, nil
-}
-
-// freshNodeKey returns a "__cx_<hex>" key that op.mutator's graph does not
-// hold (see [mintNodeKey]). The key is never visible to Cypher callers; only
-// the NodeID is emitted into the row.
-func (op *CreateNode) freshNodeKey() string {
-	return mintNodeKey(op.mutator, "")
 }
 
 // maxMintStep caps the stride [mintNodeKey] grows to while skipping keys the
@@ -484,9 +464,9 @@ func mintNodeKey(m GraphMutator, infix string) string {
 //
 // Cost is O(N) over the distinct keys in the graph, once per graph. A nil
 // mutator is a no-op, so the operators stay usable in unit tests built without
-// a mutator.
+// a mutator, and a [KeylessNodeCreator] needs no minted key.
 func seedNodeKeySequence(m GraphMutator) {
-	if m == nil {
+	if _, keyless := m.(KeylessNodeCreator); keyless || m == nil {
 		return
 	}
 	m.KeySequence().SeedOnce(func() uint64 { return maxSynthKeySuffix(m) })
@@ -510,8 +490,7 @@ func maxSynthKeySuffix(m GraphMutator) uint64 {
 }
 
 // parseSynthKeySuffix returns the numeric hex suffix of a synthetic node key
-// minted by either [CreateNode.freshNodeKey] (form "__cx_<hex>") or
-// [Merge.freshNodeKey] (form "__cx_merge_<hex>"). It returns (0, false) when
+// minted for either CREATE (form "__cx_<hex>") or MERGE (form "__cx_merge_<hex>"). It returns (0, false) when
 // key does not match either synthetic-key pattern, when the suffix is empty,
 // or when the suffix is not a valid hexadecimal uint64.
 //

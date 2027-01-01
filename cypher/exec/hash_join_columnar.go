@@ -20,7 +20,7 @@ package exec
 //   - drains the build child COLUMN-MAJOR via [ChunkProducer.FillChunk] into an
 //     owned buffer chunk that grows across batches (no per-row Row box on the
 //     build side);
-//   - retains only ROW-IDS in the hash buckets (hash → []int32), indexing into
+//   - retains only ROW-IDS in the hash table ([joinTable]), indexing into
 //     that column-major buffer, so a matched build row is late-materialised from
 //     its columns at emit time rather than snapshotted up front (DuckDB
 //     PhysicalHashJoin / Velox HashBuild);
@@ -84,17 +84,14 @@ type ColumnarHashJoin struct {
 	probeFn KeyFn
 
 	// build table (column-major). buildBuf retains only joinable build rows;
-	// table maps a canonical key hash to their row-ids; keyCol holds each
-	// buffered row's evaluated key for the exact per-bucket Equal re-verify.
+	// table finds their row-ids by the key.
 	buildBuf     *Chunk
 	buildScratch *Chunk
-	table        map[uint64][]int32
-	keyCol       []expr.Value
+	table        joinTable
 
 	// probe streaming state.
 	probeScratch *Chunk
-	probeKey     expr.Value
-	bucket       []int32
+	matches      joinProbe // the walk over the build rows for the active probe row
 
 	// keyScratch is the single reused Row that BoxRow fills for a KeyFn call, so
 	// no per-row Row is allocated to evaluate a key. outBuf is the reused row-mode
@@ -114,9 +111,10 @@ type ColumnarHashJoin struct {
 	probeCols int
 
 	probeLen    int // rows in the current probe batch
-	probeRowCur int // next unread row index within probeScratch
-	probeCurRow int // active probe row (its bucket is being scanned)
-	bucketIdx   int // next index into bucket to test
+	probeAhead  readAhead
+	probeErr    error // that ended the fill of the batch; it follows the rows before it
+	probeRowCur int   // next unread row index within probeScratch
+	probeCurRow int   // active probe row (its matches are being emitted)
 
 	// emitted is the CUMULATIVE row count across FillChunk calls, and it drives
 	// the periodic cancellation check (rmp #2261).
@@ -146,7 +144,7 @@ type ColumnarHashJoin struct {
 
 	buildOnLeft  bool
 	built        bool
-	activeProbe  bool // a probe row's bucket is loaded and being scanned
+	activeProbe  bool // the matches of a probe row are being emitted
 	probeScanEOS bool // the probe child has been fully drained
 }
 
@@ -271,20 +269,17 @@ func (op *ColumnarHashJoin) WithByteBudget(maxBytes int64, estimateRow func(Row)
 // Init initialises both child plans and resets join state.
 func (op *ColumnarHashJoin) Init(ctx context.Context) error {
 	op.ctx = ctx
-	op.table = nil
+	op.table.release()
 	op.buildBuf = nil
 	op.buildScratch = nil
 	op.probeScratch = nil
-	op.keyCol = op.keyCol[:0]
-	op.bucket = nil
-	op.probeKey = nil
 	op.built = false
 	op.activeProbe = false
 	op.probeScanEOS = false
+	op.probeAhead, op.probeErr = readAhead{}, nil
 	op.probeLen = 0
 	op.probeRowCur = 0
 	op.probeCurRow = 0
-	op.bucketIdx = 0
 	op.emitted = 0
 	op.outBuf = op.outBuf[:0]
 	op.budget.begin(ctx, memColumnarHashEntry)
@@ -311,13 +306,7 @@ func (op *ColumnarHashJoin) buildTable() error {
 	bufCap := buildBufCap(op.build)
 	op.buildBuf = op.build.NewOutputChunk(bufCap)
 	op.buildScratch = op.build.NewOutputChunk(streamBatchCap(op.build))
-	// Pre-size the parallel key column to the same bound so it does not reallocate
-	// geometrically as joinable rows accrue (keeps B/op flat vs the row-mode join,
-	// whose keys live in the bucket slices — #2105 byte gate).
-	if cap(op.keyCol) < bufCap {
-		op.keyCol = make([]expr.Value, 0, bufCap)
-	}
-	op.table = make(map[uint64][]int32)
+	op.table.start(bufCap)
 	var iter int
 	for {
 		op.buildScratch.Reset()
@@ -340,6 +329,7 @@ func (op *ColumnarHashJoin) buildTable() error {
 			}
 		}
 	}
+	op.table.link()
 	op.built = true
 	return nil
 }
@@ -357,16 +347,16 @@ func (op *ColumnarHashJoin) retainBuildRow(row int) error {
 	if isUnjoinableKey(key) {
 		return nil
 	}
+	if op.table.len() == maxJoinRows {
+		return ErrHashJoinMemoryExceeded
+	}
 	if op.budget.charge(op.keyScratch) {
 		return op.budget.fail(ErrHashJoinMemoryExceeded)
 	}
 	for j := 0; j < op.buildCols; j++ {
 		op.buildScratch.CopyCellTo(j, row, op.buildBuf, j)
 	}
-	id := int32(op.buildBuf.Len() - 1)
-	op.keyCol = append(op.keyCol, key)
-	h := canonicalKeyHash(key)
-	op.table[h] = append(op.table[h], id)
+	op.table.add(key)
 	return nil
 }
 
@@ -417,6 +407,7 @@ func (op *ColumnarHashJoin) FillChunk(dst *Chunk, maxRows int) (int, error) {
 			return 0, err
 		}
 	}
+	op.probeAhead.want = maxRows
 	n := 0
 	for n < maxRows {
 		if op.emitted&4095 == 0 && op.emitted > 0 {
@@ -444,19 +435,12 @@ func (op *ColumnarHashJoin) FillChunk(dst *Chunk, maxRows int) (int, error) {
 // both emit exactly the same sequence of matches; only the emit step differs.
 func (op *ColumnarHashJoin) nextMatch() (probeRow int, buildID int32, ok bool, err error) {
 	for {
-		// Drain the current bucket against the active probe row, verifying each hit
-		// with the exact openCypher comparator (never Go ==).
+		// Emit the matches of the active probe row.
 		if op.activeProbe {
-			for op.bucketIdx < len(op.bucket) {
-				id := op.bucket[op.bucketIdx]
-				op.bucketIdx++
-				if expr.IsTruthy(op.keyCol[id].Equal(op.probeKey)) {
-					return op.probeCurRow, id, true, nil
-				}
+			if row, ok := op.table.next(&op.matches); ok {
+				return op.probeCurRow, int32(row), true, nil
 			}
 			op.activeProbe = false
-			op.bucket = nil
-			op.bucketIdx = 0
 		}
 		r, has, perr := op.pullProbeRow()
 		if perr != nil {
@@ -473,10 +457,8 @@ func (op *ColumnarHashJoin) nextMatch() (probeRow int, buildID int32, ok bool, e
 		if isUnjoinableKey(key) {
 			continue // NULL/NaN probe key matches nothing — skip without a lookup
 		}
-		op.probeKey = key
 		op.probeCurRow = r
-		op.bucket = op.table[canonicalKeyHash(key)]
-		op.bucketIdx = 0
+		op.matches = op.table.probe(key)
 		op.activeProbe = true
 	}
 }
@@ -498,17 +480,20 @@ func (op *ColumnarHashJoin) pullProbeRow() (row int, has bool, err error) {
 			op.probeRowCur++
 			return r, true, nil
 		}
+		if op.probeErr != nil {
+			return 0, false, op.probeErr
+		}
 		if op.probeScanEOS {
 			return 0, false, nil
 		}
 		op.probeScratch.Reset()
-		n, ferr := op.probe.FillChunk(op.probeScratch, op.probeScratch.Cap())
+		n, ferr := op.probe.FillChunk(op.probeScratch, op.probeAhead.next(op.probeScratch.Cap()))
 		if ferr != nil {
-			return 0, false, ferr
+			op.probeScratch.truncate(n)
 		}
-		op.probeLen = n
+		op.probeLen, op.probeErr = n, ferr
 		op.probeRowCur = 0
-		if n == 0 {
+		if n == 0 && ferr == nil {
 			op.probeScanEOS = true
 			return 0, false, nil
 		}
@@ -583,13 +568,11 @@ func (op *ColumnarHashJoin) boxProbeCols(probeRow, offset int) {
 func (op *ColumnarHashJoin) Close() error {
 	buildErr := op.build.Close()
 	probeErr := op.probe.Close()
-	op.table = nil
+	op.table.release()
 	op.buildBuf = nil
 	op.buildScratch = nil
 	op.probeScratch = nil
-	op.keyCol = nil
-	op.bucket = nil
-	op.probeKey = nil
+	op.matches = joinProbe{}
 	op.outBuf = nil
 	op.budget.end()
 	if buildErr != nil {

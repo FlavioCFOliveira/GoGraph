@@ -154,8 +154,8 @@ type BackendReader[N comparable] interface {
 	RelsTo(ctx context.Context, dst graph.NodeID) ([]BackendRel, error)
 	// NodeExists reports whether node id exists.
 	NodeExists(ctx context.Context, id graph.NodeID) (bool, error)
-	// NodeKeyOf returns the user key of node id; ok is false when it has
-	// none.
+	// NodeKeyOf returns the user key of node id, stored or derived; ok is false
+	// when it has none.
 	NodeKeyOf(ctx context.Context, id graph.NodeID) (N, bool, error)
 	// RelPropertiesOf returns the properties of relationship rel, nil when
 	// none.
@@ -182,6 +182,11 @@ type BackendWriter[N comparable, W any] interface {
 	BackendReader[N]
 	// MergeNode returns the id of the node keyed n, creating it when absent.
 	MergeNode(ctx context.Context, n N) (graph.NodeID, error)
+	// CreateNode creates the node keyed n with labels and props in one write and returns its
+	// id and true. When a node has the key, it returns the id of that node and false, and
+	// changes nothing. A repeated label counts once, a repeated property key keeps its last
+	// value. labels and props are read during the call only.
+	CreateNode(ctx context.Context, n N, labels []string, props []Property) (graph.NodeID, bool, error)
 	// DeleteNode deletes node id, which must have no relationship.
 	DeleteNode(ctx context.Context, id graph.NodeID) error
 	// AddLabel adds label name to node id; a no-op when present.

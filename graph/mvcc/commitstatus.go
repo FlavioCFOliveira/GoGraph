@@ -117,6 +117,10 @@ const (
 	// so the bit is free there.
 	stCommitting = 1 << (stKindShift - 1)
 	maxStateTS   = stTSMask
+	// wordStride is the distance between the first streams of two ownership
+	// words, taken modulo 64 ([CommitStatus.tryBegin]). It is odd, so the first
+	// streams of 64 words are all different modulo 64, and those of 8 words modulo 8.
+	wordStride   = 17
 	minWaitSleep = 20 * time.Microsecond
 	maxWaitSleep = time.Millisecond
 	spinYields   = 32
@@ -518,6 +522,18 @@ func (t *CommitStatus) Begin(ctx context.Context, flags uint64) (uint64, *Commit
 	}
 }
 
+// TryBegin is [CommitStatus.Begin] that does not wait: ok is false, and nothing has changed, when
+// other writers wait for a stream or none is ready.
+func (t *CommitStatus) TryBegin(flags uint64) (txid uint64, info *CommitInfo, ok bool, err error) {
+	if flags&^txFlagBits != 0 {
+		return 0, nil, false, fmt.Errorf("%w: txid flags %#x", ErrCommitStatusConfig, flags)
+	}
+	if t.queued.Load() != 0 {
+		return 0, nil, false, nil
+	}
+	return t.tryBegin(flags)
+}
+
 // purgeWait is the bound of one writer's wait for purge: the acquisition bound,
 // starting again whenever purge has freed an entry.
 type purgeWait struct {
@@ -569,6 +585,13 @@ func (t *CommitStatus) takeTurn(ctx context.Context, pw *purgeWait) error {
 // tryBegin makes one pass over the streams, starting at a random word so
 // concurrent callers spread over the ownership words. ok reports success; err
 // is set only when every stream's sequence is exhausted.
+//
+// In a word it takes the first free stream from a fixed position on, so writers use few
+// streams again and again: each stream that was ever used keeps an undo page and a head
+// that purge looks at (store/undo, space.go). The position differs from word to word,
+// because the active-transaction table picks its lock by the stream modulo 64 and the count
+// store by the stream modulo 8: with one position for all, a few writers met on the same
+// locks (rmp #4181).
 func (t *CommitStatus) tryBegin(flags uint64) (txid uint64, info *CommitInfo, ok bool, err error) {
 	if t.exhausted.Load() >= int64(t.serve) {
 		return 0, nil, false, ErrTxIDExhausted
@@ -587,7 +610,8 @@ func (t *CommitStatus) tryBegin(flags uint64) (txid uint64, info *CommitInfo, ok
 			if free == 0 {
 				break
 			}
-			b := bits.TrailingZeros64(free)
+			first := w * wordStride % 64
+			b := (first + bits.TrailingZeros64(bits.RotateLeft64(free, -first))) % 64
 			if !t.owned[w].bits.CompareAndSwap(cur, cur|1<<uint(b)) {
 				continue
 			}

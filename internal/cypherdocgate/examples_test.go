@@ -228,10 +228,11 @@ var fixtures = map[string]fixture{
 // documented example that references $x must find x here.
 func commonParams() map[string]any {
 	return map[string]any{
-		"email": "a@example.com",
-		"name":  "Alice",
-		"age":   30,
-		"id":    1,
+		"email":  "a@example.com",
+		"emails": []any{"a@example.com", "b@example.com"},
+		"name":   "Alice",
+		"age":    30,
+		"id":     1,
 		// items is a list of maps because the bulk-ingest example reads
 		// item.sku and item.price from each element.
 		"items": []any{

@@ -240,8 +240,9 @@ Readers refuse an input line that is not valid UTF-8 with an error wrapping `jso
 **An export never leaves out nodes, labels, types or properties in silence** (rmp #4069). `csv.WriteStore`,
 `dot.WriteStore`, and `WriteStore` of GraphML and JSON Lines, which write keys, relationships and weights, fail with
 `ErrLossy` of their package before they write anything, and the error names what would be lost. `Options.AllowLoss` of CSV
-and DOT allows it; for the other two use `WriteStoreWithProps`. A store with a node that has no key is refused with
-`ErrUnkeyedNode`. Indexes and constraints are not data: create them again after an import.
+and DOT allows it; for the other two use `WriteStoreWithProps`. A node that Cypher created has no stored key; its
+key is derived from the store, the id and the epoch of the node ([design](design-derived-node-keys.md)). A node without any
+key would be refused with `ErrUnkeyedNode`; no store with string keys has one. Indexes and constraints are not data: create them again after an import.
 
 `Write` takes an adjacency list, which has keys, edges and weights only, and `ReadInto` gives one: it leaves out the
 labels, types and properties of the file, or refuses JSON Lines with property records. Use `ReadWithProps`.
@@ -473,8 +474,9 @@ func copyGraph(ctx context.Context, from *paged.Graph[string, float64], to *page
 node:** its labels are added, a property replaces the one of its name, and every relationship of the file is added, also
 when an equal one exists. Importing one file twice therefore gives its relationships twice.
 
-**A file with nodes that Cypher created goes into an empty store.** Cypher gives such a node a key of its own, `__cx_` and
-a number, which starts at one in every graph: the same key in two graphs names two nodes that have nothing in common. An
+**A file with nodes that Cypher created goes into an empty store.** Such a node has a key that the engine made, which begins with
+`__cx_`. The key names the store too, so two stores do not give the same one, except a store and a copy of it. Earlier versions
+numbered the nodes of every graph from one. So the same key in two graphs can name two nodes that have nothing in common. An
 import that meets such a key in a store that has it fails with `ErrGeneratedKey` of its package. So does one whose file
 declares such a node twice, as two exports joined into one file do; `ReadInto`, `ReadWithProps`, `BuildStore` and the
 nodes file of `gograph-import` refuse that too (rmp #4070). A key of that form that a program chose itself is treated in the same way.
@@ -485,7 +487,7 @@ nodes file of `gograph-import` refuse that too (rmp #4070). A key of that form t
   reader has seen any of it. A process that ends during an import leaves nothing behind either: begin again.
 * **CSV has no records of nodes**, so two CSV exports joined into one file cannot be told from one. Do not join files with
   generated keys.
-* After an import into an empty store, Cypher gives new nodes keys that the store does not have.
+* After an import, Cypher gives new nodes keys that the store does not have, also in a copy of the store the file came from.
 * To add such data to a store that is in use, give its nodes keys of your own: create them with `lpg.Graph.AddNode` or in
   a file with other keys.
 

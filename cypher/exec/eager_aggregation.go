@@ -100,6 +100,7 @@ type EagerAggregation struct {
 	chunkKeyVals [][]expr.Value
 	kernels      []aggKernel
 
+	keyBuf       []expr.Value              // the key of the row in hand; see getOrCreate
 	keyCols      []int                     // column indices that form the group key
 	aggFactories []funcs.AggregatorFactory // one factory per aggregate expression
 	budget       byteBudget                // estimated-byte cap on retained group keys (#1841)
@@ -259,6 +260,7 @@ func (op *EagerAggregation) Close() error {
 	op.chunkKeyVals = nil
 	op.kernels = nil
 	op.scratch = nil
+	op.keyBuf = nil
 	op.budget.end()
 	return op.child.Close()
 }
@@ -353,8 +355,11 @@ func (op *EagerAggregation) consume() error {
 // a new entry if absent, and returns the entry. Returns ErrAggMemoryExceeded
 // if the group cap is reached.
 func (op *EagerAggregation) getOrCreate(row Row) (*groupEntry, error) {
-	// Extract key columns.
-	keyVals := make([]expr.Value, len(op.keyCols))
+	// Extract key columns, into a buffer of the operator: only a new group keeps them.
+	if len(op.keyBuf) != len(op.keyCols) {
+		op.keyBuf = make([]expr.Value, len(op.keyCols))
+	}
+	keyVals := op.keyBuf
 	for i, col := range op.keyCols {
 		if col < len(row) {
 			keyVals[i] = row[col]
@@ -387,7 +392,7 @@ func (op *EagerAggregation) getOrCreate(row Row) (*groupEntry, error) {
 		op.budget.bindAggregator(aggs[i])
 	}
 
-	entry := &groupEntry{keyVals: keyVals, aggs: aggs}
+	entry := &groupEntry{keyVals: slices.Clone(keyVals), aggs: aggs}
 	op.groups[h] = append(bucket, entry)
 	op.order = append(op.order, entry)
 	return entry, nil

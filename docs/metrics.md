@@ -462,7 +462,7 @@ counters as deltas since the previous publication. See
 | --- | --- | --- |
 | `store.pagecache.hits` | counter | Faults that found the page resident. |
 | `store.pagecache.faults` | counter | Faults that read the page from its data file. |
-| `store.pagecache.bytes_read` / `.bytes_written` | counter | Data-file bytes read (faults and prefetch) / written (pages × 16 KiB). |
+| `store.pagecache.bytes_read` / `.bytes_written` | counter | Data-file bytes read (faults, prefetch and the runs of neighbouring pages that scans and expansions read ahead) / written (pages × 16 KiB). |
 | `store.pagecache.flushes` | counter | Page writes completed by `Pager.WriteBack` (write-back workers, rings, checkpoint). |
 | `store.pagecache.write.errors` | counter | Page writes that failed (`ENOSPC` included). |
 | `store.pagecache.evictions{state}` | counter | Evictions; `state` = `clean` or `dirty` (written back first). |
@@ -570,7 +570,7 @@ store, emits none of them.
 | ------------------------- | ------------------------------------------------------------------------------- |
 | `cypher.Run`              | Full latency of `Engine.Run` (parse + plan + materialise) per query.            |
 | `cypher.RunInTx`          | Full latency of `Engine.RunInTx` (parse + plan + write-tx materialise).         |
-| `cypher.result.leaked`    | Count of `*Result` values collected by the GC without an explicit `Close` call. |
+| `cypher.result.leaked`    | Count of `*Result` values collected by the GC without an explicit `Close` call. Small materialised results share one finalizer in groups of up to 64: a dropped one is counted once its whole group is collected. |
 | `cypher.result.leaked.panics` | Panics recovered while such a dropped `*Result` was closed. |
 | `cypher.parallel.worker.panics` | Panics recovered in the workers of a parallel scan. Each ends its statement with `ErrInternalPanic`, which also counts in the `.panics` series of the call, unless the result was closed first. |
 
@@ -623,8 +623,9 @@ at the query's snapshot:
 
 | Metric                             | Kind      | Description                                                                                          |
 | ---------------------------------- | --------- | ---------------------------------------------------------------------------------------------------- |
-| `cypher.countstore.lookup`         | counter   | Relationship-count estimates requested from the store.                                                |
-| `cypher.countstore.lookup.veto`    | counter   | The subset where the counter declined or the read failed, so the estimate fell back (`estFallback`).  |
+| `cypher.countstore.lookup`         | counter   | Relationship estimates by label and type that were requested.                                             |
+| `cypher.countstore.lookup.veto`    | counter   | The subset without an answer (a type that no sample can tell of, a counter that declined, a failed read), so the estimate fell back (`estFallback`). |
+| `cypher.relsample.drawn`           | counter   | Samples of a relationship type that plannings took (`cypher/rel_sample.go`).                         |
 
 Planner-statistics events (`cypher/stats_metrics.go` and `cypher/plan_qerror.go`,
 tasks #2102 and #2767, design `docs/statistics-design.md`). Statistics are
@@ -782,6 +783,7 @@ left the pool and were not returned.
 | --- | --- | --- |
 | `cypher.pool.node_id_chunk` | `cypher/exec` `nodeIDChunkPool` | Default-capacity node-id chunk handed out by the node scans. |
 | `cypher.pool.transpose_cursor` | `cypher/exec` `transposeCursorPool` | Per-vertex cursor of the transpose replay in a CSR pair build. |
+| `cypher.pool.path_arena` | `cypher/exec` `pathArenaPool` | Work arrays of one `allShortestPaths` operator: predecessor links, node levels and search levels. |
 | `search.pool.graph_buf_free_list` | `search/community` `graphBufFreeListPool` | Cross-call free list of Leiden's level graph buffers. |
 | `search.pool.agg_scratch` | `search/community` `aggScratchPool` | Leiden aggregation scratch. |
 | `search.pool.pagerank_scratch` | `search/centrality` `pageRankScratchPools` | One-shot PageRank scratch rank vector; one counter set across every capacity class. |
@@ -888,6 +890,7 @@ under the name of that variant:
 | `cypher.ExplicitTx.committed` / `cypher.ExplicitTx.rolledBack` | Counter: explicit transactions that ended that way. |
 | `cypher.ExplicitTx.serializationConflicts` / `cypher.RunInTx.serializationConflicts` | Counter: commits of an explicit transaction, and attempts of an autocommit statement, refused with `ErrSerializationConflict`. |
 | `cypher.RunInTx.mergeUniqueRaceRetries` | Counter: autocommit statements run again because a `MERGE` lost the creation of a UNIQUE value to another transaction. |
+| `cypher.plan_tree.builds` / `cypher.plan_tree.dropped` | Counter: operator trees built to be used again by later executions of a cached read statement, and such trees given up: after an end that was not clean, or because the indexes changed. An execution that uses a kept tree writes neither. |
 | `cypher.snapshotTooOld` | Counter: statements that failed because their snapshot was withdrawn. |
 | `cypher.Run.panics` / `cypher.RunInTx.panics` / `cypher.Explain.panics` / `cypher.ExplainLogical.panics` / `cypher.ExplainTable.panics` / `cypher.Profile.panics` / `cypher.ProfileTable.panics` / `cypher.ExplicitTx.Exec.panics` / `cypher.ExplicitTx.finish.panics` | Counter: panics turned into an error of the call. `finish` is the commit of an explicit transaction. |
 | `cypher.memory.admission.wait` | Latency: time a statement waited for memory before it ran. |
@@ -924,6 +927,8 @@ under the name of that variant:
 | `store.wal.AppendRecordFPI.errors` / `store.wal.AppendRecordRun.errors` / `store.wal.MarkCheckpoint.errors` / `store.wal.MarkFormatCurrent.errors` / `store.wal.ReclaimSegments.errors` | Counter: failures of the function. |
 | `store.wal.ReclaimSegments.segments` | Counter: segments removed below a checkpoint. |
 | `store.wal.Open.tornTailDiscarded` | Counter: opens that cut an incomplete end off the last segment. |
+| `store.wal.Open.rewrittenBytes` | Counter: bytes at the end of the log that an open wrote again because nothing proved that they were durable. It does not move at an open after a clean close; the first open of a copy writes the last segment again. |
+| `store.wal.fill.errors` | Counter: writes of zeros after the last record that failed, for example on a full disk. The commit goes on; the segment gets no more zeros. |
 | `store.wal.Decode.tornMasksData` | Counter: damaged frames with a valid frame inside the bytes they claim; reported as corruption, not as a torn end. |
 | `store.wal.Decode.embedScanBudgetExceeded` | Counter: searches for such a frame that reached their work limit. |
 | `store.wal.segment.prepareErrors` | Counter: segments that could not be created in advance; the writer creates the segment itself. |
@@ -1035,4 +1040,4 @@ under concurrent load.
 
 ---
 
-*Last reviewed: 2026-12-29 against commit `da50eb08`: the paragraph on `runtime.Goexit`; at `b146f72d` the metric names that the code gained or lost since `b581f3d6`, and the section on the backend; the other names were last checked in both directions at `b581f3d6`, and the other descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-31 against commit `405c24af`: the metrics of the planner's estimates and `cypher.pool.path_arena`; at `da50eb08`: the paragraph on `runtime.Goexit`; at `b146f72d` the metric names that the code gained or lost since `b581f3d6`, and the section on the backend; the other names were last checked in both directions at `b581f3d6`, and the other descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

@@ -28,8 +28,9 @@ import (
 // before.
 //
 // Both paths yield the same graph at key level: nodes are created in
-// first-appearance order (the order the live graph interned them in, so the
-// node ids agree too), edges in insertion order.
+// first-appearance order (the order the live graph interned them in; the node
+// ids agree too while no first label has more nodes than a record page beside
+// another label), edges in insertion order.
 
 // recordConstructor is the constructor a catalogue build closure calls: it
 // returns the empty recorder the shape writes into.
@@ -264,8 +265,8 @@ func (r *recorder[N, W]) bulkGraph(cfg adjlist.Config) (*lpg.Graph[N, W], error)
 	return g, nil
 }
 
-// bulkNodes yields the recorded nodes in index order (bulk.Build assigns the
-// node of index i the id pagefile.FirstID+i), their keys encoded with keys.
+// bulkNodes yields the recorded nodes in index order (a bulk.Rel names the
+// node of index i by pagefile.FirstID+i), their keys encoded with keys.
 func (r *recorder[N, W]) bulkNodes(keys codec.Codec[N]) iter.Seq2[*bulk.Node, error] {
 	return func(yield func(*bulk.Node, error) bool) {
 		var (

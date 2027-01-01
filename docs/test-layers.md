@@ -1276,11 +1276,9 @@ and the same recovered state. A paged store is **not** byte-reproducible:
   file headers of two stores built from the same input differ.
 - **Creation time.** Every data-file header carries `createdUnixNano`, the wall
   clock at creation (`pagefile.Create`).
-- **Synthetic node keys.** A node a Cypher `CREATE` or `MERGE` makes gets a
-  hidden key `__cx_<hex>` or `__cx_merge_<hex>` from a per-graph sequence that
-  each undo stream takes in blocks of 1 024 values; a reopen skips the unused
-  rest of every block (storage format §5.2). Which value a node gets therefore
-  depends on the stream that wrote it and on earlier reopens.
+- **Keys of nodes that Cypher creates.** They are derived from the store id, the
+  node id and the epoch of the node (`docs/design-derived-node-keys.md`), so they
+  differ from store to store.
 
 **What a test may assert instead.**
 
@@ -1458,4 +1456,4 @@ planner, algorithms) also use the RAM-drive environment; they neither gain nor l
 
 ---
 
-*Last reviewed: 2026-12-30 against commit `475e8eeb`: the external drive and its paths were compared with `Makefile`, `scripts/` and the Go settings; at `30a5e087`: the time, the override and the sampled tests of `./cypher`; the text on its CPU time was read at `67091c9b`; the layers, tags, timeouts, budgets, `make` targets and file names were compared at `e11ab547`; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-31 against commit `405c24af`: the text on the keys of nodes that Cypher creates; at `475e8eeb`: the external drive and its paths were compared with `Makefile`, `scripts/` and the Go settings; at `30a5e087`: the time, the override and the sampled tests of `./cypher`; the text on its CPU time was read at `67091c9b`; the layers, tags, timeouts, budgets, `make` targets and file names were compared at `e11ab547`; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

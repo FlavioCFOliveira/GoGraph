@@ -245,13 +245,13 @@ func (r *fref) waitFrame() waitFrame { return waitFrame{b: r.b, f: r.f} }
 // construction (callers bound offsets by PageSize).
 func (r *fref) load(i int) uint64 { return atomic.LoadUint64(&r.w[i]) }
 
-// header loads and decodes words 1–7.
-func (r *fref) header() node {
+// header loads words 1–7 and decodes them into n.
+func (r *fref) header(n *node) {
 	var w [8]uint64
 	for i := wTypeWord; i <= wLeftmost; i++ {
 		w[i] = r.load(i)
 	}
-	return decodeNode(&w)
+	decodeNode(&w, n)
 }
 
 // open makes page resident and opens it in mode: optimistic (version taken) or
@@ -380,6 +380,15 @@ func (e *env) failOrRestart(r *fref, failed *waitFrame, reason string) error {
 // in ops, then publishes the changed words to the frame with atomic stores.
 // orig keeps the image before the edit so a failed log restores the frame.
 //
+// # The whole page, or the parts of one change
+//
+// An edit of a structure modification holds the whole page in img and orig: it reads and
+// changes most of it. An edit of one leaf entry (partial, from [env.editLeaf]) copies
+// nothing at first. It reads the page through view, the latched frame itself, and its one
+// op copies only the ranges that the op changes (parts) into img and orig. The rest of img
+// is then what an earlier edit left there and is never read. An op that needs the whole
+// page, one that compacts it above all, turns the edit into a whole one first ([pageEdit.load]).
+//
 // A pageEdit is owned by one goroutine.
 type pageEdit struct {
 	img   [PageSize]byte
@@ -387,6 +396,15 @@ type pageEdit struct {
 	ops   wal.OpBuffer
 	dirty span
 	r     fref
+	// view is the page as the edit reads it: img, or the frame for a partial edit, which
+	// shows the change only once it is published. Nobody writes through it.
+	view *[PageSize]byte
+	// parts[:nparts] are the ranges that the op of a partial edit changes, of whole words
+	// and without overlap.
+	parts   [maxParts]span
+	nparts  int
+	partial bool
+	loaded  bool // img and orig hold the whole page
 	// frame is the frame of r as bytes on a little-endian host (nil
 	// otherwise): the exclusive-latch holder's plain view of its page, read by
 	// edit and storeFrom ([pagecache.Arena.Frame]'s rule).
@@ -394,6 +412,83 @@ type pageEdit struct {
 	willInit bool
 	isNew    bool
 }
+
+// maxParts bounds the ranges one op changes: the header, the slots, the entry.
+const maxParts = 3
+
+// newEdit returns an edit of r without an image.
+func (e *env) newEdit(r fref) *pageEdit {
+	pe, _ := e.edits.Get().(*pageEdit)
+	if pe == nil {
+		pe = new(pageEdit)
+	}
+	pe.r, pe.dirty, pe.willInit, pe.isNew = r, span{}, false, false
+	pe.ops.ResetFor(e.wal)
+	pe.view, pe.nparts, pe.partial, pe.loaded = &pe.img, 0, false, false
+	pe.frame = nil
+	if hostLittleEndian {
+		pe.frame = e.arena.Frame(r.f)
+	}
+	return pe
+}
+
+// editLeaf returns a partial edit of the X-latched leaf r, for one change of one entry. Where
+// the bytes of a frame are not the page image it is a whole edit.
+func (e *env) editLeaf(r fref) *pageEdit {
+	pe := e.newEdit(r)
+	if pe.frame == nil {
+		pe.load()
+		return pe
+	}
+	pe.view, pe.partial = (*[PageSize]byte)(pe.frame), true
+	return pe
+}
+
+// load gives pe the whole image of its page, before its first op. It does nothing for an
+// edit that has it.
+func (pe *pageEdit) load() {
+	if pe.loaded {
+		return
+	}
+	pe.view, pe.partial, pe.loaded = &pe.img, false, true
+	if pe.frame != nil {
+		copy(pe.img[:], pe.frame)
+	} else {
+		for i := range pageWords {
+			le.PutUint64(pe.img[8*i:], pe.r.load(i))
+		}
+	}
+	pe.orig = pe.img
+}
+
+// stage prepares an op of pe that changes the ranges parts and nothing else: a partial edit
+// copies them, and the header the op checks, into img and orig. With ok false the op needs
+// the whole page, or its operands do not fit the page and the op will refuse them.
+func (pe *pageEdit) stage(ok bool, parts ...span) error {
+	if !pe.partial {
+		return nil
+	}
+	if pe.nparts > 0 {
+		return opErr("a second change in the edit of one entry")
+	}
+	if !ok {
+		pe.load()
+		return nil
+	}
+	copy(pe.img[:HeaderBytes], pe.view[:HeaderBytes])
+	copy(pe.orig[:HeaderBytes], pe.view[:HeaderBytes])
+	for _, p := range parts {
+		p = span{p.lo &^ 7, pad8(p.hi)}
+		copy(pe.img[p.lo:p.hi], pe.view[p.lo:p.hi])
+		copy(pe.orig[p.lo:p.hi], pe.view[p.lo:p.hi])
+		pe.parts[pe.nparts] = p
+		pe.nparts++
+	}
+	return nil
+}
+
+// holeSpan returns the range of lower, upper and itemCount in the page header.
+func holeSpan() span { return span{offLower, offCount + 2} }
 
 // edit returns a pageEdit of the X-latched reference r, its image loaded.
 //
@@ -405,22 +500,8 @@ type pageEdit struct {
 // atomic loads produced; it is a single range access for the race detector
 // instead of 2,048 atomic calls and 2,048 instrumented stores (rmp #3597).
 func (e *env) edit(r fref) *pageEdit {
-	pe, _ := e.edits.Get().(*pageEdit)
-	if pe == nil {
-		pe = new(pageEdit)
-	}
-	pe.r, pe.dirty, pe.willInit, pe.isNew = r, span{}, false, false
-	pe.ops.Reset()
-	pe.frame = nil
-	if hostLittleEndian {
-		pe.frame = e.arena.Frame(r.f)
-		copy(pe.img[:], pe.frame)
-	} else {
-		for i := range pageWords {
-			le.PutUint64(pe.img[8*i:], r.load(i))
-		}
-	}
-	pe.orig = pe.img
+	pe := e.newEdit(r)
+	pe.load()
 	return pe
 }
 
@@ -431,16 +512,8 @@ var hostLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
 
 // editNew returns a pageEdit of a frame NewPage just zeroed and latched.
 func (e *env) editNew(r fref) *pageEdit {
-	pe, _ := e.edits.Get().(*pageEdit)
-	if pe == nil {
-		pe = new(pageEdit)
-	}
-	pe.r, pe.dirty, pe.willInit, pe.isNew = r, span{}, false, true
-	pe.ops.Reset()
-	pe.frame = nil
-	if hostLittleEndian {
-		pe.frame = e.arena.Frame(r.f)
-	}
+	pe := e.newEdit(r)
+	pe.isNew, pe.loaded = true, true
 	clear(pe.img[:])
 	clear(pe.orig[:])
 	return pe
@@ -449,7 +522,7 @@ func (e *env) editNew(r fref) *pageEdit {
 // done returns pe to the pool. It does not release the latch.
 func (e *env) done(pe *pageEdit) {
 	// Drop the frame references: a pooled edit outlives the store (rmp #3620).
-	pe.r, pe.frame = fref{}, nil
+	pe.r, pe.frame, pe.view = fref{}, nil, nil
 	e.edits.Put(pe)
 }
 
@@ -469,21 +542,32 @@ func (pe *pageEdit) publish() { pe.storeFrom(&pe.img) }
 // restore stores the original words of the changed range back.
 func (pe *pageEdit) restore() { pe.storeFrom(&pe.orig) }
 
-// storeFrom makes the dirty range of the frame equal to img, with atomic
-// stores (§1.3).
+// storeFrom makes the changed ranges of the frame equal to img, with atomic
+// stores (§1.3): the parts of a partial edit, the dirty range of a whole one.
+func (pe *pageEdit) storeFrom(img *[PageSize]byte) {
+	if !pe.partial {
+		pe.storeRange(img, pe.dirty)
+		return
+	}
+	for _, p := range pe.parts[:pe.nparts] {
+		pe.storeRange(img, p)
+	}
+}
+
+// storeRange makes the words of s in the frame equal to img.
 //
 // With a plain frame view (pe.frame, little-endian host) it stores only the
 // blocks of storeBlockWords words in which the frame differs from img: a
 // word already equal needs no store, and a dirty range mostly covers bytes no
-// op changed (an insert into a SLOTTED page spans the free gap between the
+// op changed (an insert of a structure modification spans the free gap between the
 // slot array and the entries: measured 631 dirty words per call against 11.5
 // changed, rmp #3597). Comparing against the frame, not orig, keeps it exact
 // whatever was stored before. Without the view it stores every dirty word.
-func (pe *pageEdit) storeFrom(img *[PageSize]byte) {
-	if pe.dirty.lo >= pe.dirty.hi {
+func (pe *pageEdit) storeRange(img *[PageSize]byte, s span) {
+	if s.lo >= s.hi {
 		return
 	}
-	lo, hi := pe.dirty.lo/8, min((pe.dirty.hi+7)/8, pageWords)
+	lo, hi := s.lo/8, min((s.hi+7)/8, pageWords)
 	if pe.frame == nil {
 		for i := lo; i < hi; i++ {
 			atomic.StoreUint64(&pe.r.w[i], le.Uint64(img[8*i:]))
@@ -514,16 +598,19 @@ func (pe *pageEdit) change() (pagecache.PageChange, error) {
 	return pagecache.PageChange{Ops: ops, Frame: pe.r.f, WillInit: pe.willInit}, nil
 }
 
-// node decodes the B+tree header of the image.
-func (pe *pageEdit) node() node {
+// node decodes the B+tree header of the page as pe reads it.
+func (pe *pageEdit) node() (n node) {
 	var w [8]uint64
 	for i := wTypeWord; i <= wLeftmost; i++ {
-		w[i] = le.Uint64(pe.img[8*i:])
+		w[i] = le.Uint64(pe.view[8*i:])
 	}
-	return decodeNode(&w)
+	decodeNode(&w, &n)
+	return n
 }
 
-// Op helpers: each applies the op to the image and records it.
+// Op helpers: each applies the op to the image and records it. The ops of one entry work on
+// a partial edit too: they name the ranges that the op of image.go reads or changes beside
+// the header. The others need the whole page.
 
 func (pe *pageEdit) put(off int, data []byte) error {
 	if err := pe.note(applyPut(&pe.img, off, data)); err != nil {
@@ -540,6 +627,13 @@ func (pe *pageEdit) putWord(off int, v uint64) error {
 }
 
 func (pe *pageEdit) slotInsert(i int, entry []byte) error {
+	_, upper, count := holeOf(pe.view)
+	lower, at := pad8(HeaderBytes+2*(count+1)), upper-len(entry)
+	// Without room in the hole the op compacts the page.
+	ok := i <= count && count < maxSlotted && upper <= PageSize && lower <= at
+	if err := pe.stage(ok, holeSpan(), span{HeaderBytes + 2*i, lower}, span{at, upper}); err != nil {
+		return err
+	}
 	if err := pe.note(applySlotInsert(&pe.img, i, entry)); err != nil {
 		return err
 	}
@@ -548,6 +642,11 @@ func (pe *pageEdit) slotInsert(i int, entry []byte) error {
 }
 
 func (pe *pageEdit) slotDelete(i int) error {
+	lower, _, count := holeOf(pe.view)
+	ok := i < count && count <= maxSlotted && lower == pad8(HeaderBytes+2*count)
+	if err := pe.stage(ok, holeSpan(), span{HeaderBytes + 2*i, lower}); err != nil {
+		return err
+	}
 	if err := pe.note(applySlotDelete(&pe.img, i)); err != nil {
 		return err
 	}
@@ -556,11 +655,45 @@ func (pe *pageEdit) slotDelete(i int) error {
 }
 
 func (pe *pageEdit) slotReplace(i int, entry []byte) error {
-	if err := pe.note(applySlotReplace(&pe.img, i, entry)); err != nil {
+	if err := pe.replaceEntry(i, entry); err != nil {
 		return err
 	}
 	pe.ops.SlotReplace(uint16(i), entry) //nolint:gosec // G115: i < count checked
 	return nil
+}
+
+// replaceEntry applies SLOT_REPLACE. In a partial edit an entry of another size is replaced by
+// the two steps of [applySlotReplace], which reads every entry of the page to know that the new
+// one will fit; here the hole has room for it.
+func (pe *pageEdit) replaceEntry(i int, entry []byte) error {
+	lower, upper, count := holeOf(pe.view)
+	if pe.partial && i < count && count <= maxSlotted && lower == pad8(HeaderBytes+2*count) {
+		slot := HeaderBytes + 2*i
+		off := slotAt(pe.view, i)
+		size, err := imgEntrySize(pe.view, off, upper)
+		switch at := upper - len(entry); {
+		case err != nil:
+		case size == len(entry):
+			if err := pe.stage(true, span{off, off + size}); err != nil {
+				return err
+			}
+			copy(pe.img[slot:slot+2], pe.view[slot:slot+2]) // the op reads it
+		case lower <= at && upper <= PageSize && checkEntry(entry) == nil:
+			if err := pe.stage(true, holeSpan(), span{slot, lower}, span{at, upper}); err != nil {
+				return err
+			}
+			if err := pe.note(applySlotDelete(&pe.img, i)); err != nil {
+				return err
+			}
+			return pe.note(applySlotInsert(&pe.img, i, entry))
+		}
+	}
+	if pe.nparts == 0 {
+		if err := pe.stage(false); err != nil {
+			return err
+		}
+	}
+	return pe.note(applySlotReplace(&pe.img, i, entry))
 }
 
 func (pe *pageEdit) slotTruncate(from int) error {
@@ -572,6 +705,11 @@ func (pe *pageEdit) slotTruncate(from int) error {
 }
 
 func (pe *pageEdit) fixedInsert(i int, entry []byte) error {
+	count, w, capacity, err := fixedGeom(pe.view)
+	ok := err == nil && i <= count && count < capacity
+	if err := pe.stage(ok, holeSpan(), span{HeaderBytes + i*w, HeaderBytes + (count+1)*w}); err != nil {
+		return err
+	}
 	if err := pe.note(applyFixedInsert(&pe.img, i, entry)); err != nil {
 		return err
 	}
@@ -580,6 +718,10 @@ func (pe *pageEdit) fixedInsert(i int, entry []byte) error {
 }
 
 func (pe *pageEdit) fixedDelete(i int) error {
+	count, w, _, err := fixedGeom(pe.view)
+	if err := pe.stage(err == nil && i < count, holeSpan(), span{HeaderBytes + i*w, HeaderBytes + count*w}); err != nil {
+		return err
+	}
 	if err := pe.note(applyFixedDelete(&pe.img, i)); err != nil {
 		return err
 	}
@@ -588,6 +730,11 @@ func (pe *pageEdit) fixedDelete(i int) error {
 }
 
 func (pe *pageEdit) fixedPut(i, off int, data []byte) error {
+	count, w, _, err := fixedGeom(pe.view)
+	at := HeaderBytes + i*w + off
+	if err := pe.stage(err == nil && i < count && off+len(data) <= w, span{at, at + len(data)}); err != nil {
+		return err
+	}
 	if err := pe.note(applyFixedPut(&pe.img, i, off, data)); err != nil {
 		return err
 	}
@@ -967,6 +1114,7 @@ func (e *env) adopt(s *smo, pe *pageEdit) error {
 	if s.n == maxSMOBlocks {
 		return errors.New("btree: structure modification touches too many pages")
 	}
+	pe.load() // a leaf from lockLeafIn has no image yet
 	s.edits[s.n] = pe
 	s.n++
 	return nil

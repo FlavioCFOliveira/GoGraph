@@ -439,69 +439,10 @@ type NodeBody struct {
 // read ([PropIter]). It does not allocate; a failed check returns an error
 // wrapping [ErrCorrupt].
 func ParseNodeBody(d NodeDescriptor, body []byte, entryBytes int, owner uint64) (NodeBody, error) {
-	if len(body) != int(d.BodyBytes) || len(body) < NodeBodyHeaderBytes {
-		return NodeBody{}, corrupt("node body length does not match its descriptor")
-	}
-	propBytes := int(binary.LittleEndian.Uint32(body))
-	groups := int(binary.LittleEndian.Uint16(body[4:]))
-	denseCount := int(binary.LittleEndian.Uint16(body[6:]))
-	labels, off, err := labelSection(d, body)
-	if err != nil {
+	var v NodeBody
+	if err := parseNodePart(d, body, entryBytes, owner, partAll, &v); err != nil {
 		return NodeBody{}, err
 	}
-	v := NodeBody{flags: d.Flags, labelCount: labels.count, labels: labels.ids, labelChain: labels.chain}
-
-	if d.Flags&BodyDenseAll != 0 {
-		if denseCount != 0 {
-			return NodeBody{}, corrupt("DENSE_ALL node lists dense types")
-		}
-	} else {
-		if denseCount > MaxDenseTypes {
-			return NodeBody{}, corrupt("dense type count above the cap")
-		}
-		sec, next, err := idSection(body, off, denseCount)
-		if err != nil {
-			return NodeBody{}, err
-		}
-		v.denseTypes, off = sec, next
-	}
-
-	if d.Flags&BodyPropsChain != 0 {
-		if propBytes != ChainRefBytes {
-			return NodeBody{}, corrupt("chained property block length is not a chain reference")
-		}
-		ref, err := DecodeChainRef(body[off:])
-		if err != nil {
-			return NodeBody{}, err
-		}
-		if ref.Total <= PropBlockMaxBytes {
-			return NodeBody{}, corrupt("chained property block below the chaining threshold")
-		}
-		v.propsChain = ref
-		off += ChainRefBytes
-	} else {
-		if propBytes > PropBlockMaxBytes || propBytes > len(body)-off {
-			return NodeBody{}, corrupt("property block beyond the body")
-		}
-		v.props = body[off : off+propBytes : off+propBytes]
-		end := off + pad8(propBytes)
-		if end > len(body) {
-			return NodeBody{}, corrupt("property block padding beyond the body")
-		}
-		if !allZero(body[off+propBytes : end]) {
-			return NodeBody{}, corrupt("property block padding not zero")
-		}
-		off = end
-	}
-
-	adj, err := ParseAdjBlock(body[off:], groups, entryBytes, owner)
-	if err != nil {
-		return NodeBody{}, err
-	}
-	if d.Flags&BodyDenseAll == 0 && len(v.denseTypes) > 0 && adj.typeIn(v.denseTypes) {
-		return NodeBody{}, corrupt("relationship type both dense and inline")
-	}
-	v.adj = adj
 	return v, nil
 }
 
@@ -576,6 +517,16 @@ func (l *NodeLabels) Count() int { return l.count }
 
 // Chain returns the label chain reference when the labels are chained.
 func (l *NodeLabels) Chain() (ChainRef, bool) { return l.chain, l.chained }
+
+// Append appends the inline label ids to dst, in ascending order, and returns the
+// extended slice. For chained labels it appends nothing: the caller reads the
+// chain.
+func (l *NodeLabels) Append(dst []uint32) []uint32 {
+	for i := 0; i < len(l.ids); i += 4 {
+		dst = append(dst, binary.LittleEndian.Uint32(l.ids[i:]))
+	}
+	return dst
+}
 
 // Has reports whether label is among the inline labels (binary search). For
 // chained labels it reports false and chained true: the caller reads the chain.

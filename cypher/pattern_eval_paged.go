@@ -51,32 +51,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
-// pagedValueNodeID is [nodeIDFromValue] on the paged engine: a node value names
-// its id; an integer or a lazy node names a node only when that node exists at
-// the reader's snapshot. A read failure is recorded on the view.
-func pagedValueNodeID(ps exec.PagedSource, v expr.Value) (graph.NodeID, bool) {
-	var id int64
-	switch t := v.(type) {
-	case expr.NodeValue:
-		return graph.NodeID(t.ID), true
-	case expr.IntegerValue:
-		id = int64(t)
-	case *expr.LazyNodeValue:
-		return graph.NodeID(t.ID()), pagedNodeExists(ps, graph.NodeID(t.ID()))
-	default:
-		return 0, false
-	}
-	if id < 0 {
-		return 0, false
-	}
-	return graph.NodeID(id), pagedNodeExists(ps, graph.NodeID(id))
-}
-
-// valueNodeID resolves v to the node it names on either engine.
-func (pe *patternEvaluator) valueNodeID(v expr.Value) (graph.NodeID, bool) {
-	return pagedValueNodeID(pe.paged, v)
-}
-
 // pagedNodePatternOK is [patternEvaluator.checkNodePattern] on the paged engine:
 // the node exists at the snapshot, carries every label of np and holds every
 // property of props with an equal value (openCypher equality).
@@ -244,7 +218,7 @@ func pagedForEachNodeID(ctx context.Context, ps exec.PagedSource, fn func(graph.
 func (pe *patternEvaluator) pagedForEachStart(ctx context.Context, startNode *ast.NodePattern, row expr.RowContext, fn func(graph.NodeID) (stop bool, err error)) error {
 	if startNode != nil && startNode.Variable != nil {
 		if v, ok := row.Get(*startNode.Variable); ok {
-			id, resolved := pe.valueNodeID(v)
+			id, resolved := pe.valueNodeID(*startNode.Variable, v, row)
 			if !resolved {
 				return nil
 			}
@@ -395,8 +369,12 @@ func (pe *patternEvaluator) startGone(start *ast.NodePattern, steps []step, row 
 	if !bound {
 		return false
 	}
-	id, ok := pe.valueNodeID(v)
-	return !ok || !pagedNodeExists(pe.paged, id)
+	id, isNode, ok := valueID(v)
+	if !ok {
+		return true
+	}
+	// A whole node may be a deleted one, so it is asked for too.
+	return (isNode || !pe.bound.binds(*start.Variable, v, row)) && !pe.nodeThere(id)
 }
 
 // pagedMatchPattern is [patternEvaluator.matchPattern] on the paged engine.
@@ -560,20 +538,6 @@ func containsToken(toks []uint32, t uint32) bool {
 	return false
 }
 
-// pagedAnchorExists reports whether node id exists at ps's snapshot; a read
-// failure is recorded on the view and reports false, which sends an
-// adjacency-answered count back to its inner plan.
-func pagedAnchorExists(ctx context.Context, ps exec.PagedSource, id graph.NodeID) bool {
-	nc := ps.PagedKernel().NodeCursor()
-	defer nc.Close()
-	ok, err := nc.Single(ctx, ps.PagedSnapshot(), uint64(id))
-	if err != nil {
-		ps.PagedReadFailed(fmt.Errorf("cypher: paged read of node %d: %w", id, err))
-		return false
-	}
-	return ok
-}
-
 // pagedOutDegree counts the outgoing relationships of anchor (self-loops once)
 // of relType when typed, whose far endpoint carries every label of farLabels,
 // at ps's snapshot, stopping at ceiling. It reads through a relationship
@@ -581,14 +545,11 @@ func pagedAnchorExists(ctx context.Context, ps exec.PagedSource, id graph.NodeID
 // dense node and the seam exposes no density test, so an absent counter
 // cannot be told from a zero degree, and the cursor is the exact path (D24).
 //
-// ok is false when the anchor does not exist at the snapshot or a read fails
-// (recorded on the view); the caller then drives its inner plan. A type or
+// The caller has made sure that the anchor exists at the snapshot. ok is false when
+// a read fails (recorded on the view); the caller then drives its inner plan. A type or
 // label that was never created yields an exact zero.
 func pagedOutDegree(ps exec.PagedSource, anchor graph.NodeID, relType string, typed bool, farLabels []string, ceiling int) (int64, bool) {
 	ctx := pagedReadContext(ps)
-	if !pagedAnchorExists(ctx, ps, anchor) {
-		return 0, false
-	}
 	ts := ps.PagedTokens()
 	var typeBuf [1]uint32
 	var types []uint32

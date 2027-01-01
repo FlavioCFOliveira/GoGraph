@@ -4,7 +4,7 @@ package cypher
 // rendering (task #2099, design docs/optimizer-activation-design.md §2.1 and
 // docs/statistics-design.md). It turns the estimate-provenance providers that
 // shipped INERT in #2076 / #2083 / #2097 / #2098 (labelCardinalityEstimate,
-// degreeCardinalityEstimate, statsEqualityEstimate, statsRangeEstimate) into a
+// relTypeCount, statsEqualityEstimate, statsRangeEstimate) into a
 // USEFUL, OBSERVABLE planner signal by annotating each operator line of
 // [Engine.Explain]'s rendered plan with an estimated row count and its
 // provenance tag (exact / stats / heuristic).
@@ -27,8 +27,8 @@ package cypher
 // [Engine.liveEstimateView], a fresh read snapshot, because EXPLAIN is a
 // diagnostic that executes nothing — there is no query the numbers must be
 // consistent WITH (see the comment in [Engine.Explain]).
-// Each provider read is individually lock-free and tear-free (the count store's
-// atomics, the statistics Collector's atomic-pointer snapshot, the label index
+// Each provider read is individually lock-free and tear-free (the relationship
+// statistics' atomic pointer, the statistics Collector's atomic-pointer snapshot, the label index
 // cardinality, and the count store's node counter). The Run path consults the same
 // providers through its statement's read view ([Engine.buildReadPhysicalNotes]).
 
@@ -71,6 +71,8 @@ func estimateAnnotation(e estimate) string {
 		// A stats estimate without an explicit error term still prints its tag;
 		// callers with the certified error use estimateAnnotationWithError.
 		return fmt.Sprintf(" (est. rows~%d, stats)", estRows(e.rows))
+	case estSample:
+		return fmt.Sprintf(" (est. rows~%d, sample)", estRows(e.rows))
 	case estHeuristic:
 		return fmt.Sprintf(" (est. rows~%d, heuristic)", estRows(e.rows))
 	default: // estFallback — absent or stale statistic; omit rather than fabricate.
@@ -278,12 +280,13 @@ func mirrorStatsOp(op stats.Op) stats.Op {
 	}
 }
 
-// expandEstimate returns the estimate for an Expand: the exact
-// count-store degree D(label, relType, dir) — the expected total number of rows
+// expandEstimate returns the estimate for an Expand: the
+// degree D(label, relType, dir) — the expected total number of rows
 // the expansion emits when driven by every node of the source label — when the
 // expand has exactly one relationship type, a directed traversal (outgoing or
-// incoming), and a resolvable source label. A dirty D cell yields estFallback
-// (omitted), and any unresolvable shape (multi-type, undirected, unknown source
+// incoming), and a resolvable source label. It comes from the statistics of the last
+// refresh (estStats) or from a sample (estSample), or is an exact zero; without any it is
+// estFallback (omitted). Any unresolvable shape (multi-type, undirected, unknown source
 // label) yields no annotation.
 func expandEstimate(exp *ir.Expand, labelSrc *lpgLabelResolver) (est estimate, annot string, ok bool) {
 	if labelSrc == nil || len(exp.RelTypes) != 1 {
@@ -303,7 +306,8 @@ func expandEstimate(exp *ir.Expand, labelSrc *lpgLabelResolver) (est estimate, a
 	if !okLabel {
 		return estimate{}, "", false
 	}
-	e := degreeCardinalityEstimate(labelSrc, label, exp.RelTypes[0], dir)
+	rels := countRelType(labelSrc, exp.RelTypes[0])
+	e := rels.at(relEnd{label: label, dir: dir}, roughly).estimate
 	return e, estimateAnnotation(e), true
 }
 
@@ -327,6 +331,16 @@ func expandFromLabel(exp *ir.Expand) (string, bool) {
 			return "", false
 		}
 	}
+}
+
+// withinSeekBudget reports whether the gate of the range seeks admits n entries for the label of sel.
+func withinSeekBudget(sel *ir.Selection, g *lpg.ReadView[string, float64], n int64) bool {
+	scan, ok := sel.Child.(*ir.NodeByLabelScan)
+	if !ok {
+		return false
+	}
+	budget, ok := rangeSeekBudget(context.Background(), g, scan.Label)
+	return ok && n >= 0 && uint64(n) <= budget
 }
 
 // rangeSeekInRangeCount recomputes the EXACT in-range index count for a Selection
@@ -406,7 +420,9 @@ func rangeSeekInRangeCount(sel *ir.Selection, idxMgr *index.Manager, g *lpg.Read
 // NodeByIndexRangeScan leaf as an estExact estimate, or the empty string when the
 // count cannot be recovered.
 func rangeSeekLeafEstimate(sel *ir.Selection, idxMgr *index.Manager, g *lpg.ReadView[string, float64], params map[string]expr.Value, prefixSeek bool) (est estimate, annot string, ok bool) {
-	if cnt, okCnt := rangeSeekInRangeCount(sel, idxMgr, g, params, prefixSeek); okCnt {
+	// A range that the gate declines is not what the leaf reads: the seek is that of another
+	// condition ([tryConjunctSeek]), or one that a hint asked for.
+	if cnt, okCnt := rangeSeekInRangeCount(sel, idxMgr, g, params, prefixSeek); okCnt && withinSeekBudget(sel, g, cnt) {
 		e := estimate{rows: float64(cnt), source: estExact}
 		return e, estimateAnnotation(e), true
 	}

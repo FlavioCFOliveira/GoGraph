@@ -20,7 +20,8 @@
 //     [paged.Tx.NodeID] otherwise; a removal of an absent node, label or
 //     property is a no-op, as in the in-memory engine. [txn.OpRemoveNode]
 //     deletes the node ([paged.Tx.DeleteNode]), which the paged engine refuses
-//     while the node has relationships.
+//     while the node has relationships. Consecutive ops on one node are written as one
+//     version of it where that gives the result of the single ops (noderun.go).
 //   - An edge creation ([txn.OpAddEdge], [txn.OpAddEdgeWeighted],
 //     [txn.OpAddEdgeH]) is held pending and folded with the label and property
 //     ops on the same edge that follow it, so the relationship is written once
@@ -55,12 +56,17 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/keyident"
+	"github.com/FlavioCFOliveira/GoGraph/internal/nodeeditseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // errNilGraph reports a [New] call without a graph.
 var errNilGraph = errors.New("pagedcommit: nil paged graph")
+
+// errNoKeyCodec reports a graph that does not tell its key codec: a mistake in the module.
+var errNoKeyCodec = errors.New("pagedcommit: the paged graph has no key codec")
 
 // maxRetainedEntries bounds the map entries and pending properties a pooled
 // applier keeps after a commit; larger ones are dropped so one large
@@ -75,6 +81,8 @@ const maxRetainedEntries = 4096
 type Backend[N comparable, W any] struct {
 	g    *paged.Graph[N, W]
 	pool sync.Pool // *applier[N, W]
+	// codec encodes the keys to compare them, nil where == does ([keyident.Keys]).
+	codec txn.Codec[N]
 }
 
 var _ txn.PagedBackend[string, float64] = (*Backend[string, float64])(nil)
@@ -84,7 +92,15 @@ func New[N comparable, W any](g *paged.Graph[N, W]) (*Backend[N, W], error) {
 	if g == nil {
 		return nil, errNilGraph
 	}
-	return &Backend[N, W]{g: g}, nil
+	b := &Backend[N, W]{g: g}
+	if !keyident.Exact[N]() {
+		c, ok := nodeeditseam.KeyCodec(g).(txn.Codec[N])
+		if !ok {
+			return nil, errNoKeyCodec
+		}
+		b.codec = c
+	}
+	return b, nil
 }
 
 // NewStore returns a paged [txn.Store] over g, whose backend must be a
@@ -106,6 +122,12 @@ func NewStore[N comparable, W any](g *lpg.Graph[N, W], opts txn.Options[N, W], m
 	return txn.NewPagedStore(g, b, opts, maxTxnOps)
 }
 
+// newApplier returns the working state of a commit.
+func (b *Backend[N, W]) newApplier() *applier[N, W] {
+	k := keyident.New(b.codec)
+	return &applier[N, W]{g: b.g, keys: k, ids: keyident.NewMap[N, uint64](k)}
+}
+
 // CommitOps implements [txn.PagedBackend]: it applies ops in one bounded
 // storage transaction of the paged graph ([paged.Graph.Update], which waits
 // out and reruns a first-updater-wins conflict with another bounded writer)
@@ -119,7 +141,7 @@ func (b *Backend[N, W]) CommitOps(ctx context.Context, ops []txn.Op[N, W]) error
 	}
 	a, ok := b.pool.Get().(*applier[N, W])
 	if !ok {
-		a = &applier[N, W]{g: b.g}
+		a = b.newApplier()
 	}
 	err := b.update(ctx, a, ops)
 	a.trim()
@@ -146,7 +168,7 @@ func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W]
 	}
 	a, ok := b.pool.Get().(*applier[N, W])
 	if !ok {
-		a = &applier[N, W]{g: b.g}
+		a = b.newApplier()
 	}
 	a.grouping = true
 	err := b.update(ctx, a, ops)
@@ -175,8 +197,17 @@ func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W]
 // to the newest committed state, as the in-memory engine's commit re-runs
 // its apply (txn.Tx.CommitCtx; sprint decision 557). A committed attempt is
 // never re-run, and an error never stands for a committed one, whenever ctx ends.
+//
+// When ops that were written together are refused, the ops are applied again one by one, for
+// the error of the first one that fails (noderun.go).
 func (b *Backend[N, W]) update(ctx context.Context, a *applier[N, W], ops []txn.Op[N, W]) error {
-	return b.g.Update(ctx, func(tx *paged.Tx[N, W]) error { return a.apply(ctx, tx, ops) })
+	apply := func(tx *paged.Tx[N, W]) error { return a.apply(ctx, tx, ops) }
+	err := b.g.Update(ctx, apply)
+	if err != nil && a.repeatable(ctx, err) {
+		a.single = true
+		err = b.g.Update(ctx, apply)
+	}
+	return err
 }
 
 // pendingEdge is an edge creation held back so the label and property ops
@@ -215,12 +246,13 @@ type propGroup[N comparable] struct {
 // applier is the working state of one CommitOps attempt. It is owned by one
 // goroutine at a time (pooled by [Backend]).
 type applier[N comparable, W any] struct {
-	g  *paged.Graph[N, W]
-	tx *paged.Tx[N, W]
+	g    *paged.Graph[N, W]
+	tx   *paged.Tx[N, W]
+	keys *keyident.Keys[N]
 
 	// ids caches the node id of every key the attempt resolved to a live
 	// node; a removed node's key is dropped.
-	ids map[N]uint64
+	ids *keyident.Map[N, uint64]
 	// handles maps the handles of the attempt's created relationships to
 	// their record ids.
 	handles map[uint64]uint64
@@ -239,6 +271,11 @@ type applier[N comparable, W any] struct {
 	// ([Backend.CommitOpsCreated]).
 	grouping bool
 	group    propGroup[N]
+	// fold is the working memory of [applier.applyRun], refused the error of a fold in the
+	// last attempt. single applies the ops one by one.
+	fold    nodeFold
+	refused error
+	single  bool
 }
 
 // madeRel is a relationship the attempt created.
@@ -265,16 +302,19 @@ type typedRel struct {
 
 // typePlan is the working state of [applier.planTypes]: the creations without a type so far.
 type typePlan[N comparable] struct {
-	pairs   map[[2]N][]int
+	pairs   *keyident.Map[[2]N, []int]
 	handles map[uint64]int
 }
 
 // trim drops oversized working memory before the applier is pooled.
 func (a *applier[N, W]) trim() {
-	a.tx, a.grouping = nil, false
+	a.tx, a.grouping, a.single = nil, false, false
 	a.dropGroup()
-	if len(a.ids) > maxRetainedEntries {
-		a.ids = nil
+	if a.fold.large() {
+		a.fold = nodeFold{}
+	}
+	if a.ids.Len() > maxRetainedEntries {
+		a.ids = keyident.NewMap[N, uint64](a.keys)
 	}
 	if len(a.handles) > maxRetainedEntries {
 		a.handles = nil
@@ -296,7 +336,9 @@ func (a *applier[N, W]) trim() {
 
 // clear empties the working memory of an attempt and keeps it for the next one.
 func (a *applier[N, W]) clear() {
-	clear(a.ids)
+	a.refused = nil
+	a.fold.reset()
+	a.ids.Clear()
 	clear(a.handles)
 	clear(a.pending.props)
 	a.pending = pendingEdge[N, W]{props: a.pending.props[:0]}
@@ -313,9 +355,6 @@ func (a *applier[N, W]) clear() {
 func (a *applier[N, W]) reset(tx *paged.Tx[N, W]) {
 	a.tx = tx
 	a.dropGroup()
-	if a.ids == nil {
-		a.ids = make(map[N]uint64)
-	}
 	if a.handles == nil {
 		a.handles = make(map[uint64]uint64)
 	}
@@ -329,17 +368,33 @@ func (a *applier[N, W]) reset(tx *paged.Tx[N, W]) {
 // a write still refuses a version committed after the op began (snapshot
 // isolation within the op). Nothing read by an earlier op is written after the
 // snapshot moved: the key-to-id cache is dropped, and a pending edge resolves
-// its endpoints again ([applier.flush]).
+// its endpoints again ([applier.flush]). Ops written together are one statement.
 func (a *applier[N, W]) apply(ctx context.Context, tx *paged.Tx[N, W], ops []txn.Op[N, W]) error {
 	a.reset(tx)
 	a.planTypes(ops)
-	for i := range ops {
+	run, begun := 0, false // the ops from i on that change one node, and whether a part is written
+	for i := 0; i < len(ops); i++ {
 		moved, err := tx.AdvanceSnapshot()
 		if err != nil {
 			return err
 		}
 		if moved {
-			clear(a.ids)
+			a.ids.Clear()
+		}
+		if run == 0 && !a.grouping && !a.single {
+			run, begun = a.nodeRun(ops[i:]), false
+		}
+		if run > 0 {
+			n, folded, err := a.applyRun(ctx, ops[i:i+run], begun)
+			if err != nil {
+				if folded {
+					a.refused = err
+				}
+				return fmt.Errorf("pagedcommit: op %d (kind %d): %w", i+n, ops[i+n].Kind, err)
+			}
+			run, begun = run-n, true
+			i += n - 1
+			continue
 		}
 		if err := a.applyOp(ctx, &ops[i]); err != nil {
 			return fmt.Errorf("pagedcommit: op %d (kind %d): %w", i, ops[i].Kind, err)
@@ -538,7 +593,7 @@ func (a *applier[N, W]) applyNodeOp(ctx context.Context, op *txn.Op[N, W]) error
 		if err != nil || !ok {
 			return err
 		}
-		delete(a.ids, op.Src)
+		a.ids.Delete(op.Src)
 		return a.tx.DeleteNode(ctx, id)
 	case txn.OpRemoveEdgeInstanceByHandle:
 		return fmt.Errorf("%w: removing a relationship's metadata without its adjacency", txn.ErrNotSupportedByPagedStore)
@@ -550,27 +605,27 @@ func (a *applier[N, W]) applyNodeOp(ctx context.Context, op *txn.Op[N, W]) error
 
 // merge returns the id of the node keyed key, creating it when absent.
 func (a *applier[N, W]) merge(ctx context.Context, key N) (uint64, error) {
-	if id, ok := a.ids[key]; ok {
+	if id, ok := a.ids.Get(key); ok {
 		return id, nil
 	}
 	id, _, err := a.tx.MergeNode(ctx, key)
 	if err != nil {
 		return 0, err
 	}
-	a.ids[key] = id
+	a.ids.Set(key, id)
 	return id, nil
 }
 
 // lookup returns the id of the live node keyed key, without creating it.
 func (a *applier[N, W]) lookup(ctx context.Context, key N) (uint64, bool, error) {
-	if id, ok := a.ids[key]; ok {
+	if id, ok := a.ids.Get(key); ok {
 		return id, true, nil
 	}
 	id, ok, err := a.tx.NodeID(ctx, key)
 	if err != nil || !ok {
 		return 0, false, err
 	}
-	a.ids[key] = id
+	a.ids.Set(key, id)
 	return id, true, nil
 }
 
@@ -604,7 +659,7 @@ func (a *applier[N, W]) pendingHandle(op *txn.Op[N, W]) bool {
 
 // pendingPair reports whether (src, dst) names the pending creation.
 func (a *applier[N, W]) pendingPair(src, dst N) bool {
-	return a.pending.active && a.pending.srcKey == src && a.pending.dstKey == dst
+	return a.pending.active && a.keys.Same(a.pending.srcKey, src) && a.keys.Same(a.pending.dstKey, dst)
 }
 
 // typePending sets the type of the pending creation; a second, different
@@ -628,7 +683,7 @@ func (a *applier[N, W]) groupOp(ctx context.Context, op *txn.Op[N, W]) (done boo
 	g := &a.group
 	switch op.Kind {
 	case txn.OpSetNodeProperty, txn.OpDelNodeProperty:
-		if !g.active || !g.node || g.key != op.Src {
+		if !g.active || !g.node || !a.keys.Same(g.key, op.Src) {
 			if err := a.flush(ctx); err != nil {
 				return true, err
 			}
@@ -638,7 +693,7 @@ func (a *applier[N, W]) groupOp(ctx context.Context, op *txn.Op[N, W]) (done boo
 		if a.pendingHandle(op) {
 			return false, nil
 		}
-		if !g.active || g.node || g.handle != op.Handle || g.key != op.Src || g.dst != op.Dst {
+		if !g.active || g.node || g.handle != op.Handle || !a.keys.Same(g.key, op.Src) || !a.keys.Same(g.dst, op.Dst) {
 			if err := a.flush(ctx); err != nil {
 				return true, err
 			}
@@ -813,7 +868,7 @@ func (a *applier[N, W]) flush(ctx context.Context) error {
 		a.handles[p.handle] = id
 	}
 	a.made = append(a.made, madeRel{id: id, handle: p.handle})
-	if q := &a.pair; q.valid && q.src == p.srcKey && q.dst == p.dstKey {
+	if q := &a.pair; q.valid && a.keys.Same(q.src, p.srcKey) && a.keys.Same(q.dst, p.dstKey) {
 		q.add(id, p.relType)
 	}
 	return nil
@@ -1025,7 +1080,7 @@ func (a *applier[N, W]) pairTarget(ctx context.Context, op *txn.Op[N, W]) (pendi
 // sees. It reads them once for the ops that name the same pair at one snapshot.
 func (a *applier[N, W]) relsOfPair(ctx context.Context, srcKey, dstKey N) (*pairRels[N], error) {
 	q := &a.pair
-	if q.valid && q.src == srcKey && q.dst == dstKey && q.snap == a.tx.StartTS() {
+	if q.valid && q.snap == a.tx.StartTS() && a.keys.Same(q.src, srcKey) && a.keys.Same(q.dst, dstKey) {
 		return q, nil
 	}
 	clear(q.types)
@@ -1161,18 +1216,19 @@ func (a *applier[N, W]) planTypes(ops []txn.Op[N, W]) {
 	}
 	pl := &a.plan
 	if pl.pairs == nil {
-		pl.pairs, pl.handles = make(map[[2]N][]int), make(map[uint64]int)
+		pl.pairs, pl.handles = keyident.NewPairMap[N, []int](a.keys), make(map[uint64]int)
 	}
 	defer func() {
-		clear(pl.pairs)
+		pl.pairs.Clear()
 		clear(pl.handles)
 	}()
 	for i := range ops {
 		op := &ops[i]
-		pair := [2]N{op.Src, op.Dst}
 		switch op.Kind {
 		case txn.OpAddEdge, txn.OpAddEdgeWeighted, txn.OpAddEdgeH:
-			pl.pairs[pair] = append(pl.pairs[pair], i)
+			pair := [2]N{op.Src, op.Dst}
+			at, _ := pl.pairs.Get(pair)
+			pl.pairs.Set(pair, append(at, i))
 			if op.Handle != 0 {
 				pl.handles[op.Handle] = i
 			}
@@ -1183,12 +1239,14 @@ func (a *applier[N, W]) planTypes(ops []txn.Op[N, W]) {
 				}
 			}
 		case txn.OpSetEdgeLabel:
-			for _, at := range pl.pairs[pair] {
+			pair := [2]N{op.Src, op.Dst}
+			places, _ := pl.pairs.Get(pair)
+			for _, at := range places {
 				if _, typed := a.types[at]; !typed {
 					a.types[at] = op.Label
 				}
 			}
-			delete(pl.pairs, pair)
+			pl.pairs.Delete(pair)
 		}
 	}
 }

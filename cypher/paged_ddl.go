@@ -992,7 +992,8 @@ func (e *Engine) pagedStatisticsCollector(ctx context.Context) (*statsCollector,
 
 // refreshPagedStatistics rebuilds the statistics of a store-backed engine from
 // a bounded block sample at one pinned snapshot, persists them, then publishes
-// them ([refreshStatisticsPaged]). An error wrapping record.ErrStatsCleanup —
+// them ([refreshStatisticsPaged]), and with them the statistics of relationships, which stay
+// in memory ([buildRelStatistics]). An error wrapping record.ErrStatsCleanup —
 // the set was persisted and published and only the retirement of the replaced
 // generation is pending — is logged and the refresh reported successful.
 func (e *Engine) refreshPagedStatistics(ctx context.Context, pg *paged.Graph[string, float64]) error {
@@ -1002,15 +1003,20 @@ func (e *Engine) refreshPagedStatistics(ctx context.Context, pg *paged.Graph[str
 	start := time.Now()
 	snap := pg.BeginRead()
 	defer pg.EndRead(snap)
-	src := &pagedStatsSource{Kernel: pg.Kernel(), NodeIDs: pg.Components().NodeIDs, Store: e.pagedStats}
-	_, err := refreshStatisticsPaged(ctx, src, mvcc.Snapshot{StartTS: snap.StartTS()}, e.statsCollectorOrInit())
+	at := mvcc.Snapshot{StartTS: snap.StartTS()}
+	rels, err := buildRelStatistics(ctx, pg, at, relStatsMaxPages)
 	if err != nil {
+		return err
+	}
+	src := &pagedStatsSource{Kernel: pg.Kernel(), NodeIDs: pg.Components().NodeIDs, Store: e.pagedStats}
+	if _, err = refreshStatisticsPaged(ctx, src, at, e.statsCollectorOrInit()); err != nil {
 		if !errors.Is(err, record.ErrStatsCleanup) {
 			return err
 		}
 		slog.Default().Warn("cypher: paged statistics refreshed; retiring the replaced set is pending",
 			slog.String("error", err.Error()))
 	}
+	e.relStats.Store(rels)
 	e.misestimated.reset()
 	cmetrics.IncCounter(statsMetricRefresh, 1)
 	cmetrics.ObserveLatency(statsMetricRefreshLatency, time.Since(start))

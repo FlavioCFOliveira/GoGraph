@@ -13,17 +13,9 @@ package cypher
 //	hash join              Θ(N+B)      — #1506 / #2228
 //	index nested-loop join Θ(B·log N)  — this file
 //
-// The last two do not order. #2228's decision record
-// (docs/benchmarks/write-path-hash-join-2026-07-27.md §6) chose the hash join and
-// recorded WHY the index nested-loop join was deferred rather than rejected: at
-// the bulk-load harness shape (B=5000, N=20000) Θ(N+B) ≈ 25 000 beats
-// Θ(B log N) ≈ 71 500, so shipping the seek unconditionally would have REGRESSED
-// the 957× that task delivered. At B=500 the arithmetic reverses — 7 150 against
-// 20 500 — and small-batch incremental ingest is the common regime.
-//
-// So the substitution is admitted only where the estimate says it wins. That gate
-// is the substance of this change; the operator without it would be a regression
-// dressed as an optimisation.
+// The last two do not order: a small batch must not read the whole label, and a batch as
+// large as the label must not go down the index once for each of its rows. So the
+// substitution is admitted only where the estimate says it wins ([indexNestedLoopWins]).
 //
 // # Why this is a new operator rather than a wider rewrite
 //
@@ -45,6 +37,7 @@ package cypher
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync/atomic"
 
@@ -55,6 +48,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
@@ -72,10 +66,8 @@ var indexNestedLoopBuildCount atomic.Uint64
 // indexNestedLoopMinPopulation is the inner-population floor below which the seek
 // is not attempted at all.
 //
-// It exists for the same reason [hashJoinSizeFloor] does: below it the asymptotic
-// argument stops paying for its constant factor, and the log N term is small
-// enough that the gate's arithmetic is dominated by noise. It is also the point
-// below which a full label scan is a handful of cache lines.
+// It exists for the same reason [hashJoinSizeFloor] does: below it a scan of the label
+// reads a page or two, and no other plan repays its set-up.
 const indexNestedLoopMinPopulation = 64
 
 // tryBuildIndexNestedLoopJoin attempts to build an [exec.IndexNestedLoopJoin] for
@@ -143,39 +135,22 @@ func tryBuildIndexNestedLoopJoin(
 	if !ok {
 		return nil, false, nil
 	}
-	// rmp #2814: the inner arm's seek reads the property index for
-	// (innerLabel, propKey) with no residual value check of its own — the operator's
-	// only fallback is a scan for a key the index cannot hold, not for a key whose
-	// entry is stale — so an unflushed delta on that coordinate makes the join lose
-	// rows. Declining returns the shape to the hash join, whose build side reads
-	// the writer view.
-	numIdx, ok := findBoundNumericBTree(idxMgr, innerLabel, propKey)
-	if !ok {
+	ps := pagedOf(lw.g)
+	if ps == nil {
 		return nil, false, nil
 	}
-	pointIdx, ok := numIdx.(exec.NumericPointLookup)
-	if !ok {
+	// Most joins have no index, so that is asked first: it reads two names and the
+	// registry of the store.
+	ctx := bopts.context()
+	idx := exec.NewPagedNodeIndex(ps, innerLabel, propKey, nil)
+	if !pagedIndexUsable(ctx, ps, idx) {
 		return nil, false, nil
-	}
-	// The paged engine (task 3455) seeks the paged index on (innerLabel, propKey)
-	// under openCypher numeric equality, every candidate rechecked (D9a).
-	if ps := pagedOf(lw.g); ps != nil {
-		pointIdx = exec.NewPagedNodeIndex(ps, innerLabel, propKey, nil).NumericPoint()
 	}
 
 	// ── The cost gate ──
 	//
-	// innerRows is EXACT, not the planner's O(1) bound, because the coverage proof
-	// below rests on it (rmp #3010). An upper bound would also be sound there — it
-	// can only make the proof fail more often — but under MVCC churn every bound
-	// exceeds the index's entry count, so the join would silently stop engaging
-	// whenever any write is in flight. The exact count keeps the plan this
-	// statement got before; it is computed under the statement's context, and the
-	// label scan's Init reuses it through the statement's memo (rmp #3011).
-	ctx := bopts.queryCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	// innerRows is computed under the statement's context, and the label scan's Init
+	// reuses it through the statement's memo (rmp #3010, #3011).
 	innerRows, ok, err := exactLeadingScanRows(ctx, apply.Inner, labelSrc)
 	if err != nil {
 		return nil, false, err
@@ -183,46 +158,6 @@ func tryBuildIndexNestedLoopJoin(
 	if !ok || innerRows < indexNestedLoopMinPopulation {
 		return nil, false, nil
 	}
-	// COVERAGE. The numeric companion must hold an entry for EVERY node the inner
-	// scan would produce, which — since a node contributes at most one entry —
-	// proves that every one of those nodes carries a numeric value for this
-	// property.
-	//
-	// This is not a refinement, it is the guard that makes the plan safe to offer
-	// at all, and it was added because measurement caught it missing. Without it,
-	// the mere EXISTENCE of a companion admitted the seek: on the three-way load
-	// harness, whose join key is the string `sid`, the companion exists and is
-	// empty, so every outer row fell through to the operator's scan fallback and
-	// the shape went Θ(B·N). Measured at N=16000 that was 9.157 ms → 3.336 s on the
-	// read and 9.651 ms → 3.174 s on the write — a 364× regression, and precisely
-	// the outcome #2233 warned that a missing gate would produce.
-	//
-	// With coverage proved, a key of any non-numeric kind matches nothing rather
-	// than needing a scan to discover that, so the fallback is confined to the one
-	// case that genuinely needs it: an integer too large for float64 to hold
-	// exactly (see exec.exactFloat64Key).
-	//
-	// THE COUNT MUST DESCRIBE THE READER'S SNAPSHOT (rmp #3013). The companion is
-	// written at commit time and read at the present, while innerRows is the
-	// snapshot's. A commit the snapshot cannot see — a peer's CREATE of a numerically
-	// keyed node after an explicit read transaction began — adds an entry the
-	// snapshot has no node for, so entries >= innerRows held while a node the
-	// snapshot DOES hold carried a non-numeric value, and the non-numeric-key
-	// shortcut then answered "no rows" for it: 0 rows where the scan returns 1.
-	// So the proof every index access path asks after its read ([seekSnapshot]) is
-	// asked here too, AFTER the count, and only a count it vouches for licenses the
-	// shortcut ([exec.IndexNestedLoopJoin.WithProvenNumericCoverage]). When it holds,
-	// the index — and therefore the count — describes the snapshot, and coverage is
-	// a fixed property of the snapshot's nodes for the whole execution. When it
-	// fails the join is still built, as rmp #2937 requires, but WITHOUT the
-	// shortcut: a non-numeric key then takes the operator's scan fallback, which
-	// reads the snapshot — exactly what a numeric key already does in this state,
-	// because its per-row proof fails for the same reason. A build with no proof (no
-	// snapshot-bound view) keeps the unguarded behaviour, as every other access
-	// path does.
-	//
-	// The cost comparison comes first: it is arithmetic on known numbers, and it bounds
-	// the count of the paged engine.
 	_, span := bopts.indexOf(apply)
 	outerRows, ok := estimateOuterRows(apply.Outer, span.lead, labelSrc, params)
 	if !ok {
@@ -234,16 +169,10 @@ func tryBuildIndexNestedLoopJoin(
 	if !indexNestedLoopWins(outerRows, innerRows) {
 		return nil, false, nil
 	}
-	var covered bool
-	if ps := pagedOf(lw.g); ps != nil {
-		covered = pagedNumericIndexCoversScan(ctx, ps, innerLabel, propKey, coverageSample(outerRows, innerRows))
-	} else {
-		covered = numericIndexCoversScan(numIdx, innerRows)
-	}
-	if !covered {
+	if !pagedIndexHoldsKeys(ctx, ps, idx) {
 		return nil, false, nil
 	}
-	coverageProven := coverageDescribesSnapshot(bopts.idxSnap)
+	bopts.handNodes(idx, innerVar, lw.g)
 
 	g := lw.g
 
@@ -261,6 +190,7 @@ func tryBuildIndexNestedLoopJoin(
 	// scope facts are those of that arm, as in tryBuildHashJoin. Only the names each
 	// key can read are bound, each whole (rmp #3326, [nodeRefsUse]).
 	probeKeyPlan := newRefsRowBindPlan(nil, newRowSchema(columnsFor(schema, outerKeyExpr)), bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
+	probeProp := nodeKeyOf(outerKeyExpr, schema, bopts, g)
 
 	innerSchema := map[string]int{}
 	outerFacts := bopts.beginArm()
@@ -280,6 +210,9 @@ func tryBuildIndexNestedLoopJoin(
 	}
 
 	outerKeyFn := func(row exec.Row) (expr.Value, error) {
+		if v, ok, err := probeProp.read(row); ok || err != nil {
+			return v, err
+		}
 		rc := buildRowCtx(row, probeKeyPlan)
 		return evalRow(bopts, outerKeyExpr, rc, params, reg)
 	}
@@ -288,11 +221,7 @@ func tryBuildIndexNestedLoopJoin(
 		return evalRow(bopts, innerKeyExpr, rc, params, reg)
 	}
 
-	// When coverage was proved at the reader's snapshot, tell the operator: a
-	// non-numeric key then needs no scan to establish that it matches nothing.
-	inlj := exec.NewIndexNestedLoopJoin(outerOp, innerOp, pointIdx, outerKeyFn, innerKeyFn).
-		WithProvenNumericCoverage(coverageProven)
-	var op exec.Operator = inlj
+	var op exec.Operator = exec.NewIndexNestedLoopJoin(outerOp, innerOp, idx.NumericPoint(), outerKeyFn, innerKeyFn)
 
 	// Re-apply every residual conjunct as a Filter on the combined row, preserving
 	// Selection(fullPredicate, …) semantics — the same treatment the hash join
@@ -312,135 +241,84 @@ func tryBuildIndexNestedLoopJoin(
 	return op, true, nil
 }
 
-// numericIndexCoversScan reports whether the numeric companion holds an entry for
-// every node the inner scan would produce.
-//
-// Each node contributes at most one entry to the companion, so entries ≥ scanRows
-// is equivalent to "every scanned node has a numeric value for this property". The
-// count is taken over the whole key domain, with a budget large enough that the
-// answer is EXACT — an inexact count would make the guard a guess, and the guard
-// is the difference between a 40× win and a 364× regression.
-//
-// A NaN-valued property is not counted (NaN falls outside [-∞, +∞] under the
-// btree's float64 ordering), which makes the guard conservative in the right
-// direction: a population containing a NaN reads as not-covered and declines.
-func numericIndexCoversScan(numIdx boundNumericRange, scanRows int) bool {
-	if scanRows <= 0 {
-		return false
-	}
-	// The budget must exceed the population, or RangeCount stops early and reports
-	// inexact. One extra row is enough to distinguish "at least scanRows" from
-	// "exactly scanRows".
-	budget := uint64(scanRows) + 1
-	entries, exact := numIdx.RangeCount(math.Inf(-1), math.Inf(1), budget)
-	if !exact {
-		return false
-	}
-	return entries >= uint64(scanRows)
+// joinKeyBounds are the lower bounds of the values that a seek of the paged index finds by
+// key: every number but NaN, every string, both booleans, and the dates and times of each
+// kind. Together they leave out the values without an order, lists above all: a list that
+// holds a number has no key that the index can seek.
+var joinKeyBounds = []sindex.Bound{
+	{Value: lpg.Float64Value(math.Inf(-1))},
+	{Value: lpg.StringValue("")},
+	{Value: lpg.BoolValue(false)},
+	{Value: value.TemporalValue(value.Temporal{Kind: value.TemporalDate, Days: math.MinInt64})},
+	{Value: value.TemporalValue(value.Temporal{Kind: value.TemporalDateTime, Seconds: math.MinInt64})},
+	{Value: value.TemporalValue(value.Temporal{Kind: value.TemporalLocalDateTime, Seconds: math.MinInt64})},
+	{Value: value.TemporalValue(value.Temporal{Kind: value.TemporalTime, Offset: 18 * 3600})},
+	{Value: value.TemporalValue(value.Temporal{Kind: value.TemporalLocalTime})},
 }
 
-// coverageEntriesPerLevel is how many index entries [coverageSample] admits for each index
-// level the seeks of the join go down. A count passes a leaf of several hundred entries at the
-// price of one page, so the count stays a small part of the seeks.
-const coverageEntriesPerLevel = 16
-
-// coverageSample returns how many numeric entries the paged index must show before the join
-// is built: one for each inner row, but no more than are cheap beside the seeks of outerRows
-// rows, so that a batch of 100 keys does not read the index of a million nodes.
-func coverageSample(outerRows, innerRows int) int {
-	most := coverageEntriesPerLevel * float64(outerRows) * math.Log2(float64(innerRows))
-	if most >= float64(innerRows) {
-		return innerRows
-	}
-	return int(most)
-}
-
-// pagedNumericIndexCoversScan reports whether the paged index on (label, prop) has at least
-// scanRows numeric entries: the range from −∞ to +∞ holds every INTEGER and every FLOAT
-// (two key ranges of the ordered key, D10a) but NaN.
-//
-// On this engine it is evidence for the choice of the plan and not a proof: old versions
-// count too ([exec.PagedPropIndex.CountRange]) and scanRows is a sample
-// ([coverageSample]). The answer does not rest on it, because the join never takes it as proven
-// ([coverageDescribesSnapshot]), nor does the cost, because the join seeks a key of any
-// kind in the paged index. An index the paged
-// store cannot serve at the snapshot reports no coverage, which keeps the hash
-// join. A read failure ends the statement ([planReadFailed]).
-func pagedNumericIndexCoversScan(ctx context.Context, ps exec.PagedSource, label, prop string, scanRows int) bool {
-	if scanRows <= 0 {
-		return false
-	}
-	// The budget ends the count at the entry that completes the sample; an index of no use
-	// counts nothing.
-	n, _, err := exec.NewPagedNodeIndex(ps, label, prop, nil).CountRange(ctx,
-		&sindex.Bound{Value: lpg.Float64Value(math.Inf(-1))}, &sindex.Bound{Value: lpg.Float64Value(math.Inf(1))}, uint64(scanRows)-1)
-	if err != nil {
+// pagedIndexUsable reports whether the store has the index that idx names and the reader's
+// snapshot may use it. A read failure ends the statement ([planReadFailed]).
+func pagedIndexUsable(ctx context.Context, ps exec.PagedSource, idx *exec.PagedPropIndex) bool {
+	_, ok, err := idx.Resolve(ctx)
+	if err != nil && !errors.Is(err, exec.ErrPagedIndexUnavailable) {
 		planReadFailed(ps, err)
-		return false
 	}
-	return n >= uint64(scanRows)
+	return ok && err == nil
 }
 
-// coverageDescribesSnapshot reports whether a coverage count just read from a
-// property index may stand for the reader's snapshot: true for a build with no
-// proof to ask, otherwise the proof's verdict, asked after the read (rmp #3013).
+// pagedIndexHoldsKeys reports whether idx, a usable index, holds a value that a key can seek
+// ([joinKeyBounds]).
 //
-// A paged build (sprint 382 task 3455) reports false: the coverage count is read
-// from the old engine's catalogued index, which does not describe the paged
-// store, so the non-numeric-key shortcut is not licensed and such a key takes
-// the operator's scan fallback, which reads the snapshot.
-func coverageDescribesSnapshot(snap seekSnapshot) bool {
-	return snap.paged == nil
+// With [pagedIndexUsable] it is what makes the plan safe to offer, whatever the kind of the join keys, which the
+// planner does not know. The first form of this join was offered wherever a numeric index
+// existed. For string keys that index was empty, each outer row fell through to a scan of
+// the whole label, and the bulk load of #2233 went from 9 ms to 3.3 s at N=16000. The paged
+// index holds the values of every kind, so a key finds its nodes, or finds that there are
+// none, without a scan. Two cases are left in which it would scan, and both decline: no
+// index that the snapshot may use, and an index over a property that holds only lists.
+//
+// It asks for one entry of each kind until it finds one, so it reads a few pages whatever the
+// size of the index. The entry may be an old version: it is evidence for the choice of a
+// plan, and no answer rests on it. A read failure ends the statement ([planReadFailed]).
+func pagedIndexHoldsKeys(ctx context.Context, ps exec.PagedSource, idx *exec.PagedPropIndex) bool {
+	for i := range joinKeyBounds {
+		n, _, err := idx.CountRange(ctx, &joinKeyBounds[i], nil, 0)
+		if err != nil {
+			planReadFailed(ps, err)
+			return false
+		}
+		if n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
-// indexSeekLevelsPerHashRow is how many btree levels cost what ONE hash-join row
-// costs. It is the constant that makes Θ(B·log₂N) and Θ(N+B) comparable, and it
-// is measured, not assumed.
+// indexNestedLoopRowsPerSeek is how many rows of the label the hash join builds in the time
+// that one seek takes more than one probe of its table. The seek wins while the label has
+// that many rows, or more, for each row of the batch.
 //
-// #2228's decision record compared the two plans as raw UNIT counts — build rows
-// against tree levels — on the implicit assumption that a unit of each costs about
-// the same. It does not, and the difference is an order of magnitude. Fitting
-// bench/r4audit's TestIndexNestedLoopCrossover at N=20000 (six batch sizes from
-// B=500 to B=500000, each plan forced):
+// Measured on the paged index (rmp #4216, Apple M4, `UNWIND $rows AS r MATCH (n:N {key: r.id})
+// RETURN n.v`, one node for each key, keys in order and at random). The figure is the time of
+// the seeks over that of the hash join, at a batch of B keys for a label of N nodes:
 //
-//	one btree level         ≈  30 ns   — a bounded search inside a cached node
-//	one hash build row      ≈ 550 ns   — allocates and copies a whole row
-//	one hash probe row      ≈ 450 ns
+//	B/N       0.05       0.1        0.15       0.2        0.25       0.3        0.5        1
+//	integers  0.32-0.65  0.61-0.76  0.85-0.96  0.96-1.21  1.06-1.43  1.13-1.60  1.41-2.18  1.94-2.98
+//	strings   0.22-0.69  0.38-0.76  0.57-0.83  0.71-0.89  0.84-1.01  0.94-1.15  1.22-1.57  1.57-2.25
 //
-// so a level is worth roughly 1/15 of a row. That single constant explains the
-// whole measured table, including the two cells the unit model got backwards: at
-// N=20000 it puts 30·log₂N ≈ 429 ns below the 450 ns a probe alone costs, so the
-// seek's per-row price is under the hash join's BEFORE the N-row build is counted
-// — which is why the seek measured faster at every ratio up to B = 25·N, by 40.2×
-// at B=500 and still 1.15× at B=500000.
-//
-// It is deliberately ONE round number rather than three separate nanosecond
-// figures. The absolute times are machine-specific and would rot; the ratio is a
-// property of the two algorithms' inner loops (a cache-resident comparison against
-// an allocation plus a row copy) and travels much better. Re-derive it with
-// TestIndexNestedLoopCrossover before changing it.
-const indexSeekLevelsPerHashRow = 15
+// for N of 500, 5000 and 20000 and nodes of three and nine properties. The ratio does not follow the
+// depth of the index: a level of it is a search in a page that is in the cache, small beside the
+// recheck of the node (0.9 to 1.4 µs for a seek in all, some 0.2 µs for a build row and for a probe). An
+// integer goes down the index twice, for the integers and for the floats that equal it, so it crosses at a
+// sixth to a fifth and a string at a quarter to a third. The planner does not know the kind of the keys.
+// Keys at random in a label larger than the cache cross earlier, because a seek reads a page of the
+// index and one of the nodes from the disk; a store sizes its cache to its data, so the rule is not set by that.
+const indexNestedLoopRowsPerSeek = 5
 
-// indexNestedLoopWins reports whether the seek plan beats the hash join for the
-// given estimates.
-//
-// The comparison is B·log₂N levels against [indexSeekLevelsPerHashRow]·(N+B)
-// level-equivalents. It remains a REGIME test rather than a cost model — there is
-// no attempt to predict a time — and it stays biased towards the incumbent: ties
-// go to the hash join, which is what ships today and which needs no index.
-//
-// The regime where the hash join wins is real but distant: the seek's advantage
-// narrows as B grows (40.2× at B=500 down to 1.15× at B=500000, N=20000) and the
-// crossover moves out with the index depth, reaching B ≈ 1.1M for N=80000. This
-// gate exists to hold that boundary, and to hold it against a graph deep enough
-// that log₂N stops being small — not to second-guess the measured range.
+// indexNestedLoopWins reports whether outerRows seeks cost less than the hash join over a label of
+// innerRows nodes ([indexNestedLoopRowsPerSeek]).
 func indexNestedLoopWins(outerRows, innerRows int) bool {
-	if outerRows <= 0 || innerRows <= 0 {
-		return false
-	}
-	seekLevels := float64(outerRows) * math.Log2(float64(innerRows))
-	hashLevels := indexSeekLevelsPerHashRow * (float64(innerRows) + float64(outerRows))
-	return seekLevels < hashLevels
+	return outerRows > 0 && outerRows <= innerRows/indexNestedLoopRowsPerSeek
 }
 
 // propertyKeyOf returns the property key when e is exactly `nodeVar.<key>`, the
@@ -470,7 +348,11 @@ func propertyKeyOf(e ast.Expression, nodeVar string) (string, bool) {
 //     task targets — the batch size is the one number the caller always knows.
 //     An UNWIND over a literal list is equally exact.
 //   - Otherwise the arm's leading scan cardinality, the same estimate the hash
-//     join's size floor uses for its build arm.
+//     join's size floor uses for its build arm. Where the arm hands on each node of that
+//     scan, it is B. Where it filters or expands them, it is no estimate: a constant key can leave
+//     one row of a million nodes. Then B counts as 1, which takes the seek, because the two mistakes do
+//     not weigh the same: seeks for all nodes of the scan take some three times the time of the hash
+//     join at the most, and a hash join for one row reads the whole label.
 //
 // An UNWIND whose list is neither (a computed expression, a subquery) has no
 // bind-time length, so it returns false rather than substituting a default: a
@@ -479,7 +361,28 @@ func estimateOuterRows(arm, lead ir.LogicalPlan, labelSrc labelResolverIface, pa
 	if n, ok := unwindRowCount(arm, params); ok {
 		return n, true
 	}
-	return estimateLeadingScanRows(lead, labelSrc)
+	n, ok := estimateLeadingScanRows(lead, labelSrc)
+	if ok && !handsOnRows(arm, lead) {
+		n = min(n, 1)
+	}
+	return n, ok
+}
+
+// handsOnRows reports whether arm gives one row for each row of lead, the leaf it starts from.
+func handsOnRows(arm, lead ir.LogicalPlan) bool {
+	for arm != lead {
+		switch p := arm.(type) {
+		case *ir.Projection:
+			arm = p.Child
+		case *ir.Eager:
+			arm = p.Child
+		case *ir.Sort:
+			arm = p.Child
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // unwindRowCount returns the exact row count of an UNWIND-rooted arm whose list

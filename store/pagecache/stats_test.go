@@ -132,7 +132,7 @@ func TestMetricsExporter(t *testing.T) {
 	c.frames.Unpin(f)
 }
 
-// TestHitCounterConcurrency: the striped hit counter loses no increment under
+// TestHitCounterConcurrency: the hit counter loses no increment under
 // concurrent hits at the published concurrency levels.
 func TestHitCounterConcurrency(t *testing.T) {
 	c := newCache(t, cacheOpts{frames: 4})

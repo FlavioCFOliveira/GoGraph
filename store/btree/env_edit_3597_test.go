@@ -8,7 +8,7 @@ import (
 )
 
 // latchedLeaf fills a user tree with entries and returns the X-latched edit of
-// the leaf holding key "k000" (rmp #3597 fixtures). The caller abandons it.
+// the leaf holding key "k000", its whole image loaded (rmp #3597 fixtures). The caller abandons it.
 func latchedLeaf(t *testing.T) (*Tree, *pageEdit) {
 	t.Helper()
 	h := newHarness(t, harnessOpts{})
@@ -25,6 +25,7 @@ func latchedLeaf(t *testing.T) (*Tree, *pageEdit) {
 	if err != nil {
 		t.Fatalf("lockLeaf: %v", err)
 	}
+	pe.load() // the edit of one entry has no image before
 	return tr, pe
 }
 

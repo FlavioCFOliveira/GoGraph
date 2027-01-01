@@ -32,8 +32,9 @@ package exec
 // A key set that covers most of the label is CHEAPER to answer with a scan: the
 // probes cost more than the scan they replace and the merged posting list
 // approaches the label population. Init therefore takes a budget and reports
-// [ErrSeekSetOverBudget] the moment the merged distinct count exceeds it, so the
-// planner can fall back. The count that trips it is exact — it is the cardinality
+// [ErrSeekSetOverBudget] the moment the merged distinct count exceeds it, so a
+// caller can fall back; the planner counts the entries itself, before it builds the
+// operator, and gives no budget. The count that trips it is exact — it is the cardinality
 // of the merged run, not an estimate — which is what lets the caller's gate be
 // provably non-regressing, exactly as the range seek's gate is.
 //
@@ -76,8 +77,8 @@ var ErrSeekSetOverBudget = errors.New("exec: index seek set exceeds its posting 
 // other: a node whose property is the integer 5 is absent from a string index,
 // while `n.s = 5` is true for it. A key of another type therefore cannot be
 // answered by the index alone, and skipping it would silently drop the nodes it
-// matches (rmp #2961). The planner declines such a key set and scans
-// (rmp #2954); a direct caller receives this error and must do the same.
+// matches (rmp #2961). A caller that receives this error must scan. A
+// [PagedPropIndex] holds the values of every kind and never gives it.
 type SeekSetKeyTypeError struct {
 	// Index is the key's position in the key set the operator was built with.
 	Index int
@@ -153,8 +154,8 @@ func (op *NodeByIndexSeekSet) AtSnapshot(residual SeekResidual, proof SnapshotPr
 // does not hold fails Init with a [*SeekSetKeyTypeError] before any id is
 // emitted: the index holds only the nodes whose property has its key type, so
 // such a key can match nodes the index does not contain, and skipping it would
-// silently under-return (rmp #2961). The planner never builds this operator for
-// such a key set (rmp #2954).
+// silently under-return (rmp #2961). The planner builds this operator over a
+// [PagedPropIndex] only, which holds the values of every kind.
 func (op *NodeByIndexSeekSet) Init(ctx context.Context) error {
 	op.ctx = ctx
 	op.pos = 0

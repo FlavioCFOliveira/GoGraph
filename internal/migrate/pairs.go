@@ -73,7 +73,7 @@ type localRel[N comparable] struct {
 
 // pairOf returns the relationships of pair in their order, with what the window did to them.
 func (r *replayer[N, W]) pairOf(ctx context.Context, pair [2]N) ([]*pairRel, error) {
-	if m, ok := r.models[pair]; ok {
+	if m, ok := r.models.Get(pair); ok {
 		return m, nil
 	}
 	stored, err := r.backend.RelsOfPair(ctx, pair[0], pair[1])
@@ -93,13 +93,14 @@ func (r *replayer[N, W]) pairOf(ctx context.Context, pair [2]N) ([]*pairRel, err
 		}
 		m = append(m, x)
 	}
-	for _, i := range r.localOf[pair] {
+	local, _ := r.localOf.Get(pair)
+	for _, i := range local {
 		if l := r.local[i]; !l.gone {
 			m = append(m, &l.pairRel)
 		}
 	}
 	slices.SortFunc(m, func(a, b *pairRel) int { return cmp.Compare(a.age, b.age) })
-	r.models[pair] = m
+	r.models.Set(pair, m)
 	return m, nil
 }
 
@@ -141,9 +142,10 @@ func (r *replayer[N, W]) createdRel(ctx context.Context, op *txn.Op[N, W], old u
 	if !r.byPair {
 		return nil
 	}
-	r.localOf[l.pair] = append(r.localOf[l.pair], i)
-	if m, ok := r.models[l.pair]; ok {
-		r.models[l.pair] = append(m, &l.pairRel)
+	places, _ := r.localOf.Get(l.pair)
+	r.localOf.Set(l.pair, append(places, i))
+	if m, ok := r.models.Get(l.pair); ok {
+		r.models.Set(l.pair, append(m, &l.pairRel))
 	}
 	return nil
 }
@@ -158,8 +160,8 @@ func (r *replayer[N, W]) removedRel(pair [2]N, h uint64) {
 	} else if r.byPair {
 		r.gone[h] = struct{}{}
 	}
-	if m, ok := r.models[pair]; ok {
-		r.models[pair] = slices.DeleteFunc(m, func(x *pairRel) bool { return x.h == h })
+	if m, ok := r.models.Get(pair); ok {
+		r.models.Set(pair, slices.DeleteFunc(m, func(x *pairRel) bool { return x.h == h }))
 	}
 }
 
@@ -273,7 +275,7 @@ func (r *replayer[N, W]) setTypes(ctx context.Context, pair [2]N, ages []uint64,
 		if k.handle != 0 {
 			r.remap[k.handle] = id
 		}
-		delete(r.models, pair)
+		r.models.Delete(pair)
 	}
 	return nil
 }
@@ -360,7 +362,7 @@ func (r *replayer[N, W]) typeByHandle(ctx context.Context, op *txn.Op[N, W], old
 	if typ == op.Label {
 		if r.byPair {
 			r.known[op.Handle] = k
-			delete(r.models, pair)
+			r.models.Delete(pair)
 		}
 		return true, nil
 	}
@@ -374,6 +376,6 @@ func (r *replayer[N, W]) typeByHandle(ctx context.Context, op *txn.Op[N, W], old
 	}
 	delete(r.known, op.Handle)
 	r.known[id], r.remap[old] = k, id
-	delete(r.models, pair)
+	r.models.Delete(pair)
 	return true, nil
 }

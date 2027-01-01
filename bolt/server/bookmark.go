@@ -1,8 +1,8 @@
 package server
 
 import (
-	"fmt"
 	"log/slog"
+	"math/bits"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -41,30 +41,57 @@ func (q *bookmarkSeq) next() string {
 //     several, and the log has a WARN. A backup that was put back has a lineage of its own.
 type storePosition struct{ lineage, instant uint64 }
 
-// String returns the part of a bookmark that holds p.
-func (p storePosition) String() string { return fmt.Sprintf(":%016x:%016x", p.lineage, p.instant) }
-
 // positionOf returns the position in bookmark b; ok is false when it has none.
 func positionOf(b string) (p storePosition, ok bool) {
-	parts := strings.Split(b, ":")
-	if len(parts) != 4 || parts[0] != "FB" {
+	rest, ok := strings.CutPrefix(b, "FB:")
+	if !ok || strings.Count(rest, ":") != 2 {
 		return p, false
 	}
-	lineage, err1 := strconv.ParseUint(parts[2], 16, 64)
-	instant, err2 := strconv.ParseUint(parts[3], 16, 64)
+	_, rest, _ = strings.Cut(rest, ":") // the number
+	first, second, _ := strings.Cut(rest, ":")
+	lineage, err1 := strconv.ParseUint(first, 16, 64)
+	instant, err2 := strconv.ParseUint(second, 16, 64)
 	return storePosition{lineage, instant}, err1 == nil && err2 == nil
 }
 
-// nextBookmark mints the bookmark of the work that ends now.
+// nextBookmark mints the bookmark of the work that ends now. Every reply that ends a
+// statement carries one, so it is written into one buffer (rmp #4179).
 func (s *Session) nextBookmark() string {
-	return s.bookmarks.next() + storePosition{s.lineage, s.eng.LastAcknowledged()}.String()
+	return mintBookmark(s.bookmarks.n.Add(1), storePosition{s.lineage, s.eng.LastAcknowledged()})
+}
+
+// mintBookmark returns the bookmark with number n and position p.
+func mintBookmark(n uint64, p storePosition) string {
+	var buf [64]byte
+	b := appendBookmarkNumber(buf[:0], n)
+	b = appendHex(append(b, ':'), p.lineage, 16)
+	b = appendHex(append(b, ':'), p.instant, 16)
+	return string(b)
+}
+
+// appendHex appends v in lower-case hexadecimal, with zeros in front up to width digits.
+func appendHex(b []byte, v uint64, width int) []byte {
+	for digits := max(1, (bits.Len64(v)+3)/4); digits < width; digits++ {
+		b = append(b, '0')
+	}
+	return strconv.AppendUint(b, v, 16)
 }
 
 // checkBookmarks looks at the bookmarks of a RUN or BEGIN and returns the FAILURE of the request
 // when this store cannot satisfy one of them. See [storePosition].
 func (s *Session) checkBookmarks(extra map[string]packstream.Value) []any {
+	list, _ := extra["bookmarks"].([]packstream.Value)
 	foreign := 0
-	for _, b := range ExtractBookmarks(extra) {
+	for _, e := range list {
+		b, isString := e.(string)
+		if !isString {
+			continue
+		}
+		if b != "" && b == s.bookmark {
+			// This session minted it, of this store, at an instant that was acknowledged:
+			// a driver sends back the bookmark of the statement before.
+			continue
+		}
 		switch p, ok := positionOf(b); {
 		case !ok || p.lineage != s.lineage:
 			foreign++
@@ -81,8 +108,11 @@ func (s *Session) checkBookmarks(extra map[string]packstream.Value) []any {
 }
 
 func formatBookmark(n uint64) string {
-	return fmt.Sprintf("FB:k%08x", n)
+	return string(appendBookmarkNumber(nil, n))
 }
+
+// appendBookmarkNumber appends what [formatBookmark] returns for n.
+func appendBookmarkNumber(b []byte, n uint64) []byte { return appendHex(append(b, "FB:k"...), n, 8) }
 
 // ExtractBookmarks returns the bookmark list from RUN/BEGIN extra metadata.
 // It reads the "bookmarks" key, which may be a []packstream.Value of strings.

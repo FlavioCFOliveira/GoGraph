@@ -381,6 +381,9 @@ func runCmd(ctx context.Context, args []string, stdout, stderr io.Writer) (err e
 		if target != nil && runErr == nil && prof.traces == 0 {
 			runErr = fmt.Errorf("-trace: no execution of %s ran", target.text)
 		}
+		if target != nil {
+			runErr = errors.Join(runErr, sink.Annotate("profile/trace", traceAnnotation{Traced: prof.traces, NotTraced: prof.skipped, Max: maxTraces}))
+		}
 	}
 	status := report.StatusOK
 	switch {

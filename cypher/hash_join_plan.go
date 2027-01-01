@@ -101,6 +101,87 @@ type equiJoinKey struct {
 	innerKey ast.Expression
 }
 
+// hashJoinMaxPresize bounds the rows that a join takes memory for before it reads them, 1.5 MiB. For more it grows.
+const hashJoinMaxPresize = 1 << 16
+
+// nodeKey reads a join key that is one property of a node or a map of the row: that property alone, where the
+// evaluation of the expression makes a row context, and a value of the whole node with its labels and all of its
+// properties, for each row of the join (rmp #4216). The zero value reads nothing. It is immutable.
+type nodeKey struct {
+	ps    exec.PagedSource // nil when the variable holds no node
+	reads *nodeReads
+	prop  string // "" for a key of another form
+	col   int
+}
+
+// nodeKeyOf returns the nodeKey of e over the rows of schema. It is called while the scope facts of
+// bopts are those of the rows.
+func nodeKeyOf(e ast.Expression, schema map[string]int, bopts *buildOpts, g *lpg.ReadView[string, float64]) nodeKey {
+	p, ok := e.(*ast.Property)
+	if !ok {
+		return nodeKey{}
+	}
+	v, ok := p.Receiver.(*ast.Variable)
+	if !ok {
+		return nodeKey{}
+	}
+	col, ok := schema[v.Name]
+	if !ok {
+		return nodeKey{}
+	}
+	k := nodeKey{prop: p.Key, col: col}
+	if ps := pagedOf(g); ps != nil && !isNonNodeVar(v.Name, bopts) {
+		k.ps, k.reads = ps, nodeReadsOf(bopts, g)
+	}
+	return k
+}
+
+// node returns the node of row by its id, when the cell holds one.
+func (k *nodeKey) node(row exec.Row) (id uint64, ok bool) {
+	if k.ps == nil || k.col >= len(row) {
+		return 0, false
+	}
+	v, ok := row[k.col].(expr.IntegerValue)
+	return uint64(v), ok
+}
+
+// read returns the key of row. ok is false for a cell that is no node by its id, for a node without the
+// property and for a map without the key, which the caller evaluates as any other expression.
+func (k *nodeKey) read(row exec.Row) (v expr.Value, ok bool, err error) {
+	if id, ok := k.node(row); ok {
+		return k.reads.reader(k.ps).nodePropertyValue(id, k.prop)
+	}
+	if k.prop != "" && k.col < len(row) {
+		if m, isMap := row[k.col].(expr.MapValue); isMap { // a row of a batch: UNWIND $rows AS r … r.key
+			v, ok = m[k.prop]
+			return v, ok && v != nil, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// readUnboxed returns the key of row as an [exec.BuildKeyFn] does. ok is that of read.
+func (k *nodeKey) readUnboxed(row exec.Row) (i int64, v expr.Value, ok bool, err error) {
+	id, isNode := k.node(row)
+	if !isNode {
+		v, ok, err = k.read(row)
+		return 0, v, ok, err
+	}
+	rd := k.reads.reader(k.ps)
+	sv, found, _, err := rd.nodePropertyScalar(id, k.prop)
+	if err != nil || !found {
+		return 0, nil, false, err
+	}
+	if n, isInt := sv.Int64(); isInt {
+		return n, nil, true, nil
+	}
+	if v, known := scalarToExpr(sv); known {
+		return 0, v, true, nil
+	}
+	v, ok, err = rd.nodePropertyValue(id, k.prop)
+	return 0, v, ok, err
+}
+
 // tryBuildHashJoin attempts to build an [exec.HashJoin] for a Selection over a
 // plain Apply. It returns (op, true, nil) when the structural trigger and all
 // guards hold and the operator was built; (nil, false, nil) when the pattern is
@@ -189,6 +270,7 @@ func tryBuildHashJoin(
 	// bound, each whole (rmp #3326, [nodeRefsUse]).
 	probeKeySchema := newRowSchema(columnsFor(schema, outerKeyExpr))
 	probeKeyPlan := newRefsRowBindPlan(nil, probeKeySchema, bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
+	probeProp := nodeKeyOf(outerKeyExpr, schema, bopts, g)
 
 	// Build the inner (build) arm with a fresh schema, then merge with the
 	// outer offset — identical bookkeeping to the *ir.Apply case in
@@ -206,16 +288,23 @@ func tryBuildHashJoin(
 	innerWidth := bopts.columns(innerSchema)
 	buildKeySchema := newRowSchema(columnsFor(innerSchema, innerKeyExpr))
 	buildKeyPlan := newRefsRowBindPlan(nil, buildKeySchema, bopts, g, nodeRefsUseFor(bopts, innerKeyExpr))
+	buildProp := nodeKeyOf(innerKeyExpr, innerSchema, bopts, g)
 	bopts.endArm(outerFacts, outerWidth)
 	for k, v := range innerSchema {
 		schema[k] = v + outerWidth
 	}
 
 	buildFn := func(row exec.Row) (expr.Value, error) {
+		if v, ok, err := buildProp.read(row); ok || err != nil {
+			return v, err
+		}
 		rc := buildRowCtx(row, buildKeyPlan)
 		return evalRow(bopts, innerKeyExpr, rc, params, reg)
 	}
 	probeFn := func(row exec.Row) (expr.Value, error) {
+		if v, ok, err := probeProp.read(row); ok || err != nil {
+			return v, err
+		}
 		rc := buildRowCtx(row, probeKeyPlan)
 		return evalRow(bopts, outerKeyExpr, rc, params, reg)
 	}
@@ -242,7 +331,20 @@ func tryBuildHashJoin(
 		op = chj.WithByteBudget(hjMB, hjEst)
 		hashJoinColumnarBuildCount.Add(1)
 	} else {
+		if _, _, bare := scanLeafNodeVar(apply.Inner); !bare {
+			buildRows = 0 // a bound, and the filter or expansion above the scan can keep far fewer or make more
+		}
 		op = exec.NewHashJoin(innerOp, outerOp, buildFn, probeFn, hashJoinBuildOnLeft).
+			WithBuildSide(min(buildRows, hashJoinMaxPresize), func(row exec.Row) (int64, expr.Value, error) {
+				if i, v, ok, err := buildProp.readUnboxed(row); ok || err != nil {
+					return i, v, err
+				}
+				v, err := buildFn(row)
+				if v == nil {
+					v = expr.Null
+				}
+				return 0, v, err
+			}).
 			WithByteBudget(hjMB, hjEst)
 	}
 
@@ -462,8 +564,7 @@ func passesVarsOn(p ir.LogicalPlan) bool {
 // leaf shape (index seek, expand-only subtree, …). The leading scan is itself an
 // UPPER bound on the rows the arm builds — subsequent Expands and Selections only
 // reduce the count — so an upper bound on it is equally safe for the hash join's
-// size floor and the index nested-loop join's cost comparison. A decision whose
-// correctness rests on the number uses [exactLeadingScanRows].
+// size floor.
 func estimateLeadingScanRows(arm ir.LogicalPlan, labelSrc labelResolverIface) (int, bool) {
 	p := arm
 	for p != nil {
@@ -491,9 +592,8 @@ func estimateLeadingScanRows(arm ir.LogicalPlan, labelSrc labelResolverIface) (i
 	return 0, false
 }
 
-// exactLeadingScanRows is [estimateLeadingScanRows] with the EXACT label count,
-// for a decision whose correctness rests on it — the index nested-loop join's
-// coverage proof ([numericIndexCoversScan]). The count is resolved through
+// exactLeadingScanRows is [estimateLeadingScanRows] with the EXACT label count, which the
+// index nested-loop join compares its seeks with. The count is resolved through
 // [labelExactRows] under ctx, so a statement cancelled while it is computed gets
 // ctx's error rather than waiting for the MVCC correction (rmp #3010).
 func exactLeadingScanRows(ctx context.Context, arm ir.LogicalPlan, labelSrc labelResolverIface) (int, bool, error) {

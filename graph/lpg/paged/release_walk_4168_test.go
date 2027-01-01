@@ -317,7 +317,14 @@ func TestFailedIndexBuildLeavesOtherIndexesAlone(t *testing.T) {
 
 // TestPurgeGoesOnWhileAReleaseFails: one page of a dropped index stays unreadable. The purge of
 // history goes on without waiting for it, and the health of the store names the fault. Each try of
-// the release made purge wait before, up to 1 s for some 256 transactions.
+// the release made purge wait before, up to 1 s for some 256 transactions. The release is tried
+// again and succeeds by itself, without a commit or another wake, once the page can be read.
+//
+// The claims do not depend on the speed of the host. A round commits and waits until its history is purged; a round without
+// a try of the release was purged while the next try was still to come. Purge that waits for the release has no such
+// round, because each of its passes tries. The test asks for rounds of that kind and gives up after a number of tries, not
+// after a time. It compared the number of passes with that of tries before. Tries go by time and passes by
+// commits, so it failed where commits are slow, as on the simulated disk under the race detector.
 func TestPurgeGoesOnWhileAReleaseFails(t *testing.T) {
 	for _, tc := range []struct{ name, in string }{
 		{"hand-over", "btree.(*env).handOver"},
@@ -334,7 +341,8 @@ func TestPurgeGoesOnWhileAReleaseFails(t *testing.T) {
 			s.purged()
 			c := s.g.Components()
 
-			var bad, tries atomic.Int64
+			var bad, reads atomic.Int64
+			tries := reads.Load // a try reads the page once or twice
 			bad.Store(-1)
 			fault := func(op faultfs.Op) error {
 				if op.Kind != faultfs.KindRead {
@@ -346,7 +354,7 @@ func TestPurgeGoesOnWhileAReleaseFails(t *testing.T) {
 				if op.Off != bad.Load() {
 					return nil
 				}
-				tries.Add(1)
+				reads.Add(1)
 				return errors.New("the page stays unreadable")
 			}
 			s.op.Store(&fault)
@@ -355,25 +363,37 @@ func TestPurgeGoesOnWhileAReleaseFails(t *testing.T) {
 			}
 			await3948(t, "the release fails", func() bool { c.Purger.Notify(); return c.Purger.Retrying() != nil })
 
-			from, tried := c.Purger.Stats().Passes, tries.Load()
-			for i := range 3000 {
-				if err := s.g.Update(ctx, func(tx *paged.Tx[int, int64]) error {
-					return tx.SetNodeProperty(ctx, ids[i%10], "n", value.Int64Value(int64(i)))
-				}); err != nil {
-					t.Fatal(err)
+			const wantRounds, maxReads = 10, 40
+			rounds, first := 0, tries()
+			for n := 0; rounds < wantRounds; n++ {
+				before := tries()
+				if before-first > maxReads {
+					t.Fatalf("%d reads of the page, and history was purged without one in %d of %d rounds: purge waits for it", before-first, rounds, n)
 				}
-			}
-			await3948(t, "the history is purged", func() bool { c.Purger.Notify(); return c.Purger.Stats().History == 0 })
-			passes, again := c.Purger.Stats().Passes-from, tries.Load()-tried
-			t.Logf("%d passes, %d tries of the release", passes, again)
-			if again > int64(passes)/2 {
-				t.Errorf("%d of %d passes tried the release: purge waits for it", again, passes)
+				for i := range 8 {
+					if err := s.g.Update(ctx, func(tx *paged.Tx[int, int64]) error {
+						return tx.SetNodeProperty(ctx, ids[i], "n", value.Int64Value(int64(n)))
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				await3948(t, "the history is purged", func() bool { c.Purger.Notify(); return c.Purger.Stats().History == 0 })
+				if tries() == before {
+					rounds++
+				}
 			}
 			if c.Purger.Err() != nil || c.Purger.Retrying() == nil || s.o.Health() == nil {
 				t.Errorf("purge %v, retrying %v, health %v; want the failing release named", c.Purger.Err(), c.Purger.Retrying(), s.o.Health())
 			}
 
+			// Nobody commits and nobody wakes purge from here on: it comes back to the release by itself.
+			last := tries()
+			await3948(t, "the release is tried again", func() bool { return tries() > last })
 			s.op.Store(nil) // the page can be read again
+			await3948(t, "the release succeeds", func() bool { return c.Purger.Retrying() == nil })
+			if _, err := c.Directory.Open(ctx, btree.FirstUserTree+s.trees-1); !errors.Is(err, btree.ErrTreeNotFound) {
+				t.Errorf("the tree of the dropped index after the release: %v", err)
+			}
 			s.purged()
 			s.close()
 		})

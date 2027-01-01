@@ -47,8 +47,9 @@ func TestCloseHonoursCtx(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := tx.CreateKeyedNode(ctx, 1, nil, nil); err != nil {
-				t.Fatal(err)
+			// A new key: a write that changes nothing leaves the transaction nothing to commit (rmp #4223).
+			if _, created, err := tx.CreateKeyedNode(ctx, 3, nil, nil); err != nil || !created {
+				t.Fatalf("created %t, %v", created, err)
 			}
 			return func() {
 				if err := tx.Commit(ctx); err == nil {

@@ -45,10 +45,10 @@ package exec
 // # The hybrid, and why the seek alone would return wrong rows
 //
 // The join key's TYPE is not known at plan time: `r.a` over an UNWIND of a
-// parameter may be numeric on one row and a string on the next. The index that
-// makes this plan possible is the numeric btree companion a Cypher CREATE INDEX
-// builds alongside the user's index — it is keyed on float64, which is what makes
-// cross-type numeric equality (3 = 3.0) exact. It holds no non-numeric value, so
+// parameter may be numeric on one row and a string on the next. The planner joins
+// through the paged index ([PagedNumericPoint]), which holds the values of every
+// kind. Any other [NumericPointLookup] is keyed on float64, which is what makes
+// cross-type numeric equality (3 = 3.0) exact, and holds no non-numeric value, so
 // a seek for a string key would find nothing while the nested loop would happily
 // match a string-valued property. Seeking unconditionally would therefore be
 // silently WRONG, not merely narrow.
@@ -173,10 +173,11 @@ type IndexNestedLoopJoin struct {
 	// [ambiguousSeekKey]. It is decided once per outer row, not once per
 	// candidate.
 	verifySeekHits bool
-	// provenNumericCoverage records that the PLANNER proved every node the inner
-	// scan produces carries a numeric value for the join property (see
-	// numericIndexCoversScan). Under that proof a key of any non-numeric kind
-	// matches nothing, so it needs no scan to discover that.
+	// provenNumericCoverage records that the CALLER proved every node the inner
+	// scan produces carries a numeric value for the join property. Under that proof
+	// a key of any non-numeric kind matches nothing, so it needs no scan to discover
+	// that. The planner does not set it: it joins through a paged index, which
+	// answers a key of any kind.
 	//
 	// It is a performance guarantee, not a correctness one: with it false the
 	// operator still answers correctly, by scanning. What it removes is a Θ(B·N)
@@ -220,9 +221,8 @@ func NewIndexNestedLoopJoin(outer, inner Operator, idx NumericPointLookup, outer
 // a non-numeric key with no rows instead of scanning for them. It returns op for
 // chaining.
 //
-// Only a caller that has actually PROVED this may set it — the planner does, by
-// comparing the numeric index's entry count against the scan's row count. Setting
-// it without the proof would drop rows.
+// Only a caller that has actually PROVED this may set it. Setting it without the
+// proof would drop rows.
 func (op *IndexNestedLoopJoin) WithProvenNumericCoverage(proven bool) *IndexNestedLoopJoin {
 	op.provenNumericCoverage = proven
 	return op
@@ -316,6 +316,21 @@ func (op *IndexNestedLoopJoin) advanceOuter() error {
 		op.haveOuter = true
 		return nil
 	}
+	// The paged index holds the values of every kind, so no key needs a scan, and its seek
+	// has compared the value that the snapshot sees with the key (D9a).
+	if p, ok := op.idx.(PagedNumericPoint); ok {
+		var ids []uint64
+		if f, exact := exactFloat64Key(key); exact {
+			ids, err = p.LookupAppendContext(op.ctx, f, op.idbuf[:0]) // the key needs no memory
+		} else {
+			ids, err = p.lookupValue(op.ctx, key, op.idbuf[:0])
+		}
+		if err != nil {
+			return err
+		}
+		op.ids, op.verifySeekHits, op.haveOuter = ids, !seekIsExact(key), true
+		return nil
+	}
 	f, exact := exactFloat64Key(key)
 	if !exact {
 		// Not a numeric key the companion can represent.
@@ -328,15 +343,6 @@ func (op *IndexNestedLoopJoin) advanceOuter() error {
 		if op.provenNumericCoverage && !isOversizedInteger(key) {
 			op.ids = op.ids[:0]
 			op.haveOuter = true
-			return nil
-		}
-		// The paged index holds the values of every kind: no scan is needed.
-		if p, ok := op.idx.(PagedNumericPoint); ok {
-			ids, err := p.lookupValue(op.ctx, key, op.idbuf[:0])
-			if err != nil {
-				return err
-			}
-			op.ids, op.verifySeekHits, op.haveOuter = ids, true, true
 			return nil
 		}
 		// Serve this row from the inner arm — the nested loop, for one row.
@@ -373,6 +379,18 @@ func (op *IndexNestedLoopJoin) advanceOuter() error {
 	op.verifySeekHits = ambiguousSeekKey(f)
 	op.haveOuter = true
 	return nil
+}
+
+// seekIsExact reports whether the paged index finds for key the nodes whose value equals it
+// under openCypher `=` and no others: a number, a string and a boolean have one order and
+// one equality in the index and in the language ([index.PropIndex.SeekEqual]). The join
+// compares the values of the other kinds itself.
+func seekIsExact(key expr.Value) bool {
+	switch key.(type) {
+	case expr.IntegerValue, expr.FloatValue, expr.StringValue, expr.BoolValue:
+		return true
+	}
+	return false
 }
 
 // ambiguousSeekKey reports whether the posting list under seek key f can hold a

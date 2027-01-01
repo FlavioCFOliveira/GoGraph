@@ -26,7 +26,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
-	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // columnarPagedExpand presents a [PagedExpand] as a [ChunkProducer] and a
@@ -39,6 +38,12 @@ type columnarPagedExpand struct {
 	*PagedExpand
 }
 
+// expandAhead is what a hop over chunks keeps of the rows it pulls. A hop over rows has none.
+type expandAhead struct {
+	readAhead
+	err error // that ended the last fill; it follows the rows before it
+}
+
 // NewColumnarPagedExpand presents exp as a [ChunkOperator] when exp's child is a
 // [ChunkProducer] and exp is not an OPTIONAL expansion, whose NULL extension the
 // columnar chains do not carry. It returns (nil, false) otherwise, and the caller
@@ -48,7 +53,7 @@ func NewColumnarPagedExpand(exp *PagedExpand) (ChunkOperator, bool) {
 	if !ok || exp.cfg.Optional {
 		return nil, false
 	}
-	exp.chunkChild = cp
+	exp.chunkChild, exp.ahead = cp, new(expandAhead)
 	return columnarPagedExpand{exp}, true
 }
 
@@ -75,7 +80,8 @@ func (c columnarPagedExpand) NewOutputChunk(capacity int) *Chunk {
 // FillChunk implements [ChunkProducer]: it appends up to maxRows rows into dst
 // and returns how many (0 at end-of-stream). The per-source cursor persists
 // across calls, so a source whose relationships do not fit is resumed by the
-// next call; a short return means the child is exhausted.
+// next call; a short return means the child is exhausted, unless dst has the mark of
+// [Chunk.TakePartial].
 func (c columnarPagedExpand) FillChunk(dst *Chunk, maxRows int) (int, error) {
 	return c.fillChunk(dst, maxRows)
 }
@@ -92,6 +98,10 @@ func (op *PagedExpand) fillChunk(dst *Chunk, maxRows int) (int, error) {
 	if op.cRow == -1 && !op.cScanDone {
 		metrics.IncCounter(metricColumnarExpandEngage, 1)
 	}
+	op.ahead.want = maxRows
+	if op.far != nil {
+		op.far.nodes.Given()
+	}
 	n := 0
 	for n < maxRows {
 		if n&4095 == 0 {
@@ -100,18 +110,24 @@ func (op *PagedExpand) fillChunk(dst *Chunk, maxRows int) (int, error) {
 			}
 		}
 		if op.active {
-			for n < maxRows && op.tc.Next() {
+			for n < maxRows {
+				rel, other, in, ok := op.step()
+				if !ok {
+					break
+				}
 				op.slots++
-				rel := op.tc.RelID()
-				other := op.tc.Other()
 				if (op.intoOn && other != op.intoDst) ||
 					!op.passesRelMorphismChunk(int64(rel)) ||
 					(op.dstAdmit != nil && !op.dstAdmit(graph.NodeID(other))) {
 					op.rejected++
 					continue
 				}
-				op.appendChunkRow(dst, rel, other, op.tc.Dir() == record.DirIn)
+				op.appendChunkRow(dst, rel, other, in)
 				n++
+				if op.far != nil && op.far.cut(n) {
+					dst.partial = true
+					return n, nil
+				}
 			}
 			if n == maxRows {
 				return n, nil
@@ -140,20 +156,26 @@ func (op *PagedExpand) advanceInputChunk() (eos bool, err error) {
 	for {
 		op.cRow++
 		if op.cRow >= op.cScratchLen {
+			if op.ahead.err != nil {
+				return false, op.ahead.err
+			}
 			if op.cScanDone {
 				return true, nil
 			}
 			if op.cScratch == nil {
-				op.cScratch = op.chunkChild.NewOutputChunk(DefaultChunkCapacity)
+				op.cScratch = op.chunkChild.NewOutputChunk(scratchCapacity(op.ahead.want))
 			} else {
 				op.cScratch.Reset()
 			}
-			nrows, ferr := op.chunkChild.FillChunk(op.cScratch, op.cScratch.Cap())
+			nrows, ferr := op.chunkChild.FillChunk(op.cScratch, op.ahead.next(DefaultChunkCapacity))
 			if ferr != nil {
-				return false, ferr
+				op.cScratch.truncate(nrows)
 			}
-			op.cScratchLen, op.cRow = nrows, 0
+			op.cScratchLen, op.cRow, op.ahead.err = nrows, 0, ferr
 			if nrows == 0 {
+				if ferr != nil {
+					return false, ferr
+				}
 				op.cScanDone = true
 				return true, nil
 			}

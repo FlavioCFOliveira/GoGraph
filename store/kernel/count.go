@@ -49,19 +49,8 @@ func (c CountCursor) Nodes(ctx context.Context, label uint32) (int64, bool, erro
 	return c.Count(ctx, count.NodesByLabelKey(label))
 }
 
-// Relationships returns the number of relationships (:start)-[:relType]->(:end),
-// where start and end may be count.AnyLabel and relType count.AnyType. With
-// both labels any it reads E(relType); with one label, D(label, relType, dir)
-// of that endpoint; with both, T(start, relType, end).
-func (c CountCursor) Relationships(ctx context.Context, start, relType, end uint32) (int64, bool, error) {
-	switch {
-	case start == count.AnyLabel && end == count.AnyLabel:
-		return c.Count(ctx, count.EdgesKey(relType))
-	case end == count.AnyLabel:
-		return c.Count(ctx, count.DegreeSumKey(start, relType, count.DirOut))
-	case start == count.AnyLabel:
-		return c.Count(ctx, count.DegreeSumKey(end, relType, count.DirIn))
-	default:
-		return c.Count(ctx, count.TripleKey(start, relType, end))
-	}
+// Relationships returns the number of relationships of type relType, or of all
+// relationships for count.AnyType.
+func (c CountCursor) Relationships(ctx context.Context, relType uint32) (int64, bool, error) {
+	return c.Count(ctx, count.EdgesKey(relType))
 }

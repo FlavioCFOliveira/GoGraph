@@ -127,27 +127,33 @@ func syncAsync(w *Writer, lsn int64) <-chan error {
 // hook in the code under test and runs unchanged against any implementation.
 func waitParked(t *testing.T, w *Writer, n int) {
 	t.Helper()
-	frame := fmt.Sprintf("(*pagedLog).syncTo(%p", w.pl)
-	buf := make([]byte, 1<<20)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		m := runtime.Stack(buf, true)
-		got := 0
-		for _, g := range strings.Split(string(buf[:m]), "\n\n") {
-			head, _, _ := strings.Cut(g, "\n")
-			if strings.Contains(g, frame) && !strings.Contains(g, "(*syncSeamFile).Sync") &&
-				!strings.Contains(head, "[running]") && !strings.Contains(head, "[runnable]") {
-				got++
-			}
-		}
+		got, stacks := parkedNow(w)
 		if got >= n {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%d of %d committers parked after 10s:\n%s", got, n, buf[:m])
+			t.Fatalf("%d of %d committers parked after 10s:\n%s", got, n, stacks)
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// parkedNow returns the number of goroutines that are blocked inside w's group-commit wait, and the
+// stacks of all.
+func parkedNow(w *Writer) (n int, stacks []byte) {
+	frame := fmt.Sprintf("(*pagedLog).syncTo(%p", w.pl)
+	buf := make([]byte, 1<<20)
+	m := runtime.Stack(buf, true)
+	for _, g := range strings.Split(string(buf[:m]), "\n\n") {
+		head, _, _ := strings.Cut(g, "\n")
+		if strings.Contains(g, frame) && !strings.Contains(g, "(*syncSeamFile).Sync") && !strings.Contains(g, ").PublishGroup(") &&
+			!strings.Contains(head, "[running]") && !strings.Contains(head, "[runnable]") {
+			n++
+		}
+	}
+	return n, buf[:m]
 }
 
 // syncGate holds a Sync hook call until it is opened; opening is idempotent.

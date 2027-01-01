@@ -7,6 +7,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/logstart"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
@@ -38,8 +39,9 @@ import (
 //     block rebuilds its page the same way; any other block faults the page
 //     and applies its ops iff the page LSN is below the record's LSN. Each
 //     op stream is validated whole ([wal.ValidateOps]) before its first op
-//     touches the page, and applied to a private copy that replaces the frame
-//     only once every op succeeded and the header validates;
+//     touches the page, and is applied in the frame; when an op fails all the
+//     same, the Pager fails before the frame is unlatched, so the frame is
+//     never written back (paged_redo.go);
 //     - the CHECKPOINT record whose redo LSN is P0 supplies the active
 //     transaction table, the per-stream txid high-waters and the max commit
 //     timestamp; TX_BEGIN, WRITE (and every transactional record appending an
@@ -59,9 +61,11 @@ import (
 //     ([mvcc.CommitStatus.RestoreFloor]).
 //  4. Count replay: the count store is opened ([PagedConfig.OpenCounts]) only
 //     now, after redo brought the COUNTS tree and the root-directory page that
-//     locates it to their pre-crash state; every kept COMMIT delta then goes
-//     through [count.Counts.Replay] (which admits it iff its commit ts is
-//     above the counter's lastChangeTS).
+//     locates it to their pre-crash state; every COMMIT delta of the log tail
+//     then goes through [count.Counts.Replay] (which admits it iff its commit ts
+//     is above the counter's lastChangeTS). The scan of step 2 keeps the deltas
+//     up to a fixed bound; the log is read a second time when there are more
+//     (paged_deltas.go).
 //  5. Every loser — an entry of the reconstructed table — is recorded ABORTING
 //     in the active-transaction table, registered ABORTING in the
 //     commit-status table ([mvcc.CommitStatus.RegisterLoser]) and queued to
@@ -141,7 +145,7 @@ type PagedConfig struct {
 	// Rollback is the background rollback pool losers are queued to; it is
 	// started by the caller after RecoverPaged returns.
 	Rollback *undo.RollbackPool
-	// OpenCounts returns the count store the kept COMMIT deltas are replayed
+	// OpenCounts returns the count store the COMMIT deltas are replayed
 	// into. RecoverPaged calls it once, at the count-replay step, after redo:
 	// the store reaches the COUNTS tree through the root-directory page, which
 	// a torn write may have left unreadable until redo installs its full-page
@@ -168,7 +172,7 @@ type PagedConfig struct {
 	// passes every allocator it built.
 	Allocators []*pagefile.Allocator
 	// Acct, when non-nil, is charged for the recovery-time tables (stream
-	// tracking, undo-page positions) and released when
+	// tracking) and the COMMIT deltas kept for the count replay, and released when
 	// RecoverPaged returns.
 	Acct *memtrack.Account
 }
@@ -289,7 +293,7 @@ func (o *PagedOutcome) IsClean() bool {
 // [pagefile.ErrFormat] when the log has no control file, and ctx's error or an
 // I/O error otherwise. On any error the store must not open: frames redo
 // dirtied must not be written back (the caller closes the cache without a
-// checkpoint).
+// checkpoint). After an error in the redo of a record the Pager has failed, too.
 func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -299,11 +303,12 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 		err error
 	)
 	opts := wal.LogOptions{FrameVersion: wal.PagedVersion}
+	logCtx := logstart.AtRedoPoint(ctx) // recovery uses no frame below P0
 	openLog := func() (*wal.Log, error) {
 		if cfg.LogFS != nil {
-			return wal.OpenLogFSCtx(ctx, cfg.LogFS, cfg.WALPath, opts)
+			return wal.OpenLogFSCtx(logCtx, cfg.LogFS, cfg.WALPath, opts)
 		}
-		return wal.OpenLogCtx(ctx, cfg.WALPath, opts)
+		return wal.OpenLogCtx(logCtx, cfg.WALPath, opts)
 	}
 	if log, err = openLog(); err != nil {
 		if isContainerCorruption(err) {
@@ -322,6 +327,7 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 		return nil, err
 	}
 	defer sc.release()
+	sc.deltas.limit = keptDeltaLimit(ctx)
 	out := &PagedOutcome{RedoLSN: sc.p0}
 	if err := sc.run(ctx, log); err != nil {
 		return nil, err
@@ -349,6 +355,7 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	if err != nil {
 		return nil, err
 	}
+	sc.deltas.lend(cfg.Acct) // the tables come first
 	status, rollback, err := txTables(ctx, cfg, need)
 	if err != nil {
 		return nil, err

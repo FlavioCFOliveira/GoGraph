@@ -355,7 +355,7 @@ the [CHANGELOG](../CHANGELOG.md). Identifiers from `id()` change.
 | Changes of one transaction | bounded by its undo records and by the counters it changes; do a large delete in parts | [operations-larger-than-ram.md](operations-larger-than-ram.md#per-transaction-limits) |
 | Text of a statement | 1 MiB; 20,000 steps; 2,000 levels of an expression | [cypher.md](cypher.md#statement-size) |
 | Result of a statement | 10,000,000 rows, 1 GiB | [cypher.md](cypher.md#resource-budgets) |
-| Labels of one node | 65,535; more than 32 cost the planner its exact counts | [cypher.md](cypher.md#nodes-with-more-than-32-labels) |
+| Labels of one node | 65,535 | [cypher.md](cypher.md) |
 | Label, type, property name | 65,535 bytes | [bolt.md](bolt.md#common-error-codes) |
 | Constraints and indexes | one label and one property; no relationship constraints; 4,080 indexes and UNIQUE constraints together | [cypher.md](cypher.md) |
 | Names in a schema statement | shorter than the names of data | [cypher.md](cypher.md#create-index) |
@@ -369,4 +369,4 @@ Before you go live, read the checklist in [SECURITY.md](../SECURITY.md#checklist
 
 ---
 
-*Last reviewed: 2026-12-29 against commit `da50eb08`: the row on `MaxInboundDecodeBytes`; at `b146f72d` the whole text was read again; the program, the backup, the check of a backup and of a killed store, and the restore, also through a symbolic link, were run again; the errors of §4 were compared with `bolt/server`. The migration and the table of §9 were last checked at `b581f3d6`. The thresholds of §5 are proposals and were not measured.*
+*Last reviewed: 2026-12-31 against commit `405c24af`: the row on the labels of a node; at `da50eb08`: the row on `MaxInboundDecodeBytes`; at `b146f72d` the whole text was read again; the program, the backup, the check of a backup and of a killed store, and the restore, also through a symbolic link, were run again; the errors of §4 were compared with `bolt/server`. The migration and the table of §9 were last checked at `b581f3d6`. The thresholds of §5 are proposals and were not measured.*

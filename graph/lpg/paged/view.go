@@ -196,7 +196,7 @@ func (v *ReadView[N, W]) Close() {
 		return
 	}
 	if v.owns && v.slot >= 0 {
-		v.g.unpin(v.slot)
+		v.g.unpinAt(v.slot, v.snap.StartTS)
 	}
 }
 
@@ -236,7 +236,7 @@ func (v *ReadView[N, W]) Size(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	s := v.Snapshot()
-	n, exact, err := v.g.c.Kernel.Counts(s, v.PagedCountDeltas()).Relationships(ctx, count.AnyLabel, count.AnyType, count.AnyLabel)
+	n, exact, err := v.g.c.Kernel.Counts(s, v.PagedCountDeltas()).Relationships(ctx, count.AnyType)
 	if err != nil {
 		return 0, v.readErr(err)
 	}
@@ -296,8 +296,8 @@ func (v *ReadView[N, W]) HasEdge(ctx context.Context, src, dst N) (bool, error) 
 
 // Neighbours implements graph.View: the out-neighbours of n at the view's
 // snapshot and each connecting relationship's weight, in traversal order
-// (type, then neighbour, then relationship id). Neighbours without a user key
-// are skipped: graph.View addresses nodes by key. A failed read or a revoked
+// (type, then neighbour, then relationship id). Neighbours without a user key,
+// stored or derived ([Tx.CreateNode]), are skipped: graph.View addresses nodes by key. A failed read or a revoked
 // snapshot stops the iteration and is reported by [ReadView.Err]; every value
 // is checked before it is handed out, so the caller may stop at any of them.
 func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
@@ -357,7 +357,7 @@ func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
 }
 
 // Nodes implements graph.View: every node at the view's snapshot that has a
-// user key, with its node id, in ascending id order (one node scan). Nodes
+// user key, stored or derived ([Tx.CreateNode]), with its node id, in ascending id order (one node scan). Nodes
 // without a user key are skipped, as [ReadView.Neighbours] skips them. A
 // failed read, the cancellation of ctx or a revoked snapshot stops the
 // iteration and is reported by [ReadView.Err]; every value is checked before it

@@ -37,6 +37,10 @@ import (
 // [Entity].
 type entityCell struct {
 	g *lpg.ReadView[string, float64]
+	// reads are the node reads of the build, and bound is that an integer in the column
+	// is known to name a node ([nodeReads.bindsNode]).
+	reads *nodeReads
+	bound bool
 	// rel is false for a node.
 	rel bool
 	// id is the node id, or the relationship handle.
@@ -64,7 +68,7 @@ func (c *entityCell) setNode(v expr.Value) expr.Value {
 		return v
 	}
 	// The node must exist at the snapshot (task 3456).
-	if iv < 0 || !pagedNodeExists(pagedOf(c.g), graph.NodeID(iv)) {
+	if iv < 0 || !c.bound && !c.reads.reader(pagedOf(c.g)).checkNode(uint64(iv)) {
 		return v
 	}
 	c.rel, c.id = false, uint64(iv)
@@ -170,13 +174,12 @@ func (e Entity) Labels() []string {
 	if e.c.rel {
 		return nil
 	}
-	r := pagedReader(pagedOf(e.c.g))
-	nv, _, err := r.node(e.c.id, true, propsNone, nil)
+	r := e.c.reads.reader(pagedOf(e.c.g))
+	labels, _, err := r.nodeLabels(e.c.id)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
 		return nil
 	}
-	labels := nv.Labels
 	for _, l := range labels {
 		e.c.charge(int64(len(l)))
 	}
@@ -203,7 +206,13 @@ func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) error {
 	if c.rel && !c.resolved {
 		return nil
 	}
-	if err := pagedVisitProperties(ps, c.rel, c.id, sized); err != nil {
+	var err error
+	if c.rel {
+		err = c.visitRel(ps, sized)
+	} else {
+		err = c.visitNode(ps, sized)
+	}
+	if err != nil {
 		ps.PagedReadFailed(err)
 		return storeerr.Map(err)
 	}
@@ -215,7 +224,7 @@ func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) error {
 // snapshot boxes as the eager projection does.
 func (c *entityCell) pagedBox(ps exec.PagedSource) expr.Value {
 	if !c.rel {
-		return pagedNodeValue(ps, graph.NodeID(c.id))
+		return c.reads.reader(ps).nodeValue(graph.NodeID(c.id))
 	}
 	if !c.resolved {
 		return expr.RelationshipValue{ID: c.id, StartID: c.start, EndID: c.end, Type: c.typ}
@@ -231,27 +240,33 @@ func (c *entityCell) pagedBox(ps exec.PagedSource) expr.Value {
 	return rv
 }
 
-// pagedVisitProperties calls visit with every property of the node id (rel
-// false) or the relationship-record id (rel true) at ps's snapshot, with the
-// value as stored. An entity absent at the snapshot has none.
-func pagedVisitProperties(ps exec.PagedSource, rel bool, id uint64, visit func(string, lpg.PropertyValue)) error {
+// visitRel calls visit with every property of the relationship of the cell at ps's
+// snapshot, with the value as stored. One absent at the snapshot has none.
+func (c *entityCell) visitRel(ps exec.PagedSource, visit func(string, lpg.PropertyValue)) error {
 	ctx := pagedReadContext(ps)
 	pc := ps.PagedKernel().PropertyCursor()
 	defer pc.Close()
-	var exists bool
-	var err error
-	if rel {
-		exists, err = pc.InitRel(ctx, ps.PagedSnapshot(), id)
-	} else {
-		exists, err = pc.InitNode(ctx, ps.PagedSnapshot(), id)
-	}
+	exists, err := pc.InitRel(ctx, ps.PagedSnapshot(), c.id)
 	if err != nil {
-		return fmt.Errorf("cypher: paged properties of entity %d: %w", id, err)
+		return fmt.Errorf("cypher: paged properties of entity %d: %w", c.id, err)
 	}
 	if !exists {
 		return nil
 	}
-	return pagedVisitCursor(ctx, ps.PagedTokens(), pc, id, visit)
+	return pagedVisitCursor(ctx, ps.PagedTokens(), pc, c.id, visit)
+}
+
+// visitNode is [entityCell.visitRel] for a node, whose labels are then at hand for
+// [Entity.Labels] ([nodeReads]).
+func (c *entityCell) visitNode(ps exec.PagedSource, visit func(string, lpg.PropertyValue)) error {
+	r := c.reads.reader(ps)
+	pc, k := r.propertyCursor(c.id)
+	defer r.doneWith(pc, k)
+	exists, err := r.nodeProperties(pc, k, c.id)
+	if err != nil || !exists {
+		return err
+	}
+	return pagedVisitCursor(r.ctx, ps.PagedTokens(), pc, c.id, visit)
 }
 
 // pagedVisitCursor visits every property pc is positioned on, resolving each

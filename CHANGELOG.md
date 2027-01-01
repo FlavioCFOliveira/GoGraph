@@ -65,7 +65,7 @@ because no release had it.
 
 **Other changed declarations.** `cypher.Entity.Properties` returns an error. `lpg.PropertyValue` and the other value types
 are aliases of types in `graph/lpg/value`, and `txn.Codec` and `txn.WeightCodec` of types in `graph/codec`; code that names
-them through the old packages compiles unchanged. `cypher/sema.Symbol` is no longer comparable. `mvcc.ConflictStoreCount`
+them through the old packages compiles unchanged. `cypher/sema.Symbol` and `mvcc.Horizon` are no longer comparable. `mvcc.ConflictStoreCount`
 is 12, and with it the length of `mvcc.WriteCounts.ByStore`.
 
 **Methods that compile and no longer work.** The engine has no `CREATE` ordinals, no caller-chosen relationship ids and
@@ -543,6 +543,9 @@ deprecated before.
 
 ### Added
 
+- `lpg.WriteView.AddNodeWith` creates a node with its labels and properties in one write, and `lpg.Property` is one
+  property of it. `paged.BackendWriter` has a method `CreateNode` for it (rmp #4251).
+- `cypher/exec.KeylessNodeCreator`: a mutator whose nodes need no key (rmp #4246).
 - Exports and imports of a paged store that do not hold it in memory: `WriteStore` in `graph/io/csv`, `dot`, `graphml` and
   `jsonl`, `WriteStoreWithProps` in the last two, and `ImportStore` and `BuildStore` in all but `dot`. `WriteStore` fails
   with `ErrLossy`, which names what the format cannot carry; `Options.AllowLoss` of CSV and DOT allows it. New errors:
@@ -556,7 +559,12 @@ deprecated before.
 - `cypher/ir.NamedPath.Reversed`: the plan below walks the path from its last node (rmp #3897).
 - `CALL db.schema.visualization()` returns the schema of the data: one row with a virtual node for each label and a
   virtual relationship for each combination of start label, type and end label that exists. It returned no row.
-  `cypher/procs.BuiltinSources.SchemaGraph` supplies it (rmp #3271).
+  `cypher/procs.BuiltinSources.SchemaGraph` supplies it (rmp #3271). A call reads every relationship once (rmp #4247).
+- The planner turns a relationship pattern round, to walk it from its cheaper end, by a sample of the relationships
+  of the type. The first statement with such a choice takes it, the engine keeps it, and it is renewed when the counts
+  drift. `Engine.RefreshStatistics` and `db.stats.refresh()` take a larger one. `EXPLAIN` marks an estimate from the small
+  sample with `sample` (`cypher/exec.EstimateSample`), and the metric `cypher.relsample.drawn` counts the samples
+  (rmp #4247).
 - `store.ErrNoWriteSlot` (`graph/lpg/paged.ErrNoWriteSlot`), `paged.DefaultAdmissionWait` (5 s) and the metric
   `paged.admission.refused`: a write is refused when open transactions hold every write slot of the store and none has
   ended for 5 s; over Bolt it is `Neo.TransientError.Transaction.MaximumTransactionLimitReached`. While write
@@ -630,6 +638,56 @@ deprecated before.
 
 ### Changed
 
+- **The nodes that Cypher creates have no stored key** (rmp #4246, [design](docs/design-derived-node-keys.md)). Their key,
+  which `lpg`, `store/txn` and the exporters use, is derived from the store, the id and the epoch of the node when it is asked
+  for. It has the form `__cx_n…` in place of `__cx_<hex>`. Existing stores open as they are and keep their keys. A node that
+  `paged.Tx.CreateNode` made in a graph with string keys has a key too: views show it and exporters write it, where they left it out
+  or failed with `ErrUnkeyedNode`. `lpg.KeySequence`, `paged.Tx.NextSynthKeyValue` and `record.SynthKeyCounter` stay, and the
+  engine does not use them.
+- **Less needless work in reads and writes** (sprint 388, `docs/benchmarks/needless-work-2026-12-30.md`):
+  - a read of a property reads neither the relationships of the node nor the values of other properties, and a traversal
+    not its properties. Damage in what is not read is reported by the read that needs it and by `gograph-check`, no longer
+    by every read of the node (rmp #4172, #4174, #4185);
+  - a reading statement reads a node once for the expressions and operators that follow each other on a row, asks no
+    longer whether a node exists that it has just scanned, and looks for a cancellation once per row. A query that filters
+    nodes and returns them reads each once, and a scan copies no relationships (rmp #4171, #4180, #4184, #4190);
+  - an in-memory graph keeps no write-ahead log. A full temporary disk fails the write with `pagefile.ErrDiskFull`, and the
+    graph goes on when there is room; it stopped the graph before (rmp #4176, #4188). A change that keeps the size of a node's
+    record logs only the words that differ (rmp #4177); a change of labels reads each neighbour once (rmp #4178);
+  - concurrent writers do not meet on the same few locks (rmp #4181), and purge copies undo records in place of whole
+    pages (rmp #4182);
+  - short cached statements build less at each execution (rmp #3381, #4191), and the Bolt server does less for each request:
+    it answers short ones with fewer thread switches and copies no reply (rmp #4179, #4189). A `RESET` that a client sends
+    together with earlier requests always cancels them; before, that depended on the scheduler. It stops a statement
+    that runs up to 2 ms later than before.
+- **A bulk load stores the nodes of a frequent label together** (rmp #4257). `store/bulk.Build`, and with it
+  `gograph-import`, `gograph-migrate` and the `BuildStore` functions of `graph/io`, gives the nodes of such a first label
+  neighbouring ids, so a statement about one label reads fewer pages. The order of the nodes in the input decides the ids
+  only within a label; `PreserveIDs` keeps ids as they are ([docs/persistence.md](docs/persistence.md#10-bulk-creation)).
+- **The causes that a profile of the engine found are corrected** (sprint 388, `docs/benchmarks/engine-corrections-2026-12-31.md`):
+  - the log is filled with zeros ahead of its end, so a durable commit does not wait for the file system to record a new
+    size; the format stays. **A `WALFS` of your own must honour the file position**: segments are no longer opened with
+    `O_APPEND` (rmp #4209);
+  - recovery changes pages in place, an open reads the log from the last checkpoint on, and `Close` runs no checkpoint when
+    nothing was written. Damage in the log before the last checkpoint no longer refuses the store; `gograph-check` finds it
+    (rmp #4199, #4205, #4206);
+  - a transaction that changed nothing is not logged as a commit and waits for no disk; its timestamp is 0. Buffered calls
+    on one node make one version, purge runs once for many commits, and a change of a tree entry copies no page (rmp #4196,
+    #4197, #4200, #4201, #4202, #4207);
+  - a repeated short read keeps its built operators, filters compare typed values on every row, nodes are handed from
+    operator to operator, and streamed results are read in growing batches. Small results that nobody closes are counted in
+    groups (rmp #4144, #4146, #4193, #4194, #4195, #4203, #4204).
+- **The causes that an audit of the engine found are corrected** (sprint 388, `docs/benchmarks/engine-causes-2027-01-01.md`):
+  - indexes serve `IN` and `OR` lists, joins by string keys, and a condition beside others in an `AND`; scans compare stored values
+    without a copy; writes that differ only in a literal share one plan (rmp #4212, #4215 to #4218, #4231 to #4233, #4235, #4236,
+    #4248, #4249, #4255, #4256);
+  - commits that share an fsync are published together, and the undo header of a transaction is logged with its first change.
+    A transaction that changed nothing logs nothing (rmp #4219 to #4226, #4230, #4238 to #4243, #4250, #4252);
+  - a label change no longer reads the relationships of the node: the store keeps no counts by the labels of both ends.
+    **The store sets a feature flag for this, and development builds without it refuse the store** (rmp #4247);
+  - scans and expansions read neighbouring pages together when the store is larger than the cache. Each I/O slot holds a buffer
+    of up to 128 KiB, which the memory limit does not count (rmp #4227, #4228);
+  - a statement whose plan is not in the cache takes about 12 % longer than before the sprint (rmp #4258).
 - `bolt/server`: the agent is `Neo4j/5.26.0-GoGraph`; it was `GoGraph/1.0`. A client on Bolt 5.6 receives `statuses` in
   the place of `notifications`, as the protocol says. A write in a transaction of access mode `r` fails with
   `Neo.ClientError.Statement.AccessMode`, Neo4j's code for it, and no longer with `Neo.ClientError.Request.Invalid`

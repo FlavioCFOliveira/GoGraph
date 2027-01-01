@@ -106,6 +106,7 @@ type Graph[N comparable, W any] struct {
 	keys *record.UserKeys[N]
 	// validator is the installed schema validator (validate.go), nil when none.
 	validator atomic.Pointer[validatorHolder]
+	kcodec    codec.Codec[N]
 	wcodec    codec.WeightCodec[W]
 	weight    pagefile.WeightEncoding
 
@@ -118,8 +119,6 @@ type Graph[N comparable, W any] struct {
 	// page cache's own fail-stop ([Graph.failStopCause]); every later operation
 	// refuses with it.
 	failed atomic.Pointer[error]
-	// acked is what [Graph.LastAcknowledged] returns.
-	acked atomic.Uint64
 
 	// building lists the property indexes whose build has begun and that
 	// are not yet registered (indexbuild.go): an immutable slice replaced
@@ -215,6 +214,7 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	g := &Graph[N, W]{
 		c:        c,
 		keys:     keys,
+		kcodec:   cfg.Codec,
 		wcodec:   cfg.WeightCodec,
 		weight:   weight,
 		counters: c.Writes,
@@ -231,7 +231,6 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	g.unacked, c.populating = c.populating, nil
 	g.unackedTurn = make(chan struct{}, 1)
 	g.defineTurn = make(chan struct{}, 1)
-	g.acked.Store(c.Clock.ReadTS())
 	return g, nil
 }
 
@@ -295,7 +294,12 @@ func assembleInMemory(ctx context.Context, weight pagefile.WeightEncoding, codec
 	if err != nil {
 		return nil, fmt.Errorf("paged: in-memory directory: %w", err)
 	}
-	c, err := createAndAssemble(ctx, dir, weight, codecs, opts)
+	var o Options
+	if opts != nil {
+		o = *opts
+	}
+	o.inMemory = true
+	c, err := createAndAssemble(ctx, dir, weight, codecs, &o)
 	if err != nil {
 		err = errors.Join(err, removeTempDir(dir))
 		_ = lock.Close() // releases a lock; nil where there is none
@@ -433,6 +437,10 @@ type readState[N comparable, W any] struct {
 	snap     Snapshot
 }
 
+// SnapshotReader gives package lpg the view of the snapshot, so that a read at it needs no
+// closure for [Graph.ReadData].
+func (st *readState[N, W]) SnapshotReader() any { return &st.view }
+
 // pin registers a reader in the horizon, then reads the visible frontier
 // (register first: see mvcc.Horizon.EnterHolding), and returns its slot and
 // snapshot. The snapshot is bound to the slot (mvcc.Snapshot.WithSlot), so a
@@ -448,6 +456,12 @@ func (g *Graph[N, W]) pin() (int, mvcc.Snapshot) {
 // unpin releases a horizon slot and wakes purge if the slot's reader held it back.
 func (g *Graph[N, W]) unpin(slot int) {
 	startTS, _ := g.c.Horizon.SlotState(slot)
+	g.unpinAt(slot, startTS)
+}
+
+// unpinAt is unpin for a caller that knows the start timestamp of the reader, the one that
+// [Graph.pin] returned with the slot.
+func (g *Graph[N, W]) unpinAt(slot int, startTS uint64) {
 	g.c.Horizon.Leave(slot)
 	g.c.Purger.ReaderEnded(startTS)
 }
@@ -473,7 +487,7 @@ func (g *Graph[N, W]) EndRead(s *Snapshot) {
 		return
 	}
 	st.view.closed.Store(true)
-	g.unpin(st.slot)
+	g.unpinAt(st.slot, st.snap.startTS)
 }
 
 // MarkRevocable implements BackendRevocation: it opts the reader of s, a
@@ -540,7 +554,7 @@ func (g *Graph[N, W]) withRead(ctx context.Context, fn func(v *ReadView[N, W]) e
 		return err
 	}
 	slot, s := g.pin()
-	defer g.unpin(slot)
+	defer g.unpinAt(slot, s.StartTS)
 	return fn(&ReadView[N, W]{g: g, snap: s, slot: -1})
 }
 
@@ -692,7 +706,7 @@ func budgetShared(b *memtrack.Budget) int64 {
 // [DefaultAdmissionWait], while the
 // admission limit of write transactions is alive, so that excess writers hold
 // no transaction and no statement memory while they wait. An explicit
-// transaction is admitted at its first write instead ([Tx.ensureWriter],
+// transaction is admitted at its first write instead ([Tx.prepareWrite],
 // D618): it may stay read-only and may be held across round-trips.
 func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.WaitQueue) (*Tx[N, W], error) {
 	if err := ctx.Err(); err != nil {
@@ -811,10 +825,9 @@ func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error)
 				// committed transaction failed, and a retry would apply it
 				// twice (rmp #4002). The wait ends once the earlier commits
 				// have published or given up, which they do on their own.
-				if werr := g.c.Clock.AwaitVisible(context.WithoutCancel(ctx), ts); werr != nil && err == nil {
+				if werr := g.awaitCommit(context.WithoutCancel(ctx), ts); werr != nil && err == nil {
 					err = fmt.Errorf("paged: commit %d is durable but not yet visible: %w: %w", ts, ErrCommitted, werr)
 				}
-				g.acknowledged(ts)
 			}
 			return ts, err
 		}
@@ -941,17 +954,19 @@ func (g *Graph[N, W]) AwaitVisible(ctx context.Context, ts uint64) error {
 	return g.c.Clock.AwaitVisible(ctx, ts)
 }
 
-// acknowledged notes the commit at ts, which is visible, for [Graph.LastAcknowledged].
-func (g *Graph[N, W]) acknowledged(ts uint64) {
-	for {
-		cur := g.acked.Load()
-		if ts <= cur || g.acked.CompareAndSwap(cur, ts) {
-			return
-		}
+// awaitCommit is [Graph.AwaitVisible] for the owner of the commit at ts, which has ended. In memory the lower
+// commits wait for no disk, so they are about to end ([mvcc.Clock.AwaitFinishing]). In a store on a disk one of them may be in a
+// later fsync, and the leader of a round has nearly always published them all by now.
+func (g *Graph[N, W]) awaitCommit(ctx context.Context, ts uint64) error {
+	if g.InMemory() {
+		return g.c.Clock.AwaitFinishing(ctx, ts)
 	}
+	return g.c.Clock.AwaitVisible(ctx, ts)
 }
 
-// LastAcknowledged returns the timestamp of the newest commit whose caller was told of it, or of the
-// newest one that the open found. It names a commit and no abandoned timestamp, so a later open of a
-// durable store finds one at least as new. Safe for concurrent use.
-func (g *Graph[N, W]) LastAcknowledged() uint64 { return g.acked.Load() }
+// LastAcknowledged returns the timestamp of the newest visible commit. That is at least as new as every commit
+// whose caller was told of it, that a transaction which has ended may have read, or that the open found,
+// because a commit is visible before any of these can be. It
+// names a commit and no abandoned timestamp, so a later open of a durable store finds one at
+// least as new. Safe for concurrent use.
+func (g *Graph[N, W]) LastAcknowledged() uint64 { return g.c.Clock.NewestCommit() }

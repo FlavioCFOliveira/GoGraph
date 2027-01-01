@@ -461,9 +461,11 @@ func TestPagedTriggers(t *testing.T) {
 			waitFor(t, 10*time.Second, "the age trigger", func() bool { return cp.Stats().Checkpoints > 0 })
 			// Let the background services settle; then nothing is appended.
 			waitFor(t, 10*time.Second, "an idle log", func() bool {
-				n, pos := cp.Stats().Checkpoints, s.c.WAL.InsertPos()
+				// Nothing is logged for a while, and no checkpoint runs: one takes longer than that while
+				// it syncs, and shows neither in the count nor in the log.
+				pos := s.c.WAL.InsertPos()
 				time.Sleep(40 * time.Millisecond)
-				return cp.Stats().Checkpoints == n && s.c.WAL.InsertPos() == pos
+				return s.c.WAL.InsertPos() == pos && cp.Settled()
 			})
 			n := cp.Stats().Checkpoints
 			time.Sleep(50 * time.Millisecond) // ten MaxAge periods
@@ -478,9 +480,9 @@ func TestPagedTriggers(t *testing.T) {
 			commitNodes(t, s.g, 2, 10)
 			waitFor(t, 10*time.Second, "the WAL-size trigger", func() bool { return cp.Stats().Checkpoints > 0 })
 			waitFor(t, 5*time.Second, "an idle log", func() bool {
-				n, pos := cp.Stats().Checkpoints, s.c.WAL.InsertPos()
+				pos := s.c.WAL.InsertPos()
 				time.Sleep(20 * time.Millisecond)
-				return cp.Stats().Checkpoints == n && s.c.WAL.InsertPos() == pos
+				return s.c.WAL.InsertPos() == pos && cp.Settled()
 			})
 			n := cp.Stats().Checkpoints
 			time.Sleep(30 * time.Millisecond) // thirty polls
@@ -587,6 +589,10 @@ func TestPagedRateLimit(t *testing.T) {
 			// smaller ones together), so each node dirties its own page and
 			// the checkpoint writes back at least the 32 pages measured below.
 			commitNodes(t, s.g, 50, 9000)
+			// Purge comes some time after a commit, and its record during the flush would end the
+			// pacing (D619): a quiet WAL needs it to be over.
+			s.c.Purger.Drain(ctx)
+			s.c.Purger.Close()
 			var (
 				mu     sync.Mutex
 				stamps []time.Time

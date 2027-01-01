@@ -3,7 +3,10 @@ package paged
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -235,4 +238,72 @@ func TestAdmissionRefusesWhenNothingEnds(t *testing.T) {
 			t.Errorf("acquire after the release: %v", err)
 		}
 	})
+}
+
+// TestAdmissionNewcomerPassesNoWaiter: a slot that is given back while a writer waits goes to that writer, also when a
+// newcomer comes between the two steps of the release.
+func TestAdmissionNewcomerPassesNoWaiter(t *testing.T) {
+	testfw.Begin(t)
+	a := newAdmission(1)
+	if err := a.acquire(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan error, 1)
+	go func() { got <- a.acquire(t.Context()) }()
+	waitQueued(t, a, 1)
+	a.mu.Lock() // the first step of release, and the second held up
+	a.slots.Add(slotBack)
+	if a.tryAcquire() {
+		t.Error("a newcomer took the slot of a writer that waits")
+	}
+	a.grantLocked()
+	a.mu.Unlock()
+	if err := <-got; err != nil {
+		t.Error(err)
+	}
+	a.release()
+}
+
+// TestAdmissionLosesNoSlot: a writer queues at the same moment as the only slot is given back, again and again, and nobody
+// gives one back afterwards. It gets the slot every time. It slept beside a free slot if it looked for
+// one before it was counted as waiting.
+func TestAdmissionLosesNoSlot(t *testing.T) {
+	testfw.Begin(t)
+	a := newAdmission(1)
+	a.wait = 2 * time.Second // a writer that is left behind is refused then
+	var at [2]atomic.Int64   // the round each of the two has come to
+	meet := func(i int, n int64) {
+		at[i].Store(n)
+		for at[1-i].Load() < n {
+			runtime.Gosched()
+		}
+	}
+	const rounds = 300000
+	bad := make(chan error, 1)
+	go func() {
+		for n := int64(1); n <= rounds; n++ {
+			meet(1, 2*n)
+			if err := a.queue(context.Background(), nil); err != nil {
+				bad <- fmt.Errorf("round %d: %w, with %d slots free", n, err, a.free())
+				at[1].Store(1 << 62)
+				return
+			}
+			a.slots.Add(1) // back, without the count of a release
+			meet(1, 2*n+1)
+		}
+		bad <- nil
+	}()
+	for n := int64(1); n <= rounds && at[1].Load() < 1<<62; n++ {
+		if !a.take() {
+			t.Error("the slot is not back")
+			break
+		}
+		meet(0, 2*n)
+		a.release()
+		meet(0, 2*n+1)
+	}
+	at[0].Store(1 << 62)
+	if err := <-bad; err != nil {
+		t.Error(err)
+	}
 }

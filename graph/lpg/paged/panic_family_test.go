@@ -55,7 +55,7 @@ func openPanicFamily(t *testing.T, opts *paged.Options) (*paged.Graph[int, int64
 func TestUndoBeginPanicReleasesTheStream(t *testing.T) {
 	ctx := context.Background()
 	p := &panicOnce{}
-	installPanicBackend(t, panicBackend{p: p, frame: ").ensureWriter(", names: []string{"undo.pages.allocated"}})
+	installPanicBackend(t, panicBackend{p: p, frame: ").ReserveHolding(", names: []string{"undo.pages.allocated"}})
 	pg, markClosed := openPanicFamily(t, &paged.Options{Streams: 1})
 
 	tx, err := pg.Begin(ctx)

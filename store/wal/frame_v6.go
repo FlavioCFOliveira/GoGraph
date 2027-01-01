@@ -81,10 +81,35 @@ func parsePagedHeader(b []byte) (frameHeader, error) {
 	return h, nil
 }
 
+// frameBuf is memory that [decodePagedFrame] reads one frame after another into. The payload of a
+// frame read into it is valid until the next one is read. It keeps at most
+// [framePayloadEagerCap] bytes.
+type frameBuf struct {
+	payload []byte
+	head    [PagedHeaderSize]byte
+}
+
+// read reads a payload of plen bytes from r, as [readFramePayload] does, into b's memory when it is
+// not longer than b may keep.
+func (b *frameBuf) read(r io.Reader, plen uint32) ([]byte, error) {
+	if plen == 0 || plen > framePayloadEagerCap {
+		return readFramePayload(r, plen)
+	}
+	if n := int(plen); n > cap(b.payload) {
+		b.payload = make([]byte, min(max(n, 2*cap(b.payload)), framePayloadEagerCap))
+	}
+	p := b.payload[:plen]
+	n, err := io.ReadFull(r, p)
+	return p[:n], err
+}
+
 // decodePagedFrame reads one [PagedVersion] frame. An input that ends inside the frame is
-// [ErrTornFrame].
-func decodePagedFrame(r io.Reader) (Frame, error) {
-	head := make([]byte, PagedHeaderSize)
+// [ErrTornFrame]. The payload lies in the memory of buf, or, when buf is nil, in memory of its own.
+func decodePagedFrame(r io.Reader, buf *frameBuf) (Frame, error) {
+	if buf == nil {
+		buf = new(frameBuf)
+	}
+	head := buf.head[:]
 	if _, err := io.ReadFull(r, head); err != nil {
 		return Frame{}, decodeReadErr(err)
 	}
@@ -93,7 +118,7 @@ func decodePagedFrame(r io.Reader) (Frame, error) {
 		metrics.IncCounter("store.wal.Decode.errors", 1)
 		return Frame{}, err
 	}
-	payload, err := readFramePayload(r, h.length)
+	payload, err := buf.read(r, h.length)
 	if err != nil {
 		return Frame{}, decodeReadErr(err)
 	}

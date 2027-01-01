@@ -164,7 +164,8 @@ type Options struct {
 	// at open and charged to the memory budget (task 3448); zero selects
 	// wal.DefaultBufferBytes (16 MiB); otherwise in
 	// [wal.MinBufferBytes, wal.MaxBufferBytes]. A COMMIT record above half of
-	// it is written by the committer while the other commits wait.
+	// it is written by the committer while the other commits wait. An in-memory graph has no log
+	// and allocates no buffer; its budget is charged all the same.
 	WALBufferBytes int64
 	// SyncLatency, when non-nil, delays every WAL fsync by a seeded random
 	// duration (wal.SyncLatency, rmp #3022). It is a TESTING instrument that
@@ -187,6 +188,10 @@ type Options struct {
 	Codecs *pagefile.CodecNames
 	// Label names the store in goroutine labels; empty selects "paged".
 	Label string
+	// inMemory says that Close deletes the directory, whatever happens: nobody will read the log,
+	// so none is kept, unless WALFS is set. NoSync does not say so: that directory may be
+	// opened again (rmp #4188).
+	inMemory bool
 }
 
 // Validate reports whether every field of o is in range, with an error

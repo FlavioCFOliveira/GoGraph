@@ -3,8 +3,8 @@ package cypher
 // stats_estimate.go — the approximate-statistics estimate providers (tasks #2097
 // / #2098, design docs/statistics-design.md). It turns the best-effort NDV / MCV
 // / equi-depth-histogram statistics maintained in graph/index/stats into
-// estimate-provenance values (estimate.go), exactly as count_estimate.go does for
-// the exact E/D/T counts.
+// estimate-provenance values (estimate.go), exactly as paged_estimate.go does for
+// the relationships by label.
 //
 // It is the layer that owns the openCypher value semantics the pure stats package
 // deliberately does not: the orderability comparator (expr.Compare, whose
@@ -628,7 +628,7 @@ func statsRangeEstimateInner(src statsSource, label, prop string, op stats.Op, b
 // collector. It is the gate that keeps the observability surface zero-cost on a
 // stats-free engine: when no collector exists the providers return estFallback
 // without emitting any lookup metric, mirroring the count-store provider, which
-// counts a lookup only when a store is present (count_estimate.go).
+// counts a lookup only when a store is present (paged_estimate.go).
 func statsCollectorPresent(src statsSource) bool {
 	return src != nil && src.Statistics() != nil
 }

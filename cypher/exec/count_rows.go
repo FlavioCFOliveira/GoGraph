@@ -118,7 +118,7 @@ func (op *CountRows) Init(ctx context.Context) error {
 // row, which is what a group-by-less count(*) over no matches returns.
 func (op *CountRows) Next(out *Row) (bool, error) {
 	if op.emitted {
-		return false, nil
+		return false, op.ctx.Err()
 	}
 	if !op.counted {
 		if err := op.drain(); err != nil {

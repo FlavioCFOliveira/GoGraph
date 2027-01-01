@@ -103,38 +103,53 @@ func TestTxDeltas_Limit(t *testing.T) {
 	}
 }
 
-func TestRelKeys_Bound(t *testing.T) {
+// TestRetiredCounters_4247: the counters by label pair of a store of an earlier revision. Its
+// tree holds entries and its log deltas of them; they are valid keys, decline at every
+// snapshot, and neither replay nor fold touches them.
+func TestRetiredCounters_4247(t *testing.T) {
 	testfw.Begin(t)
-	labels := func(n int) []uint32 {
-		out := make([]uint32, n)
-		for i := range out {
-			out[i] = uint32(i + 1)
-		}
-		return out
+	ctx := t.Context()
+	r := newRig(t)
+	keys := []count.Key{retiredKey(count.CounterDegreeSum, 1, count.DirOut, 6, 0), retiredKey(count.CounterTriple, 1, 0, 6, 5)}
+	// The entries of the earlier revision, written as its fold wrote them.
+	for _, k := range keys {
+		r.apply(t, 0, 5, k, 3)
 	}
-	for _, tc := range []struct{ src, dst, want int }{{0, 0, 2}, {1, 1, 8}, {32, 32, 2178}, {33, 32, 66}, {32, 33, 66}, {3000, 3000, 2}} {
-		n := 0
-		for range count.RelKeys(labels(tc.src), 7, labels(tc.dst), true) {
-			n++
+	r.clock.RatchetTo(5)
+	if err := r.c.Fold(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	r.reopen(t)
+	deltas := map[count.Key]int64{count.EdgesKey(1): 1}
+	for _, k := range keys {
+		if !k.Valid() || !k.Retired() {
+			t.Errorf("%v: valid %v, retired %v, want both", k, k.Valid(), k.Retired())
 		}
-		if n != tc.want {
-			t.Errorf("%d and %d labels: %d counters, want %d", tc.src, tc.dst, n, tc.want)
+		deltas[k] = -100 // what a stale entry can come to: a fold of it would be refused as corrupt
+	}
+	if err := r.c.Replay(ctx, commitView(t, 9, deltas)); err != nil {
+		t.Fatal(err)
+	}
+	r.clock.RatchetTo(9)
+	for _, k := range keys {
+		r.check(t, "retired", k, []read{{s: 5}, {s: 9}})
+	}
+	r.check(t, "beside them", count.EdgesKey(1), []read{{9, 1, true}})
+	folds := r.c.Stats().Folds
+	if err := r.c.Fold(ctx, 9); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.c.Stats().Folds - folds; got != 1 {
+		t.Errorf("the fold wrote %d entries, want that of the type alone", got)
+	}
+	for _, k := range []count.Key{count.NodesKey(), count.NodesByLabelKey(1), count.EdgesKey(1), count.WideKey(1), count.DegreeKey(1, 1, count.DirIn)} {
+		if k.Retired() {
+			t.Errorf("%v is retired", k)
 		}
 	}
 }
 
-// TestCounts_ReplayedWideNodes: the counters of a label that a wide node carries decline from
-// the replay of its commit on, before any fold.
-func TestCounts_ReplayedWideNodes(t *testing.T) {
-	testfw.Begin(t)
-	r := newRig(t)
-	ts := r.clock.NextCommitTS()
-	v := commitView(t, ts, map[count.Key]int64{count.WideKey(count.AnyLabel): 1, count.WideKey(5): 1, count.DegreeSumKey(6, 1, count.DirOut): 3})
-	if err := r.c.Replay(t.Context(), v); err != nil {
-		t.Fatal(err)
-	}
-	r.clock.PublishCommitTS(ts)
-	r.check(t, "wide label", count.DegreeSumKey(5, 1, count.DirOut), []read{{s: ts}})
-	r.check(t, "wide end", count.TripleKey(6, 1, 5), []read{{s: ts}})
-	r.check(t, "narrow label", count.DegreeSumKey(6, 1, count.DirOut), []read{{s: ts, want: 3, ok: true}})
+// retiredKey returns the key of a counter by label pair (docs/storage-format-v1.md §12.7).
+func retiredKey(kind count.CounterKind, rt uint32, dir count.KeyDir, w1, w2 uint64) count.Key {
+	return count.Key{uint64(kind)<<56 | uint64(rt)<<24 | uint64(dir), w1, w2}
 }

@@ -118,6 +118,9 @@ func (a *Arena) Bytes() int64 { return int64(a.numFrames) * int64(a.pageSize) }
 // read cannot race ([PageLogger] copies full-page images this way). For a
 // BOUND frame, writers store every word an optimistic reader may read with
 // [Arena.StoreWords] (§1.3), and other readers copy with [Arena.CopyWords].
+//
+// During recovery no optimistic reader exists before the store is open, so redo changes a
+// BOUND frame with plain writes under its exclusive latch.
 func (a *Arena) Frame(i uint32) []byte {
 	off := int(i) * a.pageSize
 	return a.mem[off : off+a.pageSize : off+a.pageSize]

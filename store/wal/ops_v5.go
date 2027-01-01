@@ -410,21 +410,51 @@ func ValidateOps(ops []byte, entryWidth uint16) error {
 // [OpBuffer.Bytes] returns and turns every later method into a no-op. The zero
 // value is an empty buffer ready for use; [OpBuffer.Reset] reuses its memory.
 //
+// [OpBuffer.ResetFor] prepares it for a record that a given [Writer] will log. A
+// writer that keeps no record ([Writer.KeepsRecords]) reads no op: the buffer
+// then checks every op as before, so that an op it refuses stays refused, and
+// encodes none (rmp #4219).
+//
 // An OpBuffer is owned by one goroutine; it is not safe for concurrent use.
 type OpBuffer struct {
 	b   []byte
 	err error
+	// unread is the length of the ops that were checked and not encoded; discard
+	// says that the ops are not encoded.
+	unread  int
+	discard bool
 }
 
-// Reset empties the buffer and clears its error, keeping its capacity.
-func (o *OpBuffer) Reset() { o.b, o.err = o.b[:0], nil }
+// Reset empties the buffer and clears its error, keeping its capacity and the
+// writer that the last [OpBuffer.ResetFor] named.
+func (o *OpBuffer) Reset() { o.b, o.err, o.unread = o.b[:0], nil, 0 }
+
+// ResetFor is [OpBuffer.Reset] for ops of a record that w will log: they are
+// checked and not encoded when w keeps no record.
+func (o *OpBuffer) ResetFor(w *Writer) {
+	o.Reset()
+	o.discard = !w.KeepsRecords()
+}
 
 // Bytes returns the encoded ops, or the first error. The slice aliases the
-// buffer until the next Reset.
+// buffer until the next Reset. It is empty for a writer that keeps no record
+// ([OpBuffer.ResetFor]).
 func (o *OpBuffer) Bytes() ([]byte, error) { return o.b, o.err }
 
-// Len returns the encoded length so far.
-func (o *OpBuffer) Len() int { return len(o.b) }
+// Len returns the encoded length so far, which is 0 only without an op; ops that
+// were checked and not encoded ([OpBuffer.ResetFor]) count as if they were.
+func (o *OpBuffer) Len() int { return len(o.b) + o.unread }
+
+// keeps reports whether an op of n encoded bytes, whose arguments are valid, is
+// to be encoded; otherwise it counts the op.
+func (o *OpBuffer) keeps(n int) bool {
+	if o.discard {
+		o.unread += n
+		return false
+	}
+	countOp()
+	return true
+}
 
 // fail records err once.
 func (o *OpBuffer) fail(format string, args ...any) {
@@ -448,6 +478,9 @@ func (o *OpBuffer) Init(pageType uint8, owner uint64, hdr []byte) {
 		o.fail("INIT page type %d header %d bytes", pageType, len(hdr))
 		return
 	}
+	if !o.keeps(12 + len(hdr)) {
+		return
+	}
 	o.u8(uint8(OpInit))
 	o.u8(pageType)
 	o.u64(owner)
@@ -462,6 +495,9 @@ func (o *OpBuffer) Put(offset uint16, data []byte) {
 	}
 	if offset < pageHeaderBytes || len(data) > PageSize-int(offset) {
 		o.fail("PUT [%d, +%d) outside the page body", offset, len(data))
+		return
+	}
+	if !o.keeps(5 + len(data)) {
 		return
 	}
 	o.u8(uint8(OpPut))
@@ -479,6 +515,9 @@ func (o *OpBuffer) Zero(offset, n uint16) {
 		o.fail("ZERO [%d, +%d) outside the page body", offset, n)
 		return
 	}
+	if !o.keeps(5) {
+		return
+	}
 	o.u8(uint8(OpZero))
 	o.u16(offset)
 	o.u16(n)
@@ -491,6 +530,9 @@ func (o *OpBuffer) Hdr(lower, upper, itemCount uint16) {
 	}
 	if (lower != 0 || upper != 0) && (lower%8 != 0 || upper%8 != 0 || lower > upper || int(upper) > PageSize) {
 		o.fail("HDR lower %d upper %d", lower, upper)
+		return
+	}
+	if !o.keeps(7) {
 		return
 	}
 	o.u8(uint8(OpHdr))
@@ -513,6 +555,9 @@ func (o *OpBuffer) slotEntry(code OpCode, index uint16, entry []byte) {
 	n := len(entry)
 	if int(index) >= maxSlots || n < 8 || n%8 != 0 || n > btreeMaxEntryBytes {
 		o.fail("SLOT op 0x%02x index %d entry %d bytes", uint8(code), index, n)
+		return
+	}
+	if !o.keeps(5 + n) {
 		return
 	}
 	o.u8(uint8(code))
@@ -545,6 +590,9 @@ func (o *OpBuffer) indexOnly(code OpCode, index uint16, limit int) {
 		o.fail("op 0x%02x index %d out of bounds", uint8(code), index)
 		return
 	}
+	if !o.keeps(3) {
+		return
+	}
 	o.u8(uint8(code))
 	o.u16(index)
 }
@@ -560,6 +608,9 @@ func (o *OpBuffer) FixedInsert(index uint16, entry []byte) {
 		o.fail("FIXED_INSERT index %d entry %d bytes", index, w)
 		return
 	}
+	if !o.keeps(3 + w) {
+		return
+	}
 	o.u8(uint8(OpFixedInsert))
 	o.u16(index)
 	o.b = append(o.b, entry...)
@@ -573,6 +624,9 @@ func (o *OpBuffer) FixedPut(index, offInEntry uint16, data []byte) {
 	}
 	if int(index) >= PageSize-btreeHeaderBytes || len(data) > PageSize-btreeHeaderBytes-int(offInEntry) {
 		o.fail("FIXED_PUT index %d [%d, +%d)", index, offInEntry, len(data))
+		return
+	}
+	if !o.keeps(7 + len(data)) {
 		return
 	}
 	o.u8(uint8(OpFixedPut))
@@ -592,6 +646,9 @@ func (o *OpBuffer) FixedAppend(count uint16, entries []byte) {
 		o.fail("FIXED_APPEND of %d entries in %d bytes", count, len(entries))
 		return
 	}
+	if !o.keeps(3 + len(entries)) {
+		return
+	}
 	o.u8(uint8(OpFixedAppend))
 	o.u16(count)
 	o.b = append(o.b, entries...)
@@ -606,6 +663,9 @@ func (o *OpBuffer) Append(record []byte) {
 	n := len(record)
 	if n < undoRecordMinBytes || n%8 != 0 || n > PageSize-undoPageHeaderBytes {
 		o.fail("APPEND of %d bytes", n)
+		return
+	}
+	if !o.keeps(3 + n) {
 		return
 	}
 	o.u8(uint8(OpAppend))
@@ -623,6 +683,9 @@ func (o *OpBuffer) MapSet(pageInGroup uint32, code uint8) {
 		o.fail("MAP_SET page %d code %d", pageInGroup, code)
 		return
 	}
+	if !o.keeps(6) {
+		return
+	}
 	o.u8(uint8(OpMapSet))
 	o.u32(pageInGroup)
 	o.u8(code)
@@ -638,6 +701,9 @@ func (o *OpBuffer) UnitsSet(firstUnit, count uint16, value uint8) {
 		o.fail("UNITS_SET [%d, +%d) value %d", firstUnit, count, value)
 		return
 	}
+	if !o.keeps(6) {
+		return
+	}
 	o.u8(uint8(OpUnitsSet))
 	o.u16(firstUnit)
 	o.u16(count)
@@ -650,6 +716,9 @@ func (o *OpBuffer) DynRetire() {
 	if o.err != nil {
 		return
 	}
+	if !o.keeps(1) {
+		return
+	}
 	o.u8(uint8(OpDynRetire))
 }
 
@@ -660,6 +729,9 @@ func (o *OpBuffer) MetaSet(slot uint8, value uint64) {
 	}
 	if slot >= metaSlots {
 		o.fail("META_SET slot %d", slot)
+		return
+	}
+	if !o.keeps(10) {
 		return
 	}
 	o.u8(uint8(OpMetaSet))

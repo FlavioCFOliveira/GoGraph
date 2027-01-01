@@ -38,7 +38,39 @@ const (
 	StepChain   = stepChain
 	StepRetire  = stepRetire
 	StepFree    = stepFree
+
+	StepRelRunCopied = stepRelRunCopied
 )
+
+// runFill is what [FillRuns] writes in a run buffer: no word of a test body has
+// this value.
+const runFill = 0xF1F2F3F4F5F6F7F8
+
+// FillRuns overwrites the run buffer that partial node reads through b copy into,
+// so that [CopiedWords] tells what a read copied (rmp #4174).
+func FillRuns(b *VisBuffer) {
+	run := &b.nodeBuf().run
+	for i := range run {
+		run[i] = runFill
+	}
+}
+
+// CopiedWords returns the number of body words, the run header left out, that
+// were copied into b's run buffer since [FillRuns].
+func CopiedWords(b *VisBuffer) (n int) {
+	for _, w := range b.nodeBuf().run[DynRunHeaderBytes/8:] {
+		if w != runFill {
+			n++
+		}
+	}
+	return n
+}
+
+// RunPayload is [runPayload].
+func RunPayload(run []uint64, n int) []byte { return runPayload(run, n) }
+
+// OrderMarkedEntries is [markedEntries].
+const OrderMarkedEntries = markedEntries
 
 // SetPurgeLimits makes the purge over s take steps for a version with more than pages
 // chain pages, or chain pages on more than maps space-map pages (rmp #4057).
@@ -63,7 +95,7 @@ func SetOnStep(s *DynStore, f func(at Step, id uint64)) {
 func SlotCheck(ctx context.Context, s *NodeStore, id uint64) (func() (same, byVersion bool, err error), error) {
 	var w, check [NodeSlotWords]uint64
 	var sl NodeSlot
-	sc, err := s.readSlotSection(ctx, id, &w, &sl)
+	sc, err := s.readSlotSection(ctx, nil, id, &w, &sl)
 	if err != nil {
 		return nil, err
 	}

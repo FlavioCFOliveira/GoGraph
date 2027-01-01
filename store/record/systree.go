@@ -159,7 +159,7 @@ func (e *sysEnv) setMetaOf(ctx context.Context, k pagefile.FileKind, slot int, w
 	if cur != want {
 		return nil, pagecache.PageChange{}, metaCorruptOf(k, "meta slot changed outside its store")
 	}
-	ops.Reset()
+	e.logger.ResetOps(ops)
 	ops.MetaSet(uint8(slot), v) //nolint:gosec // G115: slot < pagefile.MetaSlots, checked by MetaSlotWord
 	b, err := ops.Bytes()
 	if err != nil {

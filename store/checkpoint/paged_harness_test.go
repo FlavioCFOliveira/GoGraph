@@ -30,9 +30,10 @@ import (
 type testGraph = paged.Graph[string, struct{}]
 
 // ioHooks observes the data-file I/O of a [hookFS]. A nil field is a no-op.
-// onWrite runs before the write of a page after page 0 reaches the file; onSync runs before an
-// fsync and its error replaces the fsync's.
+// onWrite runs before the write of a page after page 0 reaches the file, onStamp before that of a
+// checkpoint stamp; onSync runs before an fsync and its error replaces the fsync's.
 type ioHooks struct {
+	onStamp func()
 	onWrite func(path string, off int64)
 	onSync  func(path string) error
 }
@@ -70,6 +71,8 @@ func (h *hookFile) WriteAt(p []byte, off int64) (int, error) {
 	// A checkpoint stamp goes into page 0, and is no page write.
 	if hk := h.fs.hooks.Load(); hk != nil && hk.onWrite != nil && off >= pagefile.PageSize {
 		hk.onWrite(h.path, off)
+	} else if hk != nil && hk.onStamp != nil && off < pagefile.PageSize {
+		hk.onStamp()
 	}
 	return h.File.WriteAt(p, off)
 }

@@ -161,6 +161,13 @@ Controls:
   `debug.FreeOSMemory`, and resets the record clock origin.
 * `ClearStats` discards the records kept so far (for example a warm-up).
 
+A task that opens a feed can run again in the same script:
+
+* `CypherQueries` and `FrontendCorpus` with the same parameters keep their feed and bind it to the width again, which a
+  sweep over `workers` needs. With other parameters (`width` does not count) they replace the feed: the tasks after
+  them draw from the new one, and `ResetInputs` rewinds the new one.
+* `BulkLoad` with another `degree` fails: `ResetSystem` comes before another feed.
+
 ## 5. Execution model and determinism contract
 
 * Every execution runs `Setup` (or `SetupWorker`), the timed `Do`, an
@@ -456,7 +463,7 @@ block or item ends, so their slices are not per execution. The last slice,
 | `cpu_<i>.pb.gz` | CPU profile of the slice alone |
 | `allocs_<i>.pb.gz`, `mutex_<i>.pb.gz`, `block_<i>.pb.gz` | the process profiles at the end of the slice, **cumulative** since the process started: diff two slices with `go tool pprof -base <earlier> <later>` |
 | `slices.tsv` | one row per slice, after a header row |
-| `trace_<i>.out` | with `-trace`: a `runtime/trace` of one execution of the target, started in slice `i` |
+| `trace_<i>_<k>.out` | with `-trace`: a `runtime/trace` of one execution of the target, started in slice `i`; `k` numbers the traces of the run from 0 (four digits, zero-padded), as one slice can hold many executions |
 
 `slices.tsv` columns: `slice`, `end_s` (seconds since profiling started),
 `slice_s` (the slice's wall time), `path`, `task`, `round`, `worker`,
@@ -469,10 +476,12 @@ slice: `heap_inuse`, `heap_sys`, `sys`, `num_gc`, `pause_total_ns`,
 |---|---|
 | `-blockrate <ns>` | `runtime.SetBlockProfileRate`; 0 (default) leaves the block profile empty |
 | `-mutexfrac <n>` | `runtime.SetMutexProfileFraction`; 0 (default) leaves the mutex profile empty |
-| `-trace '<Task(key: value, …)>'` | traces every execution of that task invocation, written as in the record's `task` column (for example `PortalBaseQuestion(id: "Q076")`), from the end of its Setup to the end of its Teardown; the given parameters must match, others are ignored. A run in which no execution matched exits 1. Executions that overlap an active trace are not traced separately |
+| `-trace '<Task(key: value, …)>'` | traces every execution of that task invocation, written as in the record's `task` column (for example `PortalBaseQuestion(id: "Q076")`), from the end of its Setup to the end of its Teardown; the given parameters must match, others are ignored. A run in which no execution matched exits 1. Executions that overlap an active trace are not traced, nor are those after the 100th trace of the run |
 
 The three flags are refused without `-prof`. The header gains a `profile`
-annotation (directory, rates, trace target, notice).
+annotation (directory, rates, trace target, notice). With `-trace` it also gains
+a `profile/trace` annotation at the end of the run: `traced` (executions with a
+trace file), `not_traced` (executions of the target without one) and `max`.
 
 **Cost.** Each slice costs about 0.2 s of wall time on the engine goroutine:
 `pprof.StopCPUProfile` waits for the runtime's profile writer, which polls

@@ -23,7 +23,7 @@ func (s *Source) CheckLoss(ctx context.Context, isolated bool) (err error) {
 	defer func() { err = storeerr.Map(err) }()
 	var labels, nodeProps, relTypes, relProps bool
 	alone := isolated // seen, or carried and so not looked for
-	nodes := s.Nodes(ctx)
+	nodes := s.NodesWithoutKeys(ctx)
 	defer nodes.Close()
 	for (!labels || !nodeProps || !relTypes || !relProps || !alone) && nodes.Next(ctx) {
 		if !labels {
@@ -43,7 +43,7 @@ func (s *Source) CheckLoss(ctx context.Context, isolated bool) (err error) {
 			}
 		}
 		if !relTypes || !relProps {
-			err := s.OutRels(ctx, nodes.ID(), func(r *Rel) error {
+			err := s.OutRelTypes(ctx, nodes.ID(), func(r *Rel) error {
 				relTypes = relTypes || r.Type != paged.DefaultRelType
 				if relProps {
 					return nil

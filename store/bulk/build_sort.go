@@ -84,9 +84,9 @@ func (s *sorter) add(rec []byte) error {
 		return errors.New("bulk: sorter already finished")
 	}
 	if len(rec) > s.maxRecord() {
-		// The sort buffer is a quarter of what the page cache leaves (newBuildConfig).
+		// The sort buffer is three eighths of what the page cache leaves (resolveOptions).
 		return fmt.Errorf("%w: a record of %d bytes exceeds the %q sort buffer: BuildOptions.MemoryBytes less the page cache must be at least %d bytes",
-			ErrBuildBudget, len(rec), s.name, 16*int64(len(rec)))
+			ErrBuildBudget, len(rec), s.name, 11*int64(len(rec)))
 	}
 	if !s.room(len(rec)) {
 		if err := s.spill(); err != nil {

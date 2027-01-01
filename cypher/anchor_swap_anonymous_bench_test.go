@@ -21,7 +21,7 @@ import (
 )
 
 // benchAnchorGraph is [buildAnchorGraph] for a benchmark: the statements run
-// through a seed engine, so the count store is maintained as in production.
+// through a seed engine.
 func benchAnchorGraph(b *testing.B, stmts ...string) *lpg.Graph[string, float64] {
 	b.Helper()
 	g := lpgtest.StringFloat64(b)

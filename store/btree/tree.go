@@ -308,6 +308,7 @@ func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMo
 
 // descendPath is the walk of [Tree.descend].
 func (t *Tree) descendPath(ctx context.Context, key []byte, toLevel int, mode readMode, p *path, failed *waitFrame) error {
+	countDescent(t.id)
 	e := t.env
 	p.depth = 0
 	if err := t.openRoot(ctx, mode, p, failed); err != nil {
@@ -350,7 +351,7 @@ func (t *Tree) descendPath(ctx context.Context, key []byte, toLevel int, mode re
 			}
 			e.close(parent)
 		}
-		cur.n = cur.r.header()
+		cur.r.header(&cur.n)
 		cur.lsn = cur.r.load(wLSN)
 		if reason, ok := cur.n.conforms(t.desc, t.owner, expect); !ok {
 			if d == 0 && detached {
@@ -482,36 +483,66 @@ func slottedAt(r *fref, n *node, i int) (off, klen, vlen int, flags EntryFlags, 
 	return off, klen, vlen, flags, true
 }
 
-// cmpAt compares the key of entry i of a page with key; ok is false when the
-// entry does not decode.
-func (t *Tree) cmpAt(r *fref, n *node, i int, key []byte) (int, bool) {
+// search returns the index of the first entry of a page whose key is >= key — > key when after is
+// set — and whether an entry met on the way equals key: without after that is the entry returned.
+// ok is false when an entry read on the way does not decode. The layout and the entry
+// width are the same for the whole page, so they are chosen once (rmp #4186).
+func (t *Tree) search(r *fref, n *node, key []byte, after bool) (idx int, found, ok bool) {
 	if t.desc.Layout == LayoutFixed {
-		return cmpWordsFrame(r, HeaderBytes+i*t.desc.widthAt(n.level), key), true
+		idx, found = searchFixed(r, int(n.count), t.desc.widthAt(n.level)/8, key, after)
+		return idx, found, true
 	}
-	off, klen, _, _, ok := slottedAt(r, n, i)
-	if !ok {
-		return 0, false
-	}
-	return cmpBytesFrame(r, off+entryHeaderBytes, klen, key), true
-}
-
-// childFor returns the entry index and child page an internal page routes key
-// to: the last entry whose separator is <= key, or -1 and the leftmost child.
-func (t *Tree) childFor(r *fref, n *node, key []byte) (int, uint64, bool) {
 	lo, hi := 0, int(n.count)
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		c, ok := t.cmpAt(r, n, mid, key)
+		off, klen, _, _, ok := slottedAt(r, n, mid)
 		if !ok {
-			return 0, 0, false
+			return 0, false, false
 		}
-		if c <= 0 {
+		c := cmpBytesFrame(r, off+entryHeaderBytes, klen, key)
+		found = found || c == 0
+		if c < 0 || after && c == 0 {
 			lo = mid + 1
 		} else {
 			hi = mid
 		}
 	}
-	slot := lo - 1
+	return lo, found, true
+}
+
+// searchFixed is [Tree.search] on a FIXED page of count entries of width words each. A FIXED key
+// has at least one word ([Descriptor.Validate]); the first one mostly decides.
+func searchFixed(r *fref, count, width int, key []byte, after bool) (idx int, found bool) {
+	first, rest := le.Uint64(key), key[8:]
+	lo, hi := 0, count
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		at := HeaderBytes/8 + mid*width
+		var less bool
+		if w := r.load(at); w != first {
+			less = w < first
+		} else if c := cmpWordsFrame(r, 8*(at+1), rest); c != 0 {
+			less = c < 0
+		} else {
+			found, less = true, after
+		}
+		if less {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo, found
+}
+
+// childFor returns the entry index and child page an internal page routes key
+// to: the last entry whose separator is <= key, or -1 and the leftmost child.
+func (t *Tree) childFor(r *fref, n *node, key []byte) (int, uint64, bool) {
+	next, _, ok := t.search(r, n, key, true)
+	if !ok {
+		return 0, 0, false
+	}
+	slot := next - 1
 	if slot < 0 {
 		return -1, n.leftmost, true
 	}
@@ -528,25 +559,8 @@ func (t *Tree) childFor(r *fref, n *node, key []byte) (int, uint64, bool) {
 
 // leafSearch returns the index of the first entry whose key is >= key and
 // whether it equals key.
-func (t *Tree) leafSearch(r *fref, n *node, key []byte) (int, bool, bool) {
-	lo, hi := 0, int(n.count)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		c, ok := t.cmpAt(r, n, mid, key)
-		if !ok {
-			return 0, false, false
-		}
-		if c < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo == int(n.count) {
-		return lo, false, true
-	}
-	c, ok := t.cmpAt(r, n, lo, key)
-	return lo, ok && c == 0, ok
+func (t *Tree) leafSearch(r *fref, n *node, key []byte) (idx int, found, ok bool) {
+	return t.search(r, n, key, false)
 }
 
 // copyOut appends n bytes at 8-aligned page offset off to dst.
@@ -575,7 +589,7 @@ func (t *Tree) Get(ctx context.Context, key, dst []byte) ([]byte, EntryFlags, bo
 	var p path
 	var failed waitFrame
 	for attempt := 0; ; attempt++ {
-		out, flags, found, err := t.getOnce(ctx, key, dst, modeFor(attempt), &p, &failed)
+		out, flags, _, found, err := t.getOnce(ctx, key, dst, modeFor(attempt), &p, &failed)
 		t.env.releasePath(&p)
 		if !errors.Is(err, errRestart) {
 			return out, flags, found, err
@@ -586,30 +600,33 @@ func (t *Tree) Get(ctx context.Context, key, dst []byte) ([]byte, EntryFlags, bo
 	}
 }
 
-func (t *Tree) getOnce(ctx context.Context, key, dst []byte, mode readMode, p *path, failed *waitFrame) ([]byte, EntryFlags, bool, error) {
+// getOnce is one attempt of [Tree.Get]. It also returns the index of the entry in its leaf, or that
+// at which the key would be inserted; the leaf is the last step of p, which has no step for an
+// empty tree. The caller releases p.
+func (t *Tree) getOnce(ctx context.Context, key, dst []byte, mode readMode, p *path, failed *waitFrame) (_ []byte, _ EntryFlags, idx int, found bool, _ error) {
 	e := t.env
 	err := t.descend(ctx, key, 0, mode, p, failed)
 	if errors.Is(err, errEmpty) {
 		if !e.valid(&p.holder) {
 			*failed = p.holder.waitFrame()
-			return dst, 0, false, errRestart
+			return dst, 0, 0, false, errRestart
 		}
-		return dst, 0, false, nil
+		return dst, 0, 0, false, nil
 	}
 	if err != nil {
-		return dst, 0, false, err
+		return dst, 0, 0, false, err
 	}
 	leaf := p.last()
 	idx, found, ok := t.leafSearch(&leaf.r, &leaf.n, key)
 	if !ok {
-		return dst, 0, false, e.failOrRestart(&leaf.r, failed, "B+tree leaf entry invalid")
+		return dst, 0, 0, false, e.failOrRestart(&leaf.r, failed, "B+tree leaf entry invalid")
 	}
 	if !found {
 		if !e.valid(&leaf.r) {
 			*failed = leaf.r.waitFrame()
-			return dst, 0, false, errRestart
+			return dst, 0, 0, false, errRestart
 		}
-		return dst, 0, false, nil
+		return dst, 0, idx, false, nil
 	}
 	var off, n int
 	var flags EntryFlags
@@ -619,14 +636,14 @@ func (t *Tree) getOnce(ctx context.Context, key, dst []byte, mode readMode, p *p
 	} else {
 		eo, klen, vlen, f, ok := slottedAt(&leaf.r, &leaf.n, idx)
 		if !ok {
-			return dst, 0, false, e.failOrRestart(&leaf.r, failed, "B+tree leaf entry invalid")
+			return dst, 0, 0, false, e.failOrRestart(&leaf.r, failed, "B+tree leaf entry invalid")
 		}
 		off, n, flags = eo+entryHeaderBytes+pad8(klen), vlen, f
 	}
 	out := copyOut(&leaf.r, off, n, dst)
 	if !e.valid(&leaf.r) {
 		*failed = leaf.r.waitFrame()
-		return dst, 0, false, errRestart
+		return dst, 0, 0, false, errRestart
 	}
-	return out, flags, true, nil
+	return out, flags, idx, true, nil
 }

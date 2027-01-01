@@ -1,7 +1,6 @@
 package bulk
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -35,7 +34,6 @@ type builder struct {
 	env       *env
 	ix        *sorter // tagged streams of every index.bin tree
 	adj       *sorter // adjacency entries
-	tri       *sorter // T(labelA, type, labelB) halves
 	agg       *countAgg
 	propIdx   [3]map[tokenProp][]uint16 // entity → (token, key) → backing tree ids
 	uniqIdx   [3]map[tokenProp][]uint16 // entity → (token, key) → unique-check ordinals
@@ -53,6 +51,7 @@ type builder struct {
 	schema    []*schemaItem
 	uniques   []*schemaItem // by unique-check ordinal
 	tokens    [4]tokenDict  // by record.TokenKind
+	place     *placement    // node ids and groups
 	freeNode  freeWords
 	freeRel   freeWords
 	recBuf    []byte
@@ -332,7 +331,8 @@ type ConstraintViolationError struct {
 	// Constraint is the violated constraint's name.
 	Constraint string
 	// EntityID is the violating entity; Holder the entity that already holds
-	// the value (ReasonDuplicate), 0 otherwise.
+	// the value (ReasonDuplicate), 0 otherwise. Both are ids as the input knows
+	// them: positions in the stream, from 1, or preserved ids.
 	EntityID, Holder uint64
 	// Key is the encoded key of the violating node; nil for a relationship, a node
 	// without one, and ReasonDuplicate.
@@ -366,8 +366,9 @@ func (e *ConstraintViolationError) Unwrap() error { return index.ErrConstraintVi
 
 // encodeProps interns the keys of props, sorts them and encodes the property
 // block of record owner into b.blockBuf (§8.4), spilling big values to
-// chains. It returns the block and the decoded properties (b.props).
-func (b *builder) encodeProps(ctx context.Context, owner uint64, props []Property) ([]byte, error) {
+// chains. It returns the block and the decoded properties (b.props). Errors name
+// the record by input, the id the input knows it by.
+func (b *builder) encodeProps(ctx context.Context, owner, input uint64, props []Property) ([]byte, error) {
 	b.props = b.props[:0]
 	for i := range props {
 		p := &props[i]
@@ -375,7 +376,7 @@ func (b *builder) encodeProps(ctx context.Context, owner uint64, props []Propert
 		// graph/lpg/paged write boundary applies it; a migration copying an
 		// existing store keeps every value it holds (temporalbound.KeepStored).
 		if err := temporalbound.Check(p.Key, p.Value); err != nil && !temporalbound.Keeping(ctx) {
-			return nil, fmt.Errorf("%w: record %d: %w", ErrInvalidInput, owner, err)
+			return nil, fmt.Errorf("%w: record %d: %w", ErrInvalidInput, input, err)
 		}
 		k, err := b.intern(record.TokenPropKey, p.Key)
 		if err != nil {
@@ -394,14 +395,14 @@ func (b *builder) encodeProps(ctx context.Context, owner uint64, props []Propert
 	})
 	for i := 1; i < len(b.props); i++ {
 		if b.props[i].Key == b.props[i-1].Key {
-			return nil, fmt.Errorf("%w: record %d sets property %q twice", ErrInvalidInput, owner, b.tokens[record.TokenPropKey].names[b.props[i].Key-1])
+			return nil, fmt.Errorf("%w: record %d sets property %q twice", ErrInvalidInput, input, b.tokens[record.TokenPropKey].names[b.props[i].Key-1])
 		}
 	}
 	b.packs = record.MaxPackedChains
 	block, err := record.EncodeProps(ctx, b.blockBuf[:0], b.props, spiller{e: b.env, owner: owner, packs: &b.packs})
 	if err != nil {
 		if errors.Is(err, record.ErrInvalidValue) {
-			return nil, fmt.Errorf("%w: record %d: %w", ErrInvalidInput, owner, err)
+			return nil, fmt.Errorf("%w: record %d: %w", ErrInvalidInput, input, err)
 		}
 		return nil, err
 	}
@@ -575,9 +576,10 @@ func (b *builder) flushFree(f *freeWords) error {
 }
 
 // nextID returns the id of the next record of a stream: the preserved id,
-// checked ascending and within [pagefile.FirstID, maxID], or the next dense
-// id. *hw starts at pagefile.FirstID (id 0 is reserved, format §5.4). holes
-// receives the ids skipped since the previous record.
+// checked ascending and within [pagefile.FirstID, maxID], or the next dense id
+// (of relationships only: build_place.go assigns node ids). *hw starts at
+// pagefile.FirstID (id 0 is reserved, format §5.4). free receives the ids
+// skipped since the previous record.
 func (b *builder) nextID(preserved, maxID uint64, hw *uint64, free *freeWords, what string) (uint64, error) {
 	if !b.cfg.preserveIDs {
 		id := *hw
@@ -609,10 +611,11 @@ func (b *builder) buildNodes(ctx context.Context) error {
 		return fmt.Errorf("bulk: create node spool: %w", err)
 	}
 	b.spoolPath = f.path
-	sw := &spoolWriter{w: bufio.NewWriterSize(f, writerBufBytes)}
+	b.place = newPlacement(b.env.acctDict, b.env.placeRoom, !b.cfg.preserveIDs)
+	sw := &spoolWriter{file: spoolFile{f: f, extent: b.place.extent}}
 	err = b.nodeLoop(ctx, sw)
-	if err == nil {
-		err = sw.w.Flush()
+	for i := 0; i < len(b.place.groups) && err == nil; i++ {
+		err = sw.file.flush(&b.place.groups[i].spool)
 	}
 	if cerr := f.Close(); cerr != nil && err == nil {
 		err = fmt.Errorf("bulk: close node spool: %w", cerr)
@@ -620,16 +623,37 @@ func (b *builder) buildNodes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := b.flushTokenWords(b.labelWord, uint16(btree.TreeLabelIndex)); err != nil {
+	if err := b.flushGroupPages(ctx); err != nil {
 		return err
 	}
+	if !b.cfg.preserveIDs {
+		if b.stats.NodeHighWater, err = b.finishIDs(); err != nil {
+			return err
+		}
+	}
 	return b.flushFree(&b.freeNode)
+}
+
+// flushGroupPages writes the dynamic pages of the groups beside group 0, whose page takes the runs
+// that follow.
+func (b *builder) flushGroupPages(ctx context.Context) error {
+	first := b.env.dyn
+	for _, g := range b.place.groups[1:] {
+		b.env.dyn = g.dyn
+		if err := b.env.flushDyn(ctx); err != nil {
+			return err
+		}
+		g.dyn = nil
+	}
+	b.env.dyn = first
+	return nil
 }
 
 // nodeLoop reads the node stream and processes each node.
 func (b *builder) nodeLoop(ctx context.Context, sw *spoolWriter) error {
 	b.freeNode.tree = uint16(btree.TreeFreeNodeIDs)
-	hw := pagefile.FirstID // id 0 is reserved
+	b.place.groups[0].dyn = b.env.dyn
+	hw := pagefile.FirstID // of preserved ids; id 0 is reserved
 	var n uint64
 	for nd, err := range b.in.Nodes {
 		if err != nil {
@@ -644,22 +668,35 @@ func (b *builder) nodeLoop(ctx context.Context, sw *spoolWriter) error {
 				return err
 			}
 		}
-		id, err := b.nextID(nd.ID, record.MaxNodeID, &hw, &b.freeNode, "node")
-		if err != nil {
-			return err
-		}
-		if err := b.node(ctx, sw, id, nd); err != nil {
+		if err := b.node(ctx, sw, n, &hw, nd); err != nil {
 			return err
 		}
 	}
+	b.env.dyn = b.place.groups[0].dyn
 	b.stats.Nodes = n
 	b.stats.NodeHighWater = hw
 	return nil
 }
 
-// node processes one node: tokens, property block, chains, user key, token
-// index, counts, constraints, property indexes, spool record.
-func (b *builder) node(ctx context.Context, sw *spoolWriter, id uint64, nd *Node) error {
+// placeNode gives node nd, whose labels are interned in stream order in b.labels, its id and its
+// group.
+func (b *builder) placeNode(nd *Node, hw *uint64) (id uint64, g int, err error) {
+	if b.cfg.preserveIDs {
+		id, err = b.nextID(nd.ID, record.MaxNodeID, hw, &b.freeNode, "node")
+		b.place.groups[0].n++
+		return id, 0, err
+	}
+	var first uint32
+	if len(b.labels) > 0 {
+		first = b.labels[0]
+	}
+	return b.place.take(first)
+}
+
+// node processes the node at position pos of the stream: tokens, id, property
+// block, chains, user key, counts, constraints, property indexes, spool record.
+// The token index waits for step 3, which meets the ids in ascending order.
+func (b *builder) node(ctx context.Context, sw *spoolWriter, pos uint64, hw *uint64, nd *Node) error {
 	b.labels = b.labels[:0]
 	for _, name := range nd.Labels {
 		l, err := b.intern(record.TokenLabel, name)
@@ -668,12 +705,21 @@ func (b *builder) node(ctx context.Context, sw *spoolWriter, id uint64, nd *Node
 		}
 		b.labels = append(b.labels, l)
 	}
+	id, g, err := b.placeNode(nd, hw)
+	if err != nil {
+		return err
+	}
+	input := pos // the id by which the input knows the node
+	if b.cfg.preserveIDs {
+		input = id
+	}
+	b.env.dyn = b.place.groups[g].dyn
 	slices.Sort(b.labels)
 	b.labels = slices.Compact(b.labels)
 	if len(b.labels) > 0xFFFF {
-		return fmt.Errorf("%w: node %d has %d labels", ErrInvalidInput, id, len(b.labels))
+		return fmt.Errorf("%w: node %d has %d labels", ErrInvalidInput, input, len(b.labels))
 	}
-	block, err := b.encodeProps(ctx, id, nd.Props)
+	block, err := b.encodeProps(ctx, id, input, nd.Props)
 	if err != nil {
 		return err
 	}
@@ -692,7 +738,7 @@ func (b *builder) node(ctx context.Context, sw *spoolWriter, id uint64, nd *Node
 		rec.propsChained = true
 	}
 	if len(nd.Key) > 0 {
-		if err := b.userKey(ctx, id, nd.Key); err != nil {
+		if err := b.userKey(ctx, id, input, nd.Key); err != nil {
 			return err
 		}
 	}
@@ -701,10 +747,7 @@ func (b *builder) node(ctx context.Context, sw *spoolWriter, id uint64, nd *Node
 	}
 	for _, l := range b.labels {
 		b.labelN[l]++
-		if err := b.addTokenWord(b.labelWord, uint16(btree.TreeLabelIndex), l, id); err != nil {
-			return err
-		}
-		if err := b.entityIndexes(index.EntityNode, l, id); err != nil {
+		if err := b.entityIndexes(index.EntityNode, l, id, input); err != nil {
 			var ce *ConstraintViolationError
 			if errors.As(err, &ce) {
 				ce.Key = bytes.Clone(nd.Key)
@@ -715,13 +758,14 @@ func (b *builder) node(ctx context.Context, sw *spoolWriter, id uint64, nd *Node
 	if err := b.agg.err(); err != nil {
 		return err
 	}
-	return sw.write(&rec)
+	return sw.write(&b.place.groups[g].spool, &rec)
 }
 
-// userKey feeds the ID_BY_KEY and KEY_BY_ID entries of node id's key enc.
-func (b *builder) userKey(ctx context.Context, id uint64, enc []byte) error {
+// userKey feeds the ID_BY_KEY and KEY_BY_ID entries of node id's key enc; an
+// error names the node by input.
+func (b *builder) userKey(ctx context.Context, id, input uint64, enc []byte) error {
 	if err := record.CheckUserKey(enc); err != nil {
-		return fmt.Errorf("%w: node %d: %w", ErrInvalidInput, id, err)
+		return fmt.Errorf("%w: node %d: %w", ErrInvalidInput, input, err)
 	}
 	key, flags := record.AppendUserKeyTreeKey(b.keyBuf[:0], enc, id)
 	b.keyBuf = key
@@ -749,15 +793,16 @@ func frozenHeader(extra record.Flags) record.Header {
 
 // entityIndexes applies the definitions scoped by token to entity id of kind
 // e, whose sorted properties are b.props: NOT NULL and PROPERTY TYPE checks,
-// property-index entries and UNIQUE check records.
-func (b *builder) entityIndexes(e index.Entity, token uint32, id uint64) error {
+// property-index entries and UNIQUE check records. Errors name the entity by
+// input.
+func (b *builder) entityIndexes(e index.Entity, token uint32, id, input uint64) error {
 	for _, it := range b.checks[e][token] {
 		p, found := findProp(b.props, it.def.PropKeyID)
 		switch {
 		case it.ckind == index.ConstraintNotNull && !found:
-			return &ConstraintViolationError{Constraint: it.def.Name, Kind: it.ckind, Entity: e, EntityID: id, Reason: index.ReasonMissing}
+			return &ConstraintViolationError{Constraint: it.def.Name, Kind: it.ckind, Entity: e, EntityID: input, Reason: index.ReasonMissing}
 		case it.ckind == index.ConstraintPropertyType && found && !it.typ.Accepts(p.Value):
-			return &ConstraintViolationError{Constraint: it.def.Name, Kind: it.ckind, Entity: e, EntityID: id, Value: p.Value, Reason: index.ReasonType}
+			return &ConstraintViolationError{Constraint: it.def.Name, Kind: it.ckind, Entity: e, EntityID: input, Value: p.Value, Reason: index.ReasonType}
 		}
 	}
 	if len(b.propIdx[e]) == 0 {
@@ -769,7 +814,7 @@ func (b *builder) entityIndexes(e index.Entity, token uint32, id uint64) error {
 		for _, tree := range b.propIdx[e][k] {
 			key, flags, err := index.AppendEntryKey(b.keyBuf[:0], p.Value, id)
 			if err != nil {
-				return fmt.Errorf("%w: entity %d: %w", ErrInvalidInput, id, err)
+				return fmt.Errorf("%w: entity %d: %w", ErrInvalidInput, input, err)
 			}
 			b.keyBuf = key
 			if err := b.ixAdd(tree, key, flags, nil); err != nil {
@@ -777,7 +822,7 @@ func (b *builder) entityIndexes(e index.Entity, token uint32, id uint64) error {
 			}
 		}
 		for _, ord := range b.uniqIdx[e][k] {
-			if err := b.uniqueRecord(ord, p.Value, id); err != nil {
+			if err := b.uniqueRecord(ord, p.Value, id, input); err != nil {
 				return err
 			}
 		}
@@ -793,10 +838,10 @@ const uniqueFoldInline = 256
 // check ordinal ord: key = form ‖ id BE, where form is 0x00 ‖ folded
 // encoding, or 0x01 ‖ SHA-256(folded) for a long one. Equal values have equal
 // forms, so a violation is two neighbours with equal forms.
-func (b *builder) uniqueRecord(ord uint16, v lpg.PropertyValue, id uint64) error {
+func (b *builder) uniqueRecord(ord uint16, v lpg.PropertyValue, id, input uint64) error {
 	folded, err := index.AppendFoldedKey(b.valBuf[:0], v)
 	if err != nil {
-		return fmt.Errorf("%w: entity %d: %w", ErrInvalidInput, id, err)
+		return fmt.Errorf("%w: entity %d: %w", ErrInvalidInput, input, err)
 	}
 	b.valBuf = folded
 	key := b.keyBuf[:0]
@@ -829,7 +874,7 @@ func findProp(props []record.Prop, k uint32) (record.Prop, bool) {
 }
 
 // spoolNode is one node of the spool: what step 3 needs to write its record
-// and step 4 its statistics and triple counts. The property block is kept
+// and step 4 its statistics. The property block is kept
 // unchained even when the record references its chain.
 type spoolNode struct {
 	labels        []uint32
@@ -855,13 +900,28 @@ const (
 // u32 each, [label chain ref], blockLen u32, block, [props chain ref]; little
 // endian.
 type spoolWriter struct {
-	w   *bufio.Writer
-	buf []byte
+	file spoolFile
+	buf  []byte
 }
 
-// write appends n.
-func (s *spoolWriter) write(n *spoolNode) error {
-	b := binary.LittleEndian.AppendUint64(s.buf[:0], n.id)
+// write appends n to the stream of its group: straight into the buffer of the stream, unless the
+// record goes over the end of an extent.
+func (s *spoolWriter) write(st *spoolStream, n *spoolNode) error {
+	most := spoolNodeBytes + 4*len(n.labels) + len(n.props)
+	if b := s.file.reserve(st, most); b != nil {
+		st.appended(n.append(b))
+		return nil
+	}
+	s.buf = n.append(s.buf[:0])
+	return s.file.write(st, s.buf)
+}
+
+// spoolNodeBytes is the most that a spool record holds beside its labels and its block.
+const spoolNodeBytes = 8 + 1 + 4 + 4 + 2*record.ChainRefBytes
+
+// append appends the spool record of n to b.
+func (n *spoolNode) append(b []byte) []byte {
+	b = binary.LittleEndian.AppendUint64(b, n.id)
 	var flags byte
 	if n.labelsChained {
 		flags |= spoolLabelsChained
@@ -880,29 +940,35 @@ func (s *spoolWriter) write(n *spoolNode) error {
 	if n.propsChained {
 		b = record.AppendChainRef(b, n.propsChain)
 	}
-	s.buf = b
-	if _, err := s.w.Write(b); err != nil {
-		return fmt.Errorf("bulk: write node spool: %w", err)
-	}
-	return nil
+	return b
 }
 
-// spoolReader reads the spool written by step 1, in id order.
+// spoolReader reads the spool written by step 1, in id order: segment by
+// segment, each from the stream of its group.
 type spoolReader struct {
-	f    *scratchFile
-	r    *bufio.Reader
-	err  error
-	node spoolNode
-	hdr  [17]byte
+	f       *scratchFile
+	r       *streamReader // stream of the segment
+	err     error
+	streams []streamReader // by group
+	segs    segmentCursor
+	node    spoolNode
+	props   []byte // memory of a block that lies in two extents
+	left    uint64 // nodes of the segment not read yet
+	hdr     [17]byte
 }
 
-// openSpool opens the node spool.
+// openSpool opens the node spool. One reader is open at a time: the readers
+// share the buffers of the groups.
 func (b *builder) openSpool() (*spoolReader, error) {
 	f, err := b.scratch.open(b.spoolPath)
 	if err != nil {
 		return nil, fmt.Errorf("bulk: open node spool: %w", err)
 	}
-	return &spoolReader{f: f, r: bufio.NewReaderSize(f, readerBufBytes)}, nil
+	s := &spoolReader{f: f, segs: segmentCursor{p: b.place}, streams: make([]streamReader, len(b.place.groups))}
+	for i, g := range b.place.groups {
+		s.streams[i] = g.spool.reader(f)
+	}
+	return s, nil
 }
 
 // next reads the next node into s.node; false at the end or on error (err).
@@ -910,10 +976,19 @@ func (s *spoolReader) next() bool {
 	if s.err != nil {
 		return false
 	}
-	if _, err := io.ReadFull(s.r, s.hdr[:13]); err != nil {
-		if !errors.Is(err, io.EOF) {
-			s.err = fmt.Errorf("bulk: read node spool: %w", err)
+	for s.left == 0 {
+		seg, ok := s.segs.next()
+		if !ok {
+			return false
 		}
+		s.r, s.left = &s.streams[seg.group], seg.used
+		if seg.base == 0 {
+			s.left-- // id 0 names no node
+		}
+	}
+	s.left--
+	if _, err := io.ReadFull(s.r, s.hdr[:13]); err != nil {
+		s.err = fmt.Errorf("bulk: read node spool: %w", err)
 		return false
 	}
 	n := &s.node
@@ -951,10 +1026,17 @@ func (s *spoolReader) next() bool {
 		s.err = fmt.Errorf("bulk: node spool record %d has a property block of %d bytes", n.id, np)
 		return false
 	}
-	n.props = slices.Grow(n.props[:0], int(np))[:np]
-	if _, err := io.ReadFull(s.r, n.props); err != nil {
-		s.err = fmt.Errorf("bulk: read node spool: %w", err)
-		return false
+	most := int(np)
+	if n.propsChained {
+		most += record.ChainRefBytes // the rest of the record, whose reading must not replace the block
+	}
+	if n.props = s.r.window(int(np), most); n.props == nil {
+		s.props = slices.Grow(s.props[:0], int(np))[:np]
+		n.props = s.props
+		if _, err := io.ReadFull(s.r, n.props); err != nil {
+			s.err = fmt.Errorf("bulk: read node spool: %w", err)
+			return false
+		}
 	}
 	if n.propsChained {
 		if n.propsChain, err = s.chainRef(); err != nil {

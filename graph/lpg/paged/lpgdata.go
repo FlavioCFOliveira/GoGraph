@@ -640,6 +640,15 @@ func (x *lpgTx[N, W]) MergeNode(ctx context.Context, n N) (graph.NodeID, error) 
 	return graph.NodeID(id), err
 }
 
+// CreateNode implements BackendWriter ([Tx.CreateKeyedNode]).
+func (x *lpgTx[N, W]) CreateNode(ctx context.Context, n N, labels []string, props []Property) (graph.NodeID, bool, error) {
+	if x.ended {
+		return 0, false, ErrTxDone
+	}
+	id, created, err := x.t.CreateKeyedNode(ctx, n, labels, props)
+	return graph.NodeID(id), created, err
+}
+
 // DeleteNode implements BackendWriter ([Tx.DeleteNode]).
 func (x *lpgTx[N, W]) DeleteNode(ctx context.Context, id graph.NodeID) error {
 	if x.ended {

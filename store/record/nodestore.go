@@ -106,8 +106,8 @@ func (s *NodeStore) fail(cause error) error {
 }
 
 // NodeRecord is the newest version of a node as [NodeStore.Read] copied it:
-// its slot and its body. Body aliases the [NodeBuffer] it was read into and
-// stays valid until that buffer's next use. Visibility at a snapshot is
+// its slot and its body. Body aliases the [NodeBuffer] it was read into, its slot
+// words or its run copy, and stays valid until that buffer's next use. Visibility at a snapshot is
 // resolved by the caller through the header and the undo chain (§7.2).
 //
 // A NodeRecord is a read-only view; it is safe for concurrent reads while its
@@ -134,8 +134,8 @@ func (r *NodeRecord) Parse(entryBytes int) (NodeBody, error) {
 }
 
 // NodeBuffer is the goroutine-local memory a node is read into: the slot
-// words, the run copy and the decoded body. It is about 32 KiB; callers pool
-// it (sync.Pool) and reuse it across reads.
+// words and the run copy, which the body aliases. It is about 16 KiB; callers
+// pool it (sync.Pool) and reuse it across reads.
 //
 // A NodeBuffer is owned by one goroutine at a time; it is not safe for
 // concurrent use. The zero value is ready to use.
@@ -144,7 +144,29 @@ type NodeBuffer struct {
 	check [NodeSlotWords]uint64
 	head  [dynHeadWords]uint64
 	run   [maxRunWords]uint64
-	body  [MaxNodeBodyBytes]byte
+}
+
+// slotBody returns the inline body of n bytes that the slot words w hold. It
+// aliases w, or b on a big-endian host, where w must keep its values.
+func (b *NodeBuffer) slotBody(w *[NodeSlotWords]uint64, n int) []byte {
+	body := w[nodeBodyWord:]
+	if !hostLittleEndian {
+		body = b.run[:copy(b.run[:], body)]
+		toLittleEndian(body)
+	}
+	return bytesOfWords(body, n)
+}
+
+// runBody returns the body of n bytes of the run copied into b. It is called
+// once for each copy ([toLittleEndian]).
+func (b *NodeBuffer) runBody(n int) []byte { return runPayload(b.run[:], n) }
+
+// runPayload returns the payload of n bytes of the run copied into run, aliasing
+// it. It is called once for each copy ([toLittleEndian]).
+func runPayload(run []uint64, n int) []byte {
+	w := run[DynRunHeaderBytes/8 : (DynRunHeaderBytes+n+7)/8]
+	toLittleEndian(w)
+	return bytesOfWords(w, n)
 }
 
 // slotWord returns the index of the first word of slot.
@@ -243,7 +265,7 @@ func (s *NodeStore) copyVersion(ctx context.Context, r *pagecache.Ring, id, page
 	}
 	n := int(sl.Desc.BodyBytes)
 	if sl.Header.Flags&FlagHasDyn == 0 {
-		rec.Body = wordsToBytes(buf.body[:0], rec.words[nodeBodyWord:], n)
+		rec.Body = buf.slotBody(&rec.words, n)
 		return sc, rc, nil, nil
 	}
 	units, rc, err := s.readRun(ctx, r, id, sl.DynRef, n, n, buf)
@@ -254,7 +276,7 @@ func (s *NodeStore) copyVersion(ctx context.Context, r *pagecache.Ring, id, page
 		return sc, rc, nil, err
 	}
 	rec.RunUnits = units
-	rec.Body = wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n)
+	rec.Body = buf.runBody(n)
 	return sc, rc, nil, nil
 }
 
@@ -316,18 +338,18 @@ func (s *NodeStore) ReadSlot(ctx context.Context, id uint64, w *[NodeSlotWords]u
 // ([decodeNodeSlotTo]). It has no ctx.Err check of its own: the page fault
 // checks ctx before it reads (task 3604).
 func (s *NodeStore) readSlotTo(ctx context.Context, id uint64, w *[NodeSlotWords]uint64, sl *NodeSlot) error {
-	_, err := s.readSlotSection(ctx, id, w, sl)
+	_, err := s.readSlotSection(ctx, nil, id, w, sl)
 	return err
 }
 
-// readSlotSection is [NodeStore.readSlotTo] returning the optimistic section
-// of the copy, for [NodeStore.runTied].
-func (s *NodeStore) readSlotSection(ctx context.Context, id uint64, w *[NodeSlotWords]uint64, sl *NodeSlot) (copySection, error) {
+// readSlotSection is [NodeStore.readSlotTo], through ring r when r is not nil,
+// returning the optimistic section of the copy, for [NodeStore.runTied].
+func (s *NodeStore) readSlotSection(ctx context.Context, r *pagecache.Ring, id uint64, w *[NodeSlotWords]uint64, sl *NodeSlot) (copySection, error) {
 	page, slot, ok := NodeLocation(id)
 	if !ok {
 		return copySection{}, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
 	}
-	sc, err := s.io.copyWordsSection(ctx, nil, pagefile.FileKindNodes, page, nil, slotWord(slot), w[:])
+	sc, err := s.io.copyWordsSection(ctx, r, pagefile.FileKindNodes, page, nil, slotWord(slot), w[:])
 	if err != nil {
 		return copySection{}, err
 	}
@@ -374,36 +396,6 @@ func noLabels(d NodeDescriptor) bool {
 	return d.LabelCount == 0 && d.Flags&BodyLabelsChain == 0
 }
 
-// versionLabels returns the label list of the version of node id whose slot is
-// sl. When inRun is false, body is the version's whole body (an inline body, an
-// undo image's copy); when inRun is true the body is in the run sl.DynRef
-// names, and only its label prefix — the body header and the label section,
-// never the dense types, properties or adjacency — is copied into buf, with
-// the run validated as [NodeStore.Read] validates it. The labels alias body or
-// buf. A version without labels reads nothing beyond its slot or image. It also
-// returns the section the run was copied in, which the caller needs to
-// establish that the run belongs to the version ([NodeStore.runTied]).
-func (s *NodeStore) versionLabels(ctx context.Context, id uint64, sl NodeSlot, body []byte, inRun bool, buf *NodeBuffer) (NodeLabels, copySection, error) {
-	var rc copySection
-	n, err := labelPrefixBytes(sl.Desc)
-	if err != nil {
-		return NodeLabels{}, rc, err
-	}
-	if noLabels(sl.Desc) {
-		return NodeLabels{}, rc, nil // an empty inline list: nothing to read
-	}
-	if inRun {
-		if _, rc, err = s.readRun(ctx, nil, id, sl.DynRef, int(sl.Desc.BodyBytes), n, buf); err != nil {
-			return NodeLabels{}, rc, err
-		}
-		body = wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n)
-	} else if len(body) != int(sl.Desc.BodyBytes) {
-		return NodeLabels{}, rc, corrupt("node body length does not match its descriptor")
-	}
-	l, _, err := labelSection(sl.Desc, body[:n])
-	return l, rc, err
-}
-
 // VersionBody returns the body of the older node version described by the
 // before-image img (an UPDATE record's image decoded with [DecodeNodeImage])
 // of node id: the image's own copy when it carries one, else the run its
@@ -426,7 +418,7 @@ func (s *NodeStore) VersionBody(ctx context.Context, id uint64, img *NodeImage, 
 	if _, _, err := s.readRun(ctx, nil, id, img.Slot.DynRef, n, n, buf); err != nil {
 		return nil, err
 	}
-	return wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n), nil
+	return buf.runBody(n), nil
 }
 
 // NodeUpdate is the new version of a node that a [NodePlan] describes. The
@@ -627,7 +619,8 @@ const creditBlockBytes = pagefile.PageSize + 64
 // for the transaction w.Tx, and returns the LSN of its WRITE record. One call
 // is one record change (§13.3 UPDATE, §14.5 WRITE):
 //
-//  1. holding no latch: copy the current version ([NodeStore.Read]), run plan,
+//  1. holding no latch: copy the current version ([NodeStore.Read]; the caller's
+//     copy with [NodeStore.WriteOver]), run plan,
 //     decide where the body goes (inline; rewritten in its run; a new run),
 //     reserve the undo record ([undo.Tx.Reserve]), the place of a new run
 //     (the stream's home page, an adopted OPEN page, or a fresh page) and the
@@ -662,6 +655,18 @@ const creditBlockBytes = pagefile.PageSize + 64
 // and WAL while nothing changed; and, when logging fails after a frame
 // changed, the fail-stop error ([NodeStore.Err]).
 func (s *NodeStore) Write(ctx context.Context, w *NodeWrite, id uint64, plan NodePlan) (int64, error) {
+	return s.WriteOver(ctx, w, id, nil, plan)
+}
+
+// WriteOver is [NodeStore.Write] for a caller that has read the newest version of the node: cur is what
+// [NodeStore.Read] returned for id, unchanged. The first attempt gives cur to plan and does not read the
+// node again (rmp #4225). The slot is compared with cur under the page's exclusive latch, as with
+// a copy that Write has made itself, so a version written since cur was read is never replaced unseen:
+// Write then reads the node and runs plan again. A nil cur is Write.
+//
+// cur, its body included, stays valid until WriteOver returns, and is not changed by it, except that a cur in
+// the memory of w itself is overwritten by a second read.
+func (s *NodeStore) WriteOver(ctx context.Context, w *NodeWrite, id uint64, cur *NodeRecord, plan NodePlan) (int64, error) {
 	if err := s.Err(); err != nil {
 		return 0, err
 	}
@@ -672,11 +677,16 @@ func (s *NodeStore) Write(ctx context.Context, w *NodeWrite, id uint64, plan Nod
 	if !ok {
 		return 0, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
 	}
+	if cur != nil && cur.ID != id {
+		return 0, fmt.Errorf("%w: a write to node %d over a version of node %d", ErrInvalidNode, id, cur.ID)
+	}
 	defer s.endWrite(w)
-	for {
-		cur, err := s.Read(ctx, id, &w.cur)
-		if err != nil {
-			return 0, err
+	for ; ; cur = nil {
+		if cur == nil {
+			var err error
+			if cur, err = s.Read(ctx, id, &w.cur); err != nil {
+				return 0, err
+			}
 		}
 		w.next = NodeUpdate{}
 		if err := plan(cur, &w.next); err != nil {
@@ -759,6 +769,26 @@ func (s *NodeStore) prepare(ctx context.Context, w *NodeWrite, cur *NodeRecord, 
 		return s.wal.AcquireCredits(ctx, &w.credits, need)
 	}
 	return nil
+}
+
+// logSlot records in w.ops[0] the PUT ops that turn the words old, which slot held under the page's exclusive
+// latch, into w.slot: one for each stretch of words that differ, as [DynStore.storeChangedRun] does (rmp #4230).
+//
+// Redo applies them to the page as the record met it, so it finds the words left out there already. One word can
+// differ in a page without a record: a stamp, rewritten from a txid to its commit timestamp (format §7.4). It is
+// never left out by mistake, because the new stamp is the txid of the writer: old holds that only in a version the
+// writer wrote and logged itself, and no stamp of a transaction in flight is rewritten.
+func (w *NodeWrite) logSlot(slot int, old *[NodeSlotWords]uint64) {
+	sb := wordsToBytes(w.slotBytes[:0], w.slot[:], NodeSlotBytes)
+	for i := 0; i < NodeSlotWords; i++ {
+		from := i
+		for i < NodeSlotWords && old[i] != w.slot[i] {
+			i++
+		}
+		if i > from {
+			w.ops[0].Put(uint16(NodeSlotOffset(slot)+8*from), sb[8*from:8*i]) //nolint:gosec // G115: slot offset < PageSize
+		}
+	}
 }
 
 // writeFresh runs the latched part of a write whose body goes to a fresh
@@ -890,7 +920,7 @@ func (s *NodeStore) writeLatched(ctx context.Context, w *NodeWrite, cur *NodeRec
 		}
 	}
 	for i := range w.ops {
-		w.ops[i].Reset()
+		s.logger.ResetOps(&w.ops[i])
 	}
 	if needMap {
 		var changed bool
@@ -931,8 +961,7 @@ func (s *NodeStore) writeLatched(ctx context.Context, w *NodeWrite, cur *NodeRec
 	encodeNodeSlot(&w.slot, h, w.next.Desc, body, ref)
 	s.logger.BeginChange(nf)
 	s.io.arena.StoreWords(nf, slotWord(slot), w.slot[:])
-	sb := wordsToBytes(w.slotBytes[:0], w.slot[:], NodeSlotBytes)
-	w.ops[0].Put(uint16(NodeSlotOffset(slot)), sb) //nolint:gosec // G115: slot offset < PageSize
+	w.logSlot(slot, &now)
 
 	nodeOps, oerr := w.ops[0].Bytes()
 	changes = append(changes, pagecache.PageChange{Frame: nf, Ops: nodeOps})

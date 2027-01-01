@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
@@ -45,8 +44,7 @@ type scratch struct {
 	lprops []Property
 	rels   []uint64
 	weight []byte
-	srcLbl []uint32
-	dstLbl []uint32
+	key    []byte // a user key, encoded ([Tx.cachedNode])
 }
 
 // init pre-sizes the scratch for the common record.
@@ -63,11 +61,14 @@ func (s *scratch) trim() {
 	if cap(s.chain) > maxRetainedScratch {
 		s.chain = nil
 	}
+	if cap(s.key) > maxRetainedScratch {
+		s.key = nil
+	}
 	if cap(s.rels)*8 > maxRetainedScratch {
 		s.rels = nil
 	}
-	if cap(s.oldLbl)*4 > maxRetainedScratch || cap(s.srcLbl)*4 > maxRetainedScratch || cap(s.dstLbl)*4 > maxRetainedScratch {
-		s.oldLbl, s.newLbl, s.otherLbl, s.srcLbl, s.dstLbl = nil, nil, nil, nil, nil
+	if cap(s.oldLbl)*4 > maxRetainedScratch {
+		s.oldLbl, s.newLbl, s.otherLbl = nil, nil, nil
 	}
 	if cap(s.props) > 1024 {
 		s.props = nil
@@ -119,10 +120,12 @@ type nodeEdit struct {
 // Holding no latch it reads the newest version, rules on it (the claim,
 // first-updater-wins), computes the new body — writing any label or property
 // chain it needs, recorded for rollback by CHAINALLOC undo — then calls
-// record.NodeStore.Write with a plan that accepts only the version it computed
-// from. It reports whether a version was written: an edit that changes nothing
-// writes nothing. After it returns, t.scratch.oldLbl and newLbl hold the
-// node's label sets before and after.
+// record.NodeStore.WriteOver with that version and a plan that accepts no other.
+// The node is read again only when it has changed meanwhile. It reports
+// whether a version was written: an edit that changes nothing writes nothing,
+// and leaves the transaction without an undo stream when it has none.
+// After it returns, t.scratch.oldLbl and newLbl hold the node's label sets
+// before and after.
 func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *nodeEdit) (bool, error) {
 	g := t.g
 	nbuf, charged := g.work.nodeBufs.get()
@@ -187,6 +190,9 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 		return false, err
 	}
 	sc.body = bodyBytes[:0]
+	if err := t.beginWriter(ctx); err != nil { // the plan rules on what came in between
+		return false, err
+	}
 
 	flags := rec.Slot.Header.Flags & (record.FlagDeleted | record.FlagHasDense)
 	var epoch uint32
@@ -216,16 +222,17 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 	}
 	nw, wcharged := g.work.nodeWrites.get()
 	nw.Tx, nw.CID = t.utx, t.cid.Load()
-	_, err = g.c.Nodes.Write(ctx, nw, id, plan)
+	_, err = g.c.Nodes.WriteOver(ctx, nw, id, rec, plan)
 	nw.Tx = nil
 	g.work.nodeWrites.put(nw, wcharged)
 	if err != nil {
 		return false, err
 	}
-	if e.op != opDelete && e.removeLabel == 0 && e.removeLabels == nil { // those violate nothing
+	labelsGo := (e.removeLabel != 0 || e.removeLabels != nil) && e.addLabels == nil && e.list == nil
+	if e.op != opDelete && !labelsGo { // those violate nothing
 		t.written.nodes.add(id)
 	}
-	return true, t.ownLabelWrite(id, sc.oldLbl, sc.newLbl)
+	return true, nil
 }
 
 // sameNodeVersion reports whether the slot cur holds the record version read
@@ -237,10 +244,17 @@ func sameNodeVersion(cur, want record.NodeSlot) bool {
 
 // sameHeadVersion reports whether the record header cur, latched for a
 // write, belongs to the version whose header want was read and ruled on by
-// the writer's claim (record.Claims): same CID, flags and epoch, and either
-// the same undo pointer — undo positions are unique while their page is
-// live — or want's undo pointer cut to zero by purge, with want's stamp kept
-// or hinted (a txid rewritten to its commit timestamp or FrozenTS, §7.4).
+// the writer's claim (record.Claims): same CID, flags and epoch, the stamp
+// kept or hinted (a txid rewritten to its commit timestamp or FrozenTS, §7.4),
+// and either the same undo pointer or want's undo pointer cut to zero by purge.
+//
+// The same undo pointer alone does not prove it. Purge may free the undo of want
+// between the read and the write, because the writer's snapshot does not need it,
+// and most of all while the writer waits for purge before it takes its undo stream
+// ([Tx.beginWriter]). Another transaction can then write its undo record for the same
+// node at the same place of a page used again. Its version has another stamp: a txid while it
+// is in flight, and purge, which alone hints a stamp, does not come to it
+// before this writer's snapshot has ended (rmp #4223).
 //
 // The claim passed only if want is the writer's own version or a committed
 // version its snapshot sees, and the writer holds the purge horizon at or
@@ -256,10 +270,7 @@ func sameHeadVersion(cur, want record.Header) bool {
 	if cur.CID != want.CID || cur.Flags != want.Flags || cur.Epoch != want.Epoch {
 		return false
 	}
-	if cur.UndoPtr == want.UndoPtr {
-		return true
-	}
-	if cur.UndoPtr != 0 {
+	if cur.UndoPtr != want.UndoPtr && cur.UndoPtr != 0 {
 		return false
 	}
 	return cur.Stamp == want.Stamp || (want.Stamp >= mvcc.TxIDBase && cur.Stamp < mvcc.TxIDBase)
@@ -554,6 +565,9 @@ func appendRawEntry(dst []byte, ent record.PropEntry) []byte {
 // transaction (its pages and head run are freed by rollback, CHAINALLOC
 // undo); pack asks for a packed chain (format §10.5).
 func (t *Tx[N, W]) writeChain(ctx context.Context, owner uint64, data []byte, pack bool) (record.ChainRef, error) {
+	if err := t.beginWriter(ctx); err != nil {
+		return record.ChainRef{}, err
+	}
 	w := t.chainWrite(owner)
 	w.Pack = pack
 	return t.g.c.Chains.WriteChain(ctx, w, data)
@@ -566,8 +580,16 @@ func (t *Tx[N, W]) writeBlockChain(ctx context.Context, owner uint64, block []by
 	return t.writeChain(ctx, owner, block, record.PackBudget(block) > 0)
 }
 
-// token returns the token of name of kind, creating it (D22: never undone).
+// token returns the token of name of kind, creating it (D22: never undone). A new token is a
+// change, which the transaction's commit makes durable, so it needs a writer.
 func (t *Tx[N, W]) token(ctx context.Context, kind record.TokenKind, name string) (uint32, error) {
+	if id, ok, err := t.g.c.Tokens.Lookup(ctx, kind, name); err == nil && ok {
+		return id, nil
+	}
+	if err := t.beginWriter(ctx); err != nil {
+		return 0, err
+	}
+	t.tokens = true // before the call: an error may leave a part of the record in the log
 	return t.g.c.Tokens.Create(ctx, kind, name)
 }
 
@@ -588,9 +610,13 @@ func (t *Tx[N, W]) labelTokens(ctx context.Context, names []string) ([]uint32, e
 	return ids, nil
 }
 
-// CreateNode creates a node without a user key, carrying labels (created as
+// CreateNode creates a node without a stored user key, carrying labels (created as
 // tokens when new) and the given properties, as one record version, and
 // returns its id. A repeated property key keeps its last value.
+//
+// In a graph with string keys the node has a key all the same: the one [Tx.NodeKey]
+// derives from its record, which names this node and never another one. In a graph with
+// keys of another type it has none.
 func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Property) (_ uint64, err error) {
 	defer t.endWrite(&err)
 	if err := t.validateProps(ctx, props); err != nil {
@@ -603,11 +629,14 @@ func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Prop
 	if err != nil {
 		return 0, err
 	}
-	id, err := t.g.c.NodeIDs.Allocate(ctx, t.utx.Stream())
+	id, err := t.g.keys.AllocateUnkeyed(ctx, &t.ukw)
 	if err != nil {
 		return 0, err
 	}
 	if err := t.createNode(ctx, id, opCreate, lbl, props); err != nil {
+		return 0, err
+	}
+	if err := t.g.keys.CheckUnkeyed(ctx, &t.ukw, id); err != nil {
 		return 0, err
 	}
 	return id, nil
@@ -627,10 +656,14 @@ func (t *Tx[N, W]) CreateKeyedNode(ctx context.Context, key N, labels []string, 
 	if err := t.validateProps(ctx, props); err != nil {
 		return 0, false, err
 	}
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, false, err
 	}
-	id, out, err := t.g.keys.Intern(ctx, &t.ukw, key)
+	id, enc, ok := t.cachedNode(key)
+	if ok {
+		return id, false, nil
+	}
+	id, out, err := t.internKey(ctx, key)
 	if err != nil {
 		return 0, false, err
 	}
@@ -640,13 +673,18 @@ func (t *Tx[N, W]) CreateKeyedNode(ctx context.Context, key N, labels []string, 
 	case record.InternRevived:
 		op = opRevive
 	default:
+		t.cacheNode(enc, id)
 		return id, false, nil
 	}
 	lbl, err := t.labelTokens(ctx, labels)
 	if err != nil {
 		return 0, false, err
 	}
-	return id, true, t.createNode(ctx, id, op, lbl, props)
+	if err := t.createNode(ctx, id, op, lbl, props); err != nil {
+		return id, true, err
+	}
+	t.cacheNode(enc, id)
+	return id, true, nil
 }
 
 // createNode writes a created or revived node record carrying labels and
@@ -681,6 +719,20 @@ func (t *Tx[N, W]) createNode(ctx context.Context, id uint64, op nodeOp, labels 
 	return nil
 }
 
+// internKey maps key to a node id ([record.UserKeyStore.Intern]). The transaction becomes a writer
+// only when the key has to be written: under the stripe of the key when that needs no wait, and
+// otherwise before a second call.
+func (t *Tx[N, W]) internKey(ctx context.Context, key N) (uint64, record.InternOutcome, error) {
+	id, out, err := t.g.keys.Intern(ctx, &t.ukw, key)
+	if err != nil || out != record.InternDeferred {
+		return id, out, err
+	}
+	if err := t.beginWriter(ctx); err != nil {
+		return 0, 0, err
+	}
+	return t.g.keys.Intern(ctx, &t.ukw, key)
+}
+
 // MergeNode returns the node keyed key, creating it when no node visible to
 // the transaction has that key: a new id and record (InternCreated), or — when
 // the key's node was deleted and not yet purged — a new, empty version of the
@@ -688,21 +740,27 @@ func (t *Tx[N, W]) createNode(ctx context.Context, id uint64, op nodeOp, labels 
 // either.
 func (t *Tx[N, W]) MergeNode(ctx context.Context, key N) (id uint64, created bool, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, false, err
 	}
-	id, out, err := t.g.keys.Intern(ctx, &t.ukw, key)
+	id, enc, ok := t.cachedNode(key)
+	if ok {
+		return id, false, nil
+	}
+	id, out, err := t.internKey(ctx, key)
 	if err != nil {
 		return 0, false, err
 	}
 	switch out {
 	case record.InternCreated:
-		return id, true, t.createNode(ctx, id, opCreate, nil, nil)
+		created, err = true, t.createNode(ctx, id, opCreate, nil, nil)
 	case record.InternRevived:
-		return id, true, t.createNode(ctx, id, opRevive, nil, nil)
-	default:
-		return id, false, nil
+		created, err = true, t.createNode(ctx, id, opRevive, nil, nil)
 	}
+	if err == nil {
+		t.cacheNode(enc, id)
+	}
+	return id, created, err
 }
 
 // NodeID returns the id of the node keyed key as the transaction sees it.
@@ -710,13 +768,54 @@ func (t *Tx[N, W]) NodeID(ctx context.Context, key N) (uint64, bool, error) {
 	if t.done.Load() {
 		return 0, false, ErrTxDone
 	}
+	id, enc, ok := t.cachedNode(key)
+	if ok {
+		return id, true, nil
+	}
 	vb, charged := t.g.work.visBufs.get()
 	defer t.g.work.visBufs.put(vb, charged)
 	id, ok, err := t.g.keys.Resolve(ctx, key, t.Snapshot(), vb)
+	if err == nil && ok {
+		t.cacheNode(enc, id)
+	}
 	return id, ok, storeerr.Map(err)
 }
 
-// NodeKey returns the user key of node id, or false for a node without one.
+// cachedNode returns the node of key when key is the one resolved last ([txWork.lastKey]), and
+// the encoded key for [Tx.cacheNode] otherwise. Callers name one node in several calls in a
+// row, and each call would look the key up in the tree.
+//
+// The answer is the one the tree would give: the node was there for the transaction, whose
+// snapshot stays, and only the transaction itself can take it away. The key is forgotten when
+// it deletes a node ([Tx.deleteNode]) and when its snapshot moves ([Tx.AdvanceSnapshot]).
+// What another transaction does to the node meanwhile is met where the caller writes to it.
+//
+// Keys are compared by their encoded form, as the tree does: two keys that are equal in Go may
+// have two forms, such as 0.0 and -0.0.
+func (t *Tx[N, W]) cachedNode(key N) (id uint64, enc []byte, ok bool) {
+	enc, err := t.g.kcodec.Encode(t.scratch.key[:0], key)
+	if err != nil {
+		return 0, nil, false // the lookup reports it
+	}
+	t.scratch.key = enc
+	if t.keyKnown && bytes.Equal(enc, t.lastKey) {
+		return t.lastNode, nil, true
+	}
+	return 0, enc, false
+}
+
+// cacheNode notes that the key encoded as enc, which [Tx.cachedNode] returned, is that of the
+// live node id.
+func (t *Tx[N, W]) cacheNode(enc []byte, id uint64) {
+	if enc == nil {
+		return
+	}
+	t.lastKey = append(t.lastKey[:0], enc...)
+	t.lastNode, t.keyKnown = id, true
+}
+
+// NodeKey returns the user key of node id, stored or derived ([Tx.CreateNode]), or false
+// for a node without one.
 func (t *Tx[N, W]) NodeKey(ctx context.Context, id uint64) (N, bool, error) {
 	if t.done.Load() {
 		var zero N
@@ -730,7 +829,7 @@ func (t *Tx[N, W]) NodeKey(ctx context.Context, id uint64) (N, bool, error) {
 // carries it.
 func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ bool, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return false, err
 	}
 	tok, err := t.token(ctx, record.TokenLabel, label)
@@ -741,9 +840,7 @@ func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ boo
 	if err != nil || !changed {
 		return false, err
 	}
-	if err := t.relabelCounts(ctx, id); err != nil {
-		return true, err
-	}
+	t.relabelCounts()
 	if err := t.g.c.Indexes.Labels().Add(ctx, &t.iw, tok, id); err != nil {
 		return true, err
 	}
@@ -754,7 +851,7 @@ func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ boo
 // the node did not carry. Its effect is that of [Tx.AddLabel] for each.
 func (t *Tx[N, W]) AddLabels(ctx context.Context, id uint64, labels []string) (_ int, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, err
 	}
 	toks, err := t.labelTokens(ctx, labels)
@@ -770,9 +867,7 @@ func (t *Tx[N, W]) AddLabels(ctx context.Context, id uint64, labels []string) (_
 		_, had := slices.BinarySearch(t.scratch.oldLbl, l)
 		return had
 	})
-	if err := t.relabelCounts(ctx, id); err != nil {
-		return len(added), err
-	}
+	t.relabelCounts()
 	for _, l := range added {
 		if err := t.g.c.Indexes.Labels().Add(ctx, &t.iw, l, id); err != nil {
 			return len(added), err
@@ -788,7 +883,7 @@ func (t *Tx[N, W]) AddLabels(ctx context.Context, id uint64, labels []string) (_
 // not carry it.
 func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ bool, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return false, err
 	}
 	tok, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenLabel, label)
@@ -799,14 +894,15 @@ func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ 
 	if err != nil || !changed {
 		return false, err
 	}
-	return true, t.relabelCounts(ctx, id)
+	t.relabelCounts()
+	return true, nil
 }
 
 // RemoveLabels removes labels from node id as one record version and returns the number of
 // them the node carried. Its effect is that of [Tx.RemoveLabel] for each.
 func (t *Tx[N, W]) RemoveLabels(ctx context.Context, id uint64, labels []string) (_ int, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, err
 	}
 	toks := make([]uint32, 0, len(labels))
@@ -834,7 +930,8 @@ func (t *Tx[N, W]) RemoveLabels(ctx context.Context, id uint64, labels []string)
 			n++
 		}
 	}
-	return n, t.relabelCounts(ctx, id)
+	t.relabelCounts()
+	return n, nil
 }
 
 // SetNodeProperty sets property key of node id to v. The installed schema
@@ -869,7 +966,7 @@ func (t *Tx[N, W]) EditNodeProperties(ctx context.Context, id uint64, e PropEdit
 	if err := t.validateProps(ctx, e.Set); err != nil {
 		return 0, 0, err
 	}
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, 0, err
 	}
 	list, err := t.propsEditOf(ctx, &e)
@@ -914,7 +1011,7 @@ func (t *Tx[N, W]) setNodeProperty(ctx context.Context, id uint64, key string, v
 	if v.Kind() == 0 {
 		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
 	}
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return err
 	}
 	tok, err := t.token(ctx, record.TokenPropKey, key)
@@ -933,7 +1030,7 @@ func (t *Tx[N, W]) setNodeProperty(ctx context.Context, id uint64, key string, v
 // the node has none.
 func (t *Tx[N, W]) RemoveNodeProperty(ctx context.Context, id uint64, key string) (_ bool, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return false, err
 	}
 	tok, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenPropKey, key)
@@ -966,6 +1063,7 @@ func (t *Tx[N, W]) deleteNode(ctx context.Context, id uint64) error {
 	if has {
 		return fmt.Errorf("%w: node %d", ErrNodeHasRelationships, id)
 	}
+	t.keyKnown = false // its key may be the one resolved last
 	if _, err := t.g.c.UserKeys.Delete(ctx, &t.ukw, id); err != nil {
 		return err
 	}
@@ -1032,64 +1130,10 @@ func (t *Tx[N, W]) labelsOf(ctx context.Context, id uint64, dst []uint32) ([]uin
 	return out, err == nil, err
 }
 
-// relabelCounts moves the counters of node id from its old label set to its new
-// one (t.scratch.oldLbl → newLbl): the node's own, and the D and T counters of
-// each of its relationships, retracted under the old labels and added under the
-// new ones (§12.7). It reads the node's relationships at the transaction's
-// snapshot: O(degree). A node that was and stays wide has no part in D and T, so
-// its relationships are not read.
-func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
-	oldL := append([]uint32(nil), t.scratch.oldLbl...)
-	newL := append([]uint32(nil), t.scratch.newLbl...)
-	t.deltas.AddRelabel(oldL, newL)
-	if len(count.Narrow(oldL))+len(count.Narrow(newL)) == 0 {
-		return nil
-	}
-	cur := t.g.c.Kernel.RelTraversalCursor()
-	defer cur.Close()
-	cur.Init(ctx, t.Snapshot(), id, record.Both, nil)
-	var other []uint32
-	for cur.Next() {
-		src, dst, rt := cur.Source(), cur.Target(), cur.Type()
-		var srcOld, srcNew, dstOld, dstNew []uint32
-		if src == dst {
-			srcOld, srcNew, dstOld, dstNew = oldL, newL, oldL, newL
-		} else {
-			var ok bool
-			var err error
-			nb := dst
-			if dst == id {
-				nb = src
-			}
-			if other, ok, err = t.countLabelsOf(ctx, nb, other[:0]); err != nil {
-				return err
-			} else if !ok {
-				return fmt.Errorf("%w: endpoint %d of relationship %d", ErrNodeNotFound, nb, cur.RelID())
-			}
-			if src == id {
-				srcOld, srcNew, dstOld, dstNew = oldL, newL, other, other
-			} else {
-				srcOld, srcNew, dstOld, dstNew = other, other, oldL, newL
-			}
-		}
-		for k := range count.RelKeys(srcOld, rt, dstOld, false) {
-			t.deltas.Add(k, -1)
-		}
-		for k := range count.RelKeys(srcNew, rt, dstNew, false) {
-			t.deltas.Add(k, 1)
-		}
-		if err := t.deltasErr(); err != nil {
-			return err
-		}
-	}
-	if err := cur.Err(); err != nil {
-		return err
-	}
-	// The relationships just read are the node's adjacency at the snapshot;
-	// a dense insert or delete does not claim the node header, so rule on the
-	// dense entries now that the relabel is written (D593): one written by a
-	// transaction in flight, or committed after the snapshot, refuses this
-	// transaction. An insert that runs after this check reads the node's
-	// labels and is refused at its own commit (validateCountReads).
-	return t.claims.CheckDenseDelete(ctx, id)
+// relabelCounts moves the counters of a node from its old label set to its new one, which
+// writeNode left in t.scratch.oldLbl and newLbl (§12.7). No counter depends on the labels of
+// both a node and its relationships, so it reads nothing.
+func (t *Tx[N, W]) relabelCounts() {
+	t.deltas.AddRelabel(t.scratch.oldLbl, t.scratch.newLbl)
+	t.reshaped = true
 }

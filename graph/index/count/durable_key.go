@@ -15,17 +15,17 @@ const (
 	CounterNodesByLabel CounterKind = 2
 	// CounterEdges is E(type): the relationships of a type.
 	CounterEdges CounterKind = 3
-	// CounterDegreeSum is D(label, type, dir): the relationship endpoints of a
-	// type, in a direction, whose node carries a label.
+	// CounterDegreeSum was D(label, type, dir), the relationship ends of a type and
+	// direction at the nodes with a label. It is retired ([Key.Retired]).
 	CounterDegreeSum CounterKind = 4
-	// CounterTriple is T(labelA, type, labelB): the relationships
-	// (:labelA)-[:type]->(:labelB).
+	// CounterTriple was T(labelA, type, labelB), the relationships
+	// (:labelA)-[:type]->(:labelB). It is retired ([Key.Retired]).
 	CounterTriple CounterKind = 5
 	// CounterDegree is DEGREE(node, type, dir): the relationships of one dense
 	// node, per type and direction code.
 	CounterDegree CounterKind = 6
 	// CounterWide is WIDE(label): the nodes carrying a label and more than
-	// [WideLabels] labels, whose relationship ends D and T do not count.
+	// [WideLabels] labels.
 	CounterWide CounterKind = 7
 )
 
@@ -93,16 +93,6 @@ func NodesByLabelKey(label uint32) Key {
 // EdgesKey returns the key of E(rt); rt may be AnyType.
 func EdgesKey(rt uint32) Key { return Key{keyW0(CounterEdges, rt, 0), 0, 0} }
 
-// DegreeSumKey returns the key of D(label, rt, dir); dir is DirOut or DirIn.
-func DegreeSumKey(label, rt uint32, dir KeyDir) Key {
-	return Key{keyW0(CounterDegreeSum, rt, dir), labelWord(label), 0}
-}
-
-// TripleKey returns the key of T(a, rt, b).
-func TripleKey(a, rt, b uint32) Key {
-	return Key{keyW0(CounterTriple, rt, 0), labelWord(a), labelWord(b)}
-}
-
 // WideKey returns the key of WIDE(label); label may be AnyLabel, for all wide
 // nodes.
 func WideKey(label uint32) Key {
@@ -118,6 +108,14 @@ func DegreeKey(node uint64, rt uint32, dir KeyDir) Key {
 
 // Kind returns the key's counter kind.
 func (k Key) Kind() CounterKind { return CounterKind(k[0] >> keyKindShift) }
+
+// Retired reports whether k is a D or a T counter, which counted relationships by the
+// labels of their ends. Nothing writes one any more (rmp #4247). A store of an earlier
+// revision holds them in its COUNTS tree and in its COMMIT records, where they are stale from
+// the first commit of this revision on: they are never read, folded or replayed.
+func (k Key) Retired() bool {
+	return k.Kind() == CounterDegreeSum || k.Kind() == CounterTriple
+}
 
 // Type returns the key's relationship type id (0 when the kind has none).
 func (k Key) Type() uint32 { return uint32(k[0] >> keyTypeShift & keyTypeMask) }

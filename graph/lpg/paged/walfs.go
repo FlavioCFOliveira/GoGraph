@@ -30,7 +30,8 @@ type WALFS interface {
 	// OpenFile opens (or creates, per flag) the file at path. With
 	// os.O_EXCL it fails with an error satisfying errors.Is(err,
 	// os.ErrExist) when the file exists; a missing file yields an error
-	// satisfying errors.Is(err, os.ErrNotExist).
+	// satisfying errors.Is(err, os.ErrNotExist). A file opened without
+	// os.O_APPEND writes at its position ([wal.WALFile]).
 	OpenFile(path string, flag int) (wal.WALFile, error)
 	// Rename atomically moves oldPath onto newPath.
 	Rename(oldPath, newPath string) error

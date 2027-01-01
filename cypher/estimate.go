@@ -67,6 +67,10 @@ const (
 	// provider returns alongside it, not over the point estimate — see
 	// [reorderSwapWins].
 	estStats
+	// estSample is a count from the small sample of one relationship type that a planning took
+	// itself (rel_sample.go). It is as trustworthy as estStats: the decision that uses it takes the end
+	// of its interval that speaks against the change ([relEstimate]).
+	estSample
 	// estHeuristic is a principled formula over real inputs (e.g. total/distinct).
 	// It is NOT trustworthy on its own: an unvalidated heuristic vetoes to the
 	// default plan until it is promoted to estStats by validation.
@@ -85,6 +89,8 @@ func (s estSource) String() string {
 		return "bound"
 	case estStats:
 		return "stats"
+	case estSample:
+		return "sample"
 	case estHeuristic:
 		return "heuristic"
 	case estFallback:
@@ -104,12 +110,12 @@ type estimate struct {
 }
 
 // trustworthy reports whether this estimate may drive a non-default physical
-// plan choice. estExact, estBound and estStats qualify; estHeuristic
+// plan choice. estExact, estBound, estStats and estSample qualify; estHeuristic
 // (unvalidated) and estFallback do not — they force the planner back to today's
 // default plan (docs/optimizer-activation-design.md §2.1). See [estBound] for why
 // an upper bound qualifies.
 func (e estimate) trustworthy() bool {
-	return e.source == estExact || e.source == estBound || e.source == estStats
+	return e.source == estExact || e.source == estBound || e.source == estStats || e.source == estSample
 }
 
 // planStaysDefault is the trustworthiness veto over a candidate decision path.

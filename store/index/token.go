@@ -8,8 +8,12 @@ import (
 	"math/bits"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readahead"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // TokenIndex is one token index (docs/storage-format-v1.md §12.5, N54): the
@@ -35,7 +39,7 @@ type TokenIndex struct {
 func (t *TokenIndex) Entity() Entity { return t.entity }
 
 // Add marks entity id as a candidate carrier of token, as part of w's
-// transaction. When the bit is clear it is set in one WRITE record with its
+// transaction, in one descent of the tree ([btree.Tree.Edit]). When the bit is clear it is set in one WRITE record with its
 // IDXBIT undo record, prepared under the leaf's exclusive latch; rollback
 // clears it. When the bit is already set the leaf is not changed (FINDING
 // 4274: rollback must not clear what another version may need), and an
@@ -57,29 +61,62 @@ func (t *TokenIndex) Add(ctx context.Context, w *Writer, token uint32, id uint64
 	if err := w.takeCredits(ctx, t.x); err != nil {
 		return err
 	}
-	key := TokenKey(&w.tok, token, id)
-	cur, found, err := t.bitset(ctx, key, &w.val)
-	if err != nil {
-		return err
-	}
 	bit := uint8(id & 63)
-	if cur&(1<<bit) != 0 {
-		return w.logNoFlipBit(ctx, t.treeID, bit, tokenWord(token), id>>6)
-	}
-	binary.LittleEndian.PutUint64(w.val[:], cur|1<<bit)
 	w.log = writeLog{
 		tx: w.Tx, credits: &w.credits, treeID: t.treeID, cid: w.CID,
 		kind: writeBit, bit: bit, w0: tokenWord(token), w1: id >> 6,
 	}
-	e := btree.Entry{Key: key, Value: w.val[:]}
-	if found {
-		err = t.tree.Update(ctx, e, &w.log)
-	} else {
-		err = t.tree.Insert(ctx, e, &w.log)
-	}
+	set, err := t.tree.Edit(ctx, TokenKey(&w.tok, token, id), w.val[:0], (*bitSetter)(w))
 	w.log.AbandonFill()
-	return err
+	if err != nil || set {
+		return err
+	}
+	return w.logNoFlipBit(ctx, t.treeID, bit, tokenWord(token), id>>6)
 }
+
+// bitSetter is the [btree.EntryEditor] of [TokenIndex.Add]: a [Writer] that sets the bit w.log.bit
+// of the bitset it is given, unless the bit is set. It logs the change through w.log.
+//
+// Concurrency: that of the Writer.
+type bitSetter Writer
+
+// EditEntry implements [btree.EntryEditor]. Its caller holds the stripe of the bitset, so a second
+// run finds the value of the first.
+func (w *bitSetter) EditEntry(_ context.Context, value []byte, _ btree.EntryFlags, found bool) ([]byte, btree.EntryFlags, bool, error) {
+	var cur uint64
+	if found {
+		if len(value) != tokenValueBytes {
+			return nil, 0, false, corrupt("token-index value is not a 64-bit bitset")
+		}
+		cur = binary.LittleEndian.Uint64(value)
+	}
+	mask := uint64(1) << w.log.bit
+	if cur&mask != 0 {
+		return nil, 0, false, nil
+	}
+	binary.LittleEndian.PutUint64(w.val[:], cur|mask)
+	return w.val[:], 0, true, nil
+}
+
+// LogLeaf implements [btree.Logger].
+func (w *bitSetter) LogLeaf(c pagecache.PageChange) error { return w.log.LogLeaf(c) }
+
+// FillValue implements [btree.ValueFiller].
+func (w *bitSetter) FillValue(ctx context.Context, value []byte) error {
+	return w.log.FillValue(ctx, value)
+}
+
+// AbandonFill implements [btree.ValueFiller].
+func (w *bitSetter) AbandonFill() { w.log.AbandonFill() }
+
+// HeldCredits implements [btree.CreditHolder].
+func (w *bitSetter) HeldCredits() *wal.Credits { return w.log.HeldCredits() }
+
+var (
+	_ btree.EntryEditor  = (*bitSetter)(nil)
+	_ btree.ValueFiller  = (*bitSetter)(nil)
+	_ btree.CreditHolder = (*bitSetter)(nil)
+)
 
 // bitset reads the bitset of key (0 and false when absent). The caller holds
 // the key's stripe, so the value stays current until it logs its change.
@@ -297,32 +334,51 @@ type tokenScan struct {
 	// Scan.
 	legs []tokenLeg
 	toks []uint32
-	// whole is set by ReadWhole; props is then the property block of the current
-	// node, and propsOK false when it is in a chain.
-	props   []byte
-	whole   bool
-	propsOK bool
+	// whole is set by ReadWhole; body is then the version of the current node, in lk, and
+	// read that there is one.
+	body  *record.NodeBody
+	whole bool
+	read  bool
+	// second says that a bitset was loaded before the present one.
+	second bool
+	// src is the read-ahead of the store, nil for none, and ahead the scan's own part of it,
+	// nil until the page cache is full (tokenahead.go).
+	src   *readahead.Source
+	ahead *tokenAhead
 }
 
 // Next advances to the next entity that carries the token at the snapshot
 // and reports whether there is one. It returns false at the end of the range
 // or on an error (see Err).
 func (c *tokenScan) Next() bool {
-	for !c.done {
+	for c.err == nil && (!c.done || c.ahead.queued()) {
 		if err := readable(c.ctx, c.s); err != nil {
 			return c.fail(err)
 		}
-		if c.bits == 0 {
-			if !c.advance() {
+		var id uint64
+		if c.ahead.takes() {
+			if !c.ahead.fill(c) {
 				return false
 			}
-			continue
-		}
-		b := uint64(bits.TrailingZeros64(c.bits)) //nolint:gosec // G115: a trailing-zero count is in [0, 63] for a non-zero word
-		c.bits &^= 1 << b
-		id := c.base | b
-		if id < c.from || id >= c.to {
-			continue
+			id, _ = c.ahead.nodes.Pop(c.ctx)
+		} else {
+			if c.bits == 0 {
+				if !c.advance() {
+					return false
+				}
+				if c.ahead == nil && c.second && c.src.Crowded() {
+					c.startAhead()
+				}
+				c.second = true
+				continue
+			}
+			var in bool
+			if id, in = c.candidate(); !in {
+				continue
+			}
+			if c.ahead != nil {
+				c.ahead.nodes.Missed(id)
+			}
 		}
 		var ok bool
 		var err error
@@ -343,6 +399,15 @@ func (c *tokenScan) Next() bool {
 		}
 	}
 	return false
+}
+
+// candidate takes the next id out of the loaded bitset, which is not empty, and reports whether it
+// is in the range of the scan.
+func (c *tokenScan) candidate() (id uint64, in bool) {
+	b := uint64(bits.TrailingZeros64(c.bits)) //nolint:gosec // G115: a trailing-zero count is in [0, 63] for a non-zero word
+	c.bits &^= 1 << b
+	id = c.base | b
+	return id, id >= c.from && id < c.to
 }
 
 // advance loads the next bitset of the range: the token's next entry, or for
@@ -466,12 +531,13 @@ func (c *tokenScan) ReadWhole() { c.whole = c.t != nil && c.t.entity == EntityNo
 
 // readWhole is the recheck of node id after ReadWhole: [lookup.hasTokens] on the whole version.
 func (c *tokenScan) readWhole(id uint64) (bool, error) {
-	c.props, c.propsOK = nil, false
-	body, ok, err := c.lk.visibleNode(c.ctx, c.t.x, id, c.s)
-	if err != nil || !ok {
+	c.read = false
+	var ok bool
+	var err error
+	if c.body, ok, err = c.lk.visibleNode(c.ctx, c.t.x, id, c.s); err != nil || !ok {
 		return false, err
 	}
-	labels := body.Labels()
+	labels := c.body.Labels()
 	toks := c.toks
 	if len(c.legs) == 0 {
 		toks = []uint32{c.token}
@@ -481,15 +547,20 @@ func (c *tokenScan) readWhole(id uint64) (bool, error) {
 			return false, err
 		}
 	}
-	_, chained := body.PropsChain()
-	c.props, c.propsOK = body.PropBlock(), !chained
+	c.read = true
 	return true, nil
 }
 
 // PropBlock returns the property block of the current node (§8.4) without copying it, or false
 // when the node keeps it in a chain and when the scan does not read whole nodes. The bytes are
 // valid until the next call of Next or Close.
-func (c *tokenScan) PropBlock() ([]byte, bool) { return c.props, c.propsOK }
+func (c *tokenScan) PropBlock() ([]byte, bool) {
+	if !c.read {
+		return nil, false
+	}
+	_, chained := c.body.PropsChain()
+	return c.body.PropBlock(), !chained
+}
 
 // ID returns the current entity id.
 func (c *tokenScan) ID() uint64 { return c.id }
@@ -513,6 +584,7 @@ func (h *TokenCursor) Close() {
 		legs[i] = tokenLeg{}
 	}
 	toks := c.toks
+	c.ahead.close()
 	c.lk.trim()
 	x.lookups.Put(c.lk)
 	*c = tokenScan{legs: legs[:0], toks: toks[:0]}

@@ -42,9 +42,8 @@ All kinds share these properties, proved below:
   not have read (§7).
 - **Durable before visible.** No reader sees a commit whose COMMIT record is
   not durable (§11).
-- **Write skew is not prevented.** Read sets are not tracked, except the
-  label reads of count deltas (§7.4) and UNIQUE checks, which read the
-  present state (§10).
+- **Write skew is not prevented.** Read sets are not tracked, except by
+  UNIQUE checks, which read the present state (§10).
 
 ## 3. The commit-status table
 
@@ -55,13 +54,17 @@ survives only as the stream's commit record that `Clock.AllocateFor`
 registers; it is not stored in versions.
 
 - **Structure.** One ring of `CommitRingSlots` (256) entries per undo
-  stream. A transaction holds one stream exclusively from its first write
+  stream. A transaction holds one stream exclusively from its first change
   (`CommitStatus.Begin`, which mints the txid and stores ACTIVE before the
   first stamp reaches a page) until its commit is published or its rollback
   ends. Its entry is `ring[stream][seq mod 256]`. Purge removes the entry,
-  which it finds through the transaction's TXHDR; a transaction whose first
-  write fails before the TXHDR exists has stamped nothing and removes its own
-  entry when it ends (rmp #3973).
+  which it finds through the transaction's TXHDR, or the note that the
+  transaction left in memory (`store/undo/note.go`); a transaction whose first
+  change fails before the TXHDR exists has stamped nothing and removes its own
+  entry when it ends (rmp #3973). A write that changes nothing takes no stream:
+  it rules on the newest version with the transaction's snapshot, as every
+  write does, and then finds that nothing is to be written (`Tx.prepareWrite`,
+  rmp #4223).
 - **Entry.** Two atomic words: a tag (the txid without flag bits; 0 = free)
   and a state word (kind ACTIVE, ABORTING, ABORTED(freeTS) or
   COMMITTED(ts); ACTIVE may carry the `stCommitting` bit).
@@ -91,23 +94,26 @@ registers; it is not stored in versions.
 
 1. `CommitStatus.MarkCommitting` sets the committing bit; the state stays
    ACTIVE.
-2. `Tx.validateCountReads`, `count.Store.Prepare`,
+2. `count.Counts.Prepare`,
    `CommitStatus.AwaitCommitSlot` (advisory back-pressure).
 3. `Clock.AllocateFor(t.info, false)` allocates commit ts `c` and registers
    the stream's `CommitInfo` as its owner. `ready` is false, so no helper ever
    publishes a paged commit (`Clock.advance` helps only ready records).
-4. `undo.Tx.LogCommit` appends the COMMIT record; `wal.Writer.SyncGroup`
-   waits until it is durable.
+4. `undo.Tx.LogCommit` appends the COMMIT record; `wal.Writer.SyncMember`
+   waits until it is durable. When the fsync covers several commits, the leader of the round
+   does steps 5 and 6 for all of them, in the order of their timestamps, before it wakes
+   their owners (`commitMember.PublishGroup`, [design](design-group-publication.md), rmp #4250).
 5. `CommitStatus.Commit(txid, c)`: stamps `CommitInfo` (CAS from the txid),
    then stores COMMITTED(c) in the entry with one atomic store.
-6. `count.Store.Apply`, then `Clock.PublishCommit(info, c)`.
+6. `count.Store.Apply`, then `Clock.PublishCommit(info, c)`, or `Clock.PublishGroup` for a round.
 7. `CommitStatus.Release`, `WaitTable.Leave` (wakes waiters), purge notified.
 
 **Lemma 4.1 — the frontier passes `c` only after step 5.** The frontier
-moves from `c−1` to `c` only in `Clock.finishCommitTS` (own publication, step
-6) or in `Clock.advance` over a record that is `finished` (set only by the
-owner's `finishCommitTS`) or ready (never, step 3). Both follow step 5 in the
-owner's program order. Go atomics are sequentially consistent, so a reader
+passes `c` only in `Clock.finishCommitTS` (own publication, step
+6), in `Clock.PublishGroup` over a run of timestamps that all belong to the group, or in
+`Clock.advance` over a record that is `finished` (set only by one of the two) or ready (never,
+step 3). All follow step 5 of `c` in the program order of the goroutine that publishes it: the
+owner, or the leader of its round while the owner sleeps. Go atomics are sequentially consistent, so a reader
 whose `Clock.ReadTS` returns `≥ c` observes COMMITTED(c) or a later state.
 
 **Lemma 4.2 — a reader's snapshot is registered before it is read.**
@@ -115,7 +121,10 @@ whose `Clock.ReadTS` returns `≥ c` observes COMMITTED(c) or a later state.
 everything back), then `Clock.ReadTS`, then `Horizon.Publish`. A purge pass
 samples the frontier before `Horizon.Oldest`, and `Oldest` returns at most
 that sample, so it never exceeds the start ts of a reader that registers
-during the scan (`horizon.go` `Oldest`, "the fallback is a ceiling").
+during the scan (`horizon.go` `Oldest`, "the fallback is a ceiling"). The same
+holds for a reader that takes an idle slot again while the scan passes over it:
+its compare-and-swap comes after the scan's load, and its `ReadTS` after that
+(`horizon_idle.go`).
 
 **Theorem 4.3 — atomic visibility.** Let T commit at `c` and let a reader
 hold snapshot `s` (not T). Every stamp of T resolves, over time, through
@@ -286,13 +295,22 @@ the transaction is refused with that same conflict (`Claimant.Check`,
 `Tx.checkUsable`), and `Tx.CommitTS` rolls a doomed transaction back. The
 error is `*mvcc.Conflict` wrapping `mvcc.ErrSerializationConflict`.
 
-### 7.4 Count-read re-check
+### 7.4 Counters add no conflict
 
-Relationship counters derived from labels a transaction reads but does not
-write are a read dependency. `Tx.validateCountReads`
-(`graph/lpg/paged/countreads.go`, decision D593) re-checks at commit that
-every recorded node still carries the labels the delta was computed from;
-otherwise the commit is refused with a serialization conflict.
+A transaction changes the counters of the store (storage format §12.7) by deltas, which
+commute. Each delta follows from the record that the transaction writes: the labels of a
+node before and after, and the type of a relationship. No delta follows from a record that
+the transaction only read, so no commit is refused because of a counter (rmp #4247). In
+particular these pairs of transactions both commit:
+
+- one changes the labels of one end of a relationship, the other those of the other end;
+- one changes the labels of a node, the other creates or deletes a relationship whose entry
+  at that node is dense, because a dense entry does not claim the node (§7.2).
+
+A new relationship and a delete of one of its ends never both commit. That follows from
+the claims: an inline entry claims the node; after a dense entry is written the writer reads the
+node again (`DenseStore.recheckNode`), and after the delete stamp is written the delete rules on
+the dense entries (`Claims.CheckDenseDelete`), so one of the two sees the other.
 
 ### 7.5 Waiting, retry and fairness
 
@@ -317,7 +335,7 @@ otherwise the commit is refused with a serialization conflict.
   detection.
 - **Admission.** Write transactions are bounded by `paged.Graph.admit`
   (`admission.go`); an explicit transaction takes its slot at its first write
-  (`Tx.ensureWriter`, decision D618). A writer waits FIFO for as long as slots
+  (`Tx.prepareWrite`, decision D618). A writer waits FIFO for as long as slots
   are given back, then gets `ErrNoWriteSlot`. Stream acquisition
   (`CommitStatus.Begin`) waits FIFO for as long as purge frees entries, then
   returns `ErrNoUndoStream`.
@@ -390,7 +408,9 @@ that part must not commit (rmp #3968).
 - **Committed T.** Purged when `T.commitTS ≤ horizon`, in each stream's
   commit order. `Purger.purgeHead` walks T's records (data-side work through
   the `RecordPurger`, guarded by `record.VersionGuard`), then
-  `CommitStatus.Forget(T)`, then frees T's undo pages (`Purger.freeChunk`).
+  `CommitStatus.Forget(T)`, then frees T's undo pages (`Purger.freeChunk`). A T
+  without `HAS_PURGE_WORK` has no records to walk; the heads of the streams are
+  then moved for a whole run of such transactions (`Purger.logHeads`).
 - **Rolled-back T.** Freed when `mvcc.AbortedEntryReclaimable`: every
   registered reader started after `freeTS`, or none is registered.
 
@@ -421,7 +441,8 @@ pointer.
 
 **Purge does not repeat over an open.** The walk of T follows links through
 the undo of later transactions, whose pages are freed after T is purged. That
-T is purged is therefore durable before purge takes the next transaction: the
+a T with purge work is purged is therefore durable before purge takes the next
+transaction (one without has no walk, and may be purged again): the
 `PURGE ADVANCE` record moves the stream's head past T, or, when T ends at the
 end of a full page and the head cannot move, clears `HAS_PURGE_WORK` in T's
 TXHDR (`Purger.logPurged`, format §15.6). A T that an older build purged
@@ -518,14 +539,14 @@ transaction to end and then checks what is stored.
 
 ### 11.1 Commit acknowledgement
 
-`Tx.CommitTS` returns success only after `wal.Writer.SyncGroup` covers the
-COMMIT record's LSN (step 4 of §4), and publishes only after that (step 5).
+`Tx.CommitTS` returns success only after `wal.Writer.SyncMember` covers the
+COMMIT record's LSN (step 4 of §4), and the commit is published only after that (step 5).
 Hence: durable before acknowledged, and durable before visible.
 
 ### 11.2 Group commit and the fsync primitive
 
-- `SyncGroup` on the paged log (`store/wal/insert_v5.go` `pagedLog.syncTo`,
-  `leadLocked`): the first caller to take `writeMu` writes every completed
+- `SyncGroup` and `SyncMember` on the paged log (`store/wal/insert_v5.go` `pagedLog.syncTo`,
+  `leadLocked`, `endRound`): the first caller to take `writeMu` writes every completed
   frame and syncs; others park and return once the durable position covers
   their target. Durability is tested before the sticky error, so a later
   failed round never fails a caller already durable.

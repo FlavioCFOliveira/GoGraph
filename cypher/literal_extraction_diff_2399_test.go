@@ -180,7 +180,7 @@ func TestLiteralExtraction_DifferentialTCKCorpus(t *testing.T) {
 
 // diffTemplates are statement shapes with literal holes: %[1]s and %[2]s are
 // random integers, %[3]s and %[4]s random string literals (quoted). They cover
-// every admitted position (A1-A3), the suppressed positions the scanner or the
+// every admitted position of a reading statement (A1-A3), the suppressed positions the scanner or the
 // gate must refuse (S3, S5, S6, S8-S10, S13, S14), and the defect-1 statements.
 var diffTemplates = []string{
 	// A1
@@ -215,6 +215,9 @@ var diffTemplates = []string{
 	"MATCH (n) WHERE none(x IN [%[3]s] WHERE x %% 2 = 0) RETURN n",
 	"MATCH (n) WHERE [n.num, n.id][%[1]s] = %[2]s RETURN n.id AS v",
 	"MATCH (n) WHERE n.num = -%[1]s OR n.num %% %[2]s = 0 RETURN n.id AS v",
+	"MATCH (n) WHERE n.num > -%[1]s AND n.num < %[2]s.5 RETURN n.id AS v",
+	"MATCH (n {num: %[2]s.0}) WHERE n.id IN [-%[1]s, %[1]s.0, %[2]s] RETURN n.id AS v",
+	"MATCH (n) WHERE -%[1]s <= n.num AND n.id - %[2]s <> -%[1]s RETURN n.id AS v",
 	"MATCH (n) WHERE n.num + %[1]s = %[2]s RETURN n.id AS v",
 	"MATCH (n) WHERE size(%[3]s) = %[1]s RETURN n.id AS v",
 }

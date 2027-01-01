@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -349,8 +350,11 @@ func (w *workload) one(t *testing.T) {
 	case err != nil:
 		t.Fatalf("transaction: %v", err)
 	default:
-		if ts == 0 {
-			t.Fatal("committed transaction returned commit ts 0")
+		if ts == 0 { // it changed nothing: no commit
+			if !reflect.DeepEqual(next, w.m) {
+				t.Fatal("a transaction with changes returned commit ts 0")
+			}
+			return
 		}
 		w.m = next
 		w.byTS[ts] = len(w.states)
@@ -386,10 +390,7 @@ func (w *workload) op(ctx context.Context, tx *paged.Tx[string, float64], m *mod
 		}
 		delete(m.nodes[k].props, pk)
 	case 6:
-		// A label change reads the labels of the node's neighbours for the
-		// relationship counters, and the commit re-checks them (D593): a
-		// neighbour an open transaction has relabelled refuses it. So only a
-		// node with no relationship to a frozen node is relabelled — the
+		// Only a node with no relationship to a frozen node is relabelled — the
 		// workload does not touch what the open transaction holds.
 		cands := w.detachable(m, keys)
 		if len(cands) == 0 {
@@ -877,6 +878,18 @@ func cutWAL(t *testing.T, dir string, _ []walRec, pos uint64) {
 		if err := os.Remove(sg.path); err != nil {
 			t.Fatalf("remove later segment: %v", err)
 		}
+	}
+}
+
+// cutZeros ends the last segment with frames at the last record, as an open does. Unlike cutWAL it
+// leaves the empty segment after it, which an open would make again.
+func cutZeros(t *testing.T, dir string, recs []walRec) {
+	t.Helper()
+	end := recs[len(recs)-1].end
+	segs := segmentsOf(t, dir)
+	sg := segs[segmentAt(t, segs, end)]
+	if err := os.Truncate(sg.path, int64(segHeaderBytes+end-sg.first)); err != nil {
+		t.Fatalf("truncate WAL: %v", err)
 	}
 }
 

@@ -1,7 +1,7 @@
 package paged_test
 
-// Label counters of nodes with many labels (rmp #4060). D and T leave a node with more than
-// count.WideLabels labels out, and a counter that misses one declines. Every exact answer is
+// Counters of nodes with many labels (rmp #4060): those of the nodes with a label, of the wide
+// nodes, which have more than count.WideLabels, and of the relationships of a type. Each is
 // compared with a scan at the same snapshot that shares no code with the counters.
 //
 // Layer: short; soak runs longer workloads.
@@ -45,13 +45,12 @@ func labels4060(from, n int) []string {
 // truth4060 is what a scan of one snapshot counts for the labels of interest.
 type truth4060 struct {
 	nodes, wide map[uint32]int64 // per label; count.AnyLabel for all
-	rels        map[[3]uint32]int64
+	rels        map[uint32]int64 // per type; count.AnyType for all
 }
 
 func scan4060(ctx context.Context, g *paged.Graph[int, int64], s mvcc.Snapshot, of []uint32) (*truth4060, error) {
 	k := g.Components().Kernel
-	tr := &truth4060{nodes: map[uint32]int64{}, wide: map[uint32]int64{}, rels: map[[3]uint32]int64{}}
-	labels := map[uint64][]uint32{}
+	tr := &truth4060{nodes: map[uint32]int64{}, wide: map[uint32]int64{}, rels: map[uint32]int64{}}
 	nc := k.NodeCursor()
 	defer nc.Close()
 	for nc.Scan(ctx, s, 0, 0); nc.Next(); {
@@ -61,8 +60,7 @@ func scan4060(ctx context.Context, g *paged.Graph[int, int64], s mvcc.Snapshot, 
 		}
 		wide := len(ls) > 32
 		ls = slices.DeleteFunc(ls, func(l uint32) bool { return !slices.Contains(of, l) })
-		labels[nc.ID()] = append(ls, count.AnyLabel)
-		for _, l := range labels[nc.ID()] {
+		for _, l := range append(ls, count.AnyLabel) {
 			tr.nodes[l]++
 			if wide {
 				tr.wide[l]++
@@ -75,13 +73,8 @@ func scan4060(ctx context.Context, g *paged.Graph[int, int64], s mvcc.Snapshot, 
 	rc := k.RelCursor()
 	defer rc.Close()
 	for rc.Scan(ctx, s, 0, 0); rc.Next(); {
-		for _, t := range []uint32{rc.Type(), count.AnyType} {
-			for _, a := range labels[rc.Source()] {
-				for _, b := range labels[rc.Target()] {
-					tr.rels[[3]uint32{a, t, b}]++
-				}
-			}
-		}
+		tr.rels[rc.Type()]++
+		tr.rels[count.AnyType]++
 	}
 	return tr, rc.Err()
 }
@@ -110,12 +103,9 @@ func tokens4060(ctx context.Context, g *paged.Graph[int, int64]) (labels, types 
 	return labels, types, nil
 }
 
-// answers4060 counts the answers a comparison saw.
-type answers4060 struct{ exact, declined atomic.Int64 }
-
-// check4060 compares the counters at s, own's changes included, with a scan. A counter may
-// decline only when a wide node carries one of its labels.
-func check4060(ctx context.Context, g *paged.Graph[int, int64], s mvcc.Snapshot, own *count.TxDeltas, n *answers4060) error {
+// check4060 compares the counters at s, own's changes included, with a scan. It adds to n the
+// number of labels that wide nodes carry.
+func check4060(ctx context.Context, g *paged.Graph[int, int64], s mvcc.Snapshot, own *count.TxDeltas, n *atomic.Int64) error {
 	labels, types, err := tokens4060(ctx, g)
 	if err != nil {
 		return err
@@ -132,20 +122,13 @@ func check4060(ctx context.Context, g *paged.Graph[int, int64], s mvcc.Snapshot,
 		if got, exact, err := cc.Count(ctx, count.WideKey(a)); err != nil || !exact || got != tr.wide[a] {
 			return fmt.Errorf("wide nodes of label %d at %d: %d, %v, %v, want %d", a, s.StartTS, got, exact, err, tr.wide[a]) //nolint:errorlint // err is nil when only the count is wrong
 		}
-		for _, b := range labels {
-			wide := a != count.AnyLabel && tr.wide[a] > 0 || b != count.AnyLabel && tr.wide[b] > 0
-			for _, t := range types {
-				got, exact, err := cc.Relationships(ctx, a, t, b)
-				want := tr.rels[[3]uint32{a, t, b}]
-				if err != nil || exact == wide || exact && got != want {
-					return fmt.Errorf("relationships (%d)-[%d]->(%d) at %d: %d, %v, %v, want %d; wide %v", a, t, b, s.StartTS, got, exact, err, want, wide) //nolint:errorlint // err is nil when only the count is wrong
-				}
-				if exact {
-					n.exact.Add(1)
-				} else {
-					n.declined.Add(1)
-				}
-			}
+		if tr.wide[a] > 0 {
+			n.Add(1)
+		}
+	}
+	for _, t := range types {
+		if got, exact, err := cc.Relationships(ctx, t); err != nil || !exact || got != tr.rels[t] {
+			return fmt.Errorf("relationships of type %d at %d: %d, %v, %v, want %d", t, s.StartTS, got, exact, err, tr.rels[t]) //nolint:errorlint // err is nil when only the count is wrong
 		}
 	}
 	return nil
@@ -224,7 +207,7 @@ func TestWideLabels_RandomWork(t *testing.T) {
 	if testfw.Layer() >= testfw.Soak {
 		txs = 600
 	}
-	var n answers4060
+	var n atomic.Int64
 	var nodes []uint64
 	old := make([]*paged.Tx[int, int64], 0, txs)
 	drop := func() {
@@ -243,7 +226,7 @@ func TestWideLabels_RandomWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		mine := slices.Clone(nodes)
-		if r.IntN(3) == 0 { // a time without wide nodes, so that the counters answer
+		if r.IntN(3) == 0 { // a time without wide nodes
 			for _, id := range nodes {
 				if err := narrow4060(ctx, tx, id); err != nil {
 					t.Fatal(err)
@@ -306,10 +289,10 @@ func TestWideLabels_RandomWork(t *testing.T) {
 	if err := s.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n.exact.Load() == 0 || n.declined.Load() == 0 || crossed == 0 || crashes == 0 {
-		t.Errorf("%d exact answers, %d declined, %d crossings, %d reopens: a case is missing", n.exact.Load(), n.declined.Load(), crossed, crashes)
+	if n.Load() == 0 || crossed == 0 || crashes == 0 {
+		t.Errorf("%d labels of wide nodes, %d crossings, %d reopens: a case is missing", n.Load(), crossed, crashes)
 	}
-	t.Logf("%d exact answers, %d declined, %d crossings, %d reopens", n.exact.Load(), n.declined.Load(), crossed, crashes)
+	t.Logf("%d labels of wide nodes, %d crossings, %d reopens", n.Load(), crossed, crashes)
 }
 
 // TestWideLabels_Concurrent: writers relabel and connect the same few nodes, one of them
@@ -342,7 +325,7 @@ func TestWideLabels_Concurrent(t *testing.T) {
 	if testfw.Layer() >= testfw.Soak {
 		txs = 2000
 	}
-	var n answers4060
+	var n atomic.Int64
 	var commits, conflicts atomic.Int64
 	var writers, readers sync.WaitGroup
 	done := make(chan struct{})
@@ -413,14 +396,15 @@ func TestWideLabels_Concurrent(t *testing.T) {
 	if err := s.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if commits.Load() == 0 || n.declined.Load() == 0 || n.exact.Load() == 0 {
-		t.Errorf("%d commits, %d exact answers, %d declined: a case is missing", commits.Load(), n.exact.Load(), n.declined.Load())
+	if commits.Load() == 0 || n.Load() == 0 {
+		t.Errorf("%d commits, %d labels of wide nodes: a case is missing", commits.Load(), n.Load())
 	}
-	t.Logf("%d commits, %d conflicts, %d exact answers, %d declined", commits.Load(), conflicts.Load(), n.exact.Load(), n.declined.Load())
+	t.Logf("%d commits, %d conflicts, %d labels of wide nodes", commits.Load(), conflicts.Load(), n.Load())
 }
 
 // TestWideLabels_CrossingAgainstCreate: one transaction takes a node over the limit, or back,
-// while another connects the node. Exactly one of them commits, whatever the order, and the
+// while another gives the node its first relationship of a type, which the node's own record
+// holds. Exactly one of them commits, whatever the order, and the
 // counters equal a scan before and after.
 func TestWideLabels_CrossingAgainstCreate(t *testing.T) {
 	testfw.Begin(t)
@@ -453,7 +437,7 @@ func TestWideLabels_CrossingAgainstCreate(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
-					var n answers4060
+					var n atomic.Int64
 					txs := [3]*paged.Tx[int, int64]{}
 					for i := range txs {
 						var err error

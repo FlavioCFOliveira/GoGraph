@@ -6,7 +6,10 @@ import (
 	"math"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
 )
+
+func init() { readseam.Register(readseam.PropFind, findProp) }
 
 // Prop is one property of a record: a property-key token id and its value.
 //
@@ -197,15 +200,15 @@ func (it *PropIter) Next() bool {
 	if it.err != nil || it.off >= len(it.block) {
 		return false
 	}
-	e, n, err := parseEntry(it.block[it.off:])
-	if err == nil && it.off > 0 && e.Key <= it.cur.Key {
+	prev := it.cur.Key
+	n, err := parseEntry(it.block[it.off:], &it.cur)
+	if err == nil && it.off > 0 && it.cur.Key <= prev {
 		err = corrupt("property keys out of order")
 	}
 	if err != nil {
 		it.err = err
 		return false
 	}
-	it.cur = e
 	it.off += n
 	return true
 }
@@ -216,58 +219,169 @@ func (it *PropIter) Entry() PropEntry { return it.cur }
 // Err returns the error that stopped the iteration, or nil at a clean end.
 func (it *PropIter) Err() error { return it.err }
 
-// parseEntry parses one entry at the head of b and returns it with its length.
-func parseEntry(b []byte) (PropEntry, int, error) {
-	key, off := binary.Uvarint(b)
+// parseEntry parses the entry at the head of b into e and returns its length. After an error e
+// holds nothing of use. It fills the memory of its caller: an entry is written field by field, and
+// a copy of it in wide words right after that waits until each field has left the store buffer.
+func parseEntry(b []byte, e *PropEntry) (int, error) {
+	key, off := uvarint(b)
 	if off <= 0 || key > math.MaxUint32 {
-		return PropEntry{}, 0, corrupt("malformed property key")
+		return 0, corrupt("malformed property key")
 	}
 	if off >= len(b) {
-		return PropEntry{}, 0, corrupt("property entry without a value")
+		return 0, corrupt("property entry without a value")
 	}
-	e := PropEntry{Key: uint32(key)}
 	kb := b[off]
 	off++
-	e.Kind = Kind(kb &^ outOfLine)
+	e.Key, e.Kind = uint32(key), Kind(kb&^outOfLine)
 	if !e.Kind.Valid() {
-		return PropEntry{}, 0, corrupt("unknown value kind")
+		return 0, corrupt("unknown value kind")
 	}
 	if kb&outOfLine != 0 {
 		ref, err := DecodeChainRef(b[off:])
 		if err != nil {
-			return PropEntry{}, 0, err
+			return 0, err
 		}
 		// Only a value whose VE1 encoding (kind byte + value bytes) exceeds
 		// BigValueBytes is stored out of line.
 		if ref.Total < BigValueBytes {
-			return PropEntry{}, 0, corrupt("out-of-line value below the big-value threshold")
+			return 0, corrupt("out-of-line value below the big-value threshold")
 		}
-		e.Chain, e.OutOfLine = ref, true
-		return e, off + ChainRefBytes, nil
+		e.Data, e.Chain, e.OutOfLine = nil, ref, true
+		return off + ChainRefBytes, nil
 	}
 	n, err := valueLen(e.Kind, b[off:])
 	if err != nil {
-		return PropEntry{}, 0, err
+		return 0, err
 	}
 	end := off + n
-	e.Data = b[off:end:end]
-	return e, end, nil
+	e.Data, e.Chain, e.OutOfLine = b[off:end:end], ChainRef{}, false
+	return end, nil
+}
+
+// uvarint is [binary.Uvarint] with a short way for one byte, the length of most keys.
+func uvarint(b []byte) (uint64, int) {
+	if len(b) > 0 && b[0] < 0x80 {
+		return uint64(b[0]), 1
+	}
+	return binary.Uvarint(b)
+}
+
+// skipValue returns the length of the value that starts at the kind byte b[0]
+// and is passed over. It reads what gives the length and checks that the value
+// ends within b; it decodes nothing else.
+func skipValue(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, corrupt("property entry without a value")
+	}
+	n := 1
+	if b[0]&outOfLine != 0 {
+		n += ChainRefBytes
+		if n > len(b) {
+			return 0, corrupt("chain reference beyond the property block")
+		}
+		return n, nil
+	}
+	switch Kind(b[0]) {
+	case KindString, KindBytes, KindTemporal, KindPoint:
+		_, l, err := lengthPrefixed(b[1:])
+		return n + l, err
+	case KindInt64, KindTime:
+		_, l := binary.Uvarint(b[1:]) // a varint has the length of a uvarint
+		if l <= 0 {
+			return 0, corrupt("malformed integer")
+		}
+		return n + l, nil
+	case KindFloat64:
+		n += 8
+	case KindBool:
+		n++
+	case KindList:
+		return skipList(b)
+	default:
+		return 0, corrupt("unknown value kind")
+	}
+	if n > len(b) {
+		return 0, corrupt("property value beyond its block")
+	}
+	return n, nil
+}
+
+// skipList is [skipValue] for the list at b: it reads the count and the length
+// of each element.
+func skipList(b []byte) (int, error) {
+	count, l := binary.Uvarint(b[1:])
+	if l <= 0 {
+		return 0, corrupt("malformed list count")
+	}
+	n := 1 + l
+	if count > uint64(len(b[n:]))/minListElemBytes {
+		return 0, corrupt("list count overruns its buffer")
+	}
+	for range count {
+		if n >= len(b) {
+			return 0, corrupt("list element overruns its buffer")
+		}
+		_, l, err := lengthPrefixed(b[n+1:])
+		if err != nil {
+			return 0, err
+		}
+		n += 1 + l
+	}
+	return n, nil
 }
 
 // FindProp returns the entry of key in block. Entries are sorted, so the scan
 // stops at the first larger key. It allocates nothing.
+//
+// Only the entry of key is decoded. Of the entries before it FindProp reads the
+// key, whose order it checks, and the length, which must stay within the block:
+// a malformed one is an error wrapping [ErrCorrupt]. Damage inside a value it
+// passes over is not seen here, but by a read of that property, by [PropIter]
+// and by the store check.
 func FindProp(block []byte, key uint32) (PropEntry, bool, error) {
-	it := NewPropIter(block)
-	for it.Next() {
-		e := it.Entry()
-		if e.Key == key {
-			return e, true, nil
-		}
-		if e.Key > key {
-			return PropEntry{}, false, nil
-		}
+	var at readseam.PropPlace
+	var e PropEntry
+	found, err := findProp(block, &at, key, &e)
+	if !found {
+		return PropEntry{}, false, err
 	}
-	return PropEntry{}, false, it.Err()
+	return e, true, nil
+}
+
+// findProp is [FindProp] into e, which it changes only when it reports true or an error. It
+// begins at the place at, where an earlier search of the same block stopped, when key does not lie
+// before it, and leaves at where it stopped itself. So searches in the order of the keys read the
+// block once together, and every answer, damage included, is that of a search from the start.
+func findProp(block []byte, at *readseam.PropPlace, key uint32, e *PropEntry) (bool, error) {
+	off := 0
+	if key >= at.Key {
+		off = int(at.Off)
+	}
+	from, prev := off, uint64(0)
+	for off < len(block) {
+		k, n := uvarint(block[off:])
+		switch {
+		case n <= 0 || k > math.MaxUint32:
+			return false, corrupt("malformed property key")
+		case off > from && k <= prev:
+			return false, corrupt("property keys out of order")
+		case k >= uint64(key):
+			if off <= math.MaxUint32 {
+				at.Off, at.Key = uint32(off), uint32(k)
+			}
+			if k > uint64(key) {
+				return false, nil
+			}
+			_, err := parseEntry(block[off:], e)
+			return err == nil, err
+		}
+		l, err := skipValue(block[off+n:])
+		if err != nil {
+			return false, err
+		}
+		off, prev = off+n+l, k
+	}
+	return false, nil
 }
 
 // DecodeProps decodes every property of block and appends it to dst, in key

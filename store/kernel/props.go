@@ -2,10 +2,13 @@ package kernel
 
 import (
 	"context"
+	"encoding/binary"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -15,8 +18,8 @@ import (
 // [RelCursor] or [RelTraversalCursor] (their Properties methods), or directly
 // with [PropertyCursor.InitNode] and [PropertyCursor.InitRel].
 //
-// The cursor holds its own copy of the property block, so it stays valid
-// after the cursor it was positioned from moves. Inline values are read
+// The cursor holds its own copy of the property block, or the version it read
+// itself, so it stays valid after the cursor it was positioned from moves. Inline values are read
 // without allocating ([PropertyCursor.Int64], [PropertyCursor.Text], …);
 // [PropertyCursor.Value] builds the value, reading an out-of-line one from
 // its overflow chain.
@@ -40,11 +43,23 @@ type propertyCursor struct {
 	ctx   context.Context
 	snap  mvcc.Snapshot // the version was read at it; an out-of-line value is read under it too
 	vb    record.VisBuffer
-	block []byte
+	own   []byte // the cursor's copy of a block
+	block []byte // the block: own, or the version InitNode or InitRel read into vb
 	it    record.PropIter
 	ent   record.PropEntry
 	err   error
 	owner uint64
+	at    readseam.PropPlace // where Find stopped in block
+	// labels are those of the node InitNode read, in vb; hasLabels is that there are any
+	// to ask for. chain holds a chained list once it was read (chainRead).
+	labels    record.NodeLabels
+	chain     []byte
+	hasLabels bool
+	chainRead bool
+	// copied are the labels in the place of labels, when the cursor took the version from
+	// another reader (adopt) and isCopy is set.
+	copied []uint32
+	isCopy bool
 
 	ready      bool // a block is loaded
 	positioned bool // ent is an entry of the block
@@ -58,8 +73,10 @@ func (c *propertyCursor) reset(ctx context.Context, s mvcc.Snapshot) {
 	}
 	c.ctx, c.snap, c.err = ctx, s, nil
 	c.ready, c.positioned = false, false
+	c.labels, c.hasLabels, c.chainRead, c.isCopy = record.NodeLabels{}, false, false, false
 	c.ent = record.PropEntry{}
 	c.it = record.NewPropIter(nil)
+	c.at = readseam.PropPlace{}
 }
 
 // restart is reset for a call that reads at s ([nodeCursor.restart]).
@@ -80,37 +97,50 @@ func (c *propertyCursor) load(owner uint64) {
 	c.it = record.NewPropIter(c.block)
 }
 
+// keep makes block, not in a chain, the cursor's block. It is copied unless it is
+// held in c.vb, which nothing changes before the next positioning. A build with
+// invariants copies it always, because reset overwrites what the cursor lent, and
+// c.vb may remember a version for the next read.
+func (c *propertyCursor) keep(block []byte, held bool) {
+	if held && !invariantsEnabled {
+		c.block = block
+		return
+	}
+	c.own = append(c.own[:0], block...)
+	c.block = c.own
+}
+
 // fromNode positions the cursor on the property block of body, the body of the
-// version of node id that s sees.
-func (c *propertyCursor) fromNode(ctx context.Context, s mvcc.Snapshot, id uint64, body *record.NodeBody) error {
+// version of node id that s sees; held reports that body is in c.vb.
+func (c *propertyCursor) fromNode(ctx context.Context, s mvcc.Snapshot, id uint64, body *record.NodeBody, held bool) error {
 	if err := c.restart(ctx, s); err != nil {
 		return err
 	}
 	if ref, chained := body.PropsChain(); chained {
-		b, err := c.k.chains.ReadChain(ctx, ref, id, c.block[:0])
-		c.block = b
+		b, err := c.k.chains.ReadChain(ctx, ref, id, c.own[:0])
+		c.own, c.block = b, b
 		if err != nil {
 			c.err = err
 			return err
 		}
 	} else {
-		c.block = append(c.block[:0], body.PropBlock()...)
+		c.keep(body.PropBlock(), held)
 	}
 	c.load(id)
 	return nil
 }
 
 // fromRel positions the cursor on the property block of the relationship
-// version rec, which s sees.
-func (c *propertyCursor) fromRel(ctx context.Context, s mvcc.Snapshot, rec *record.RelRecord) error {
+// version rec, which s sees; held reports that rec is in c.vb.
+func (c *propertyCursor) fromRel(ctx context.Context, s mvcc.Snapshot, rec *record.RelRecord, held bool) error {
 	if err := c.restart(ctx, s); err != nil {
 		return err
 	}
 	if rec.PropsChain.Ptr.IsNull() {
-		c.block = append(c.block[:0], rec.Props...)
+		c.keep(rec.Props, held)
 	} else {
-		b, err := rec.PropBlock(ctx, c.k.chains, c.block[:0])
-		c.block = b
+		b, err := rec.PropBlock(ctx, c.k.chains, c.own[:0])
+		c.own, c.block = b, b
 		if err != nil {
 			c.err = err
 			return err
@@ -121,7 +151,8 @@ func (c *propertyCursor) fromRel(ctx context.Context, s mvcc.Snapshot, rec *reco
 }
 
 // InitNode positions the cursor on the properties of node id as snapshot s
-// sees it and reports whether the node exists at s.
+// sees it and reports whether the node exists at s. The relationships of the
+// node are neither read nor validated ([record.Visibility.NodeProps]).
 func (c *propertyCursor) InitNode(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
 	c.inv.live("PropertyCursor.InitNode")
 	if err := c.restart(ctx, s); err != nil {
@@ -130,20 +161,69 @@ func (c *propertyCursor) InitNode(ctx context.Context, s mvcc.Snapshot, id uint6
 	if _, _, ok := record.NodeLocation(id); !ok {
 		return false, nil
 	}
-	view, ok, err := c.k.vis.Node(ctx, id, s, &c.vb)
+	body, ok, err := c.k.vis.NodeProps(ctx, id, s, &c.vb)
 	if err != nil || !ok {
 		c.err = err
 		return false, err
 	}
-	body, err := view.Parse(c.k.entryBytes)
-	if err != nil {
-		c.err = err
+	if err := c.fromNode(ctx, s, id, body, true); err != nil {
 		return false, err
 	}
-	if err := c.fromNode(ctx, s, id, &body); err != nil {
-		return false, err
-	}
+	c.labels, c.hasLabels = body.Labels(), true
 	return true, nil
+}
+
+// Labels appends the labels of the node [PropertyCursor.InitNode] read to dst, in
+// ascending id order, and returns the extended slice: those of the version whose
+// properties the cursor holds. A chained list is read once for each position. It
+// fails with [ErrNoPosition] when the cursor was not positioned by InitNode on a
+// node that exists.
+func (c *propertyCursor) Labels(dst []uint32) ([]uint32, error) {
+	c.inv.live("PropertyCursor.Labels")
+	if !c.hasLabels {
+		return dst, ErrNoPosition
+	}
+	if c.isCopy {
+		return append(dst, c.copied...), nil
+	}
+	ref, chained := c.labels.Chain()
+	if !chained {
+		return c.labels.Append(dst), nil
+	}
+	if !c.chainRead {
+		if c.snap.Ended() {
+			return dst, graph.ErrViewClosed // nothing keeps the chain any more
+		}
+		b, err := c.k.labelChain(c.ctx, ref, c.owner, c.labels.Count(), c.chain[:0])
+		c.chain = b
+		if err != nil {
+			return dst, err
+		}
+		c.chainRead = true
+	}
+	for i := 0; i < len(c.chain); i += 4 {
+		dst = append(dst, binary.LittleEndian.Uint32(c.chain[i:]))
+	}
+	return dst, nil
+}
+
+// adopt is InitNode without a read: another cursor has just read the version of node id that s
+// sees, and v is what it found, with labels in the place of its own when they are not nil. The
+// cursor copies both.
+func (c *propertyCursor) adopt(ctx context.Context, s mvcc.Snapshot, id uint64, v *nodeseam.Version, labels []uint32) error {
+	c.inv.live("PropertyCursor.InitNode")
+	if err := c.restart(ctx, s); err != nil {
+		return err
+	}
+	c.keep(v.Props, false)
+	c.load(id)
+	if labels != nil {
+		c.copied = append(c.copied[:0], labels...)
+	} else {
+		c.copied = v.Labels.Append(c.copied[:0])
+	}
+	c.isCopy, c.hasLabels = true, true
+	return nil
 }
 
 // InitRel positions the cursor on the properties of relationship id as
@@ -161,7 +241,7 @@ func (c *propertyCursor) InitRel(ctx context.Context, s mvcc.Snapshot, id uint64
 		c.err = err
 		return false, err
 	}
-	if err := c.fromRel(ctx, s, rec); err != nil {
+	if err := c.fromRel(ctx, s, rec, true); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -190,6 +270,21 @@ func (c *propertyCursor) Next() bool {
 	return true
 }
 
+// Rewind makes Next begin again with the first property of the version the cursor holds,
+// which it does not read again. It does nothing for a cursor that holds none, or whose last
+// positioning or iteration failed: Err still reports that.
+func (c *propertyCursor) Rewind() {
+	c.inv.live("PropertyCursor.Rewind")
+	if !c.ready || c.err != nil {
+		return
+	}
+	c.it, c.ent, c.positioned = record.NewPropIter(c.block), record.PropEntry{}, false
+	c.inv.set(stateInitial)
+}
+
+// findProp is [record.FindProp] into the memory of a cursor, from where the last search stopped.
+var findProp = readseam.Func[func([]byte, *readseam.PropPlace, uint32, *record.PropEntry) (bool, error)](readseam.PropFind)
+
 // Find positions the cursor on the property of key and reports whether the
 // version holds it. It does not move the iteration of Next. It allocates
 // nothing.
@@ -204,16 +299,12 @@ func (c *propertyCursor) Find(key uint32) (bool, error) {
 		}
 		return false, ErrNoPosition
 	}
-	c.positioned = false
-	e, found, err := record.FindProp(c.block, key)
-	if err != nil {
-		return false, err
-	}
+	found, err := findProp(c.block, &c.at, key, &c.ent)
+	c.positioned = found
 	if found {
-		c.ent, c.positioned = e, true
 		c.inv.set(statePositioned)
 	}
-	return found, nil
+	return found, err
 }
 
 // Err returns the error that ended the last positioning or iteration, or
@@ -308,7 +399,7 @@ func (h *PropertyCursor) Close() {
 	c.reset(context.Background(), mvcc.Snapshot{})
 	c.inv.set(stateClosed) // reset re-armed Initial
 	c.ctx = nil
-	c.block = trimBuf(c.block, 1)
+	c.own, c.block, c.chain = trimBuf(c.own, 1), nil, trimBuf(c.chain, 1)
 	if !invariantsEnabled {
 		h.propertyCursor = closedPropertyCursor
 		c.k.propPool.Put(c)

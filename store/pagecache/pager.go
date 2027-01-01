@@ -143,7 +143,7 @@ type PagerConfig struct {
 //
 // Pager is safe for concurrent use by any number of goroutines. The hit path
 // of Fault is lock-free (a page-table lookup, two atomic loads, the CLOCK
-// touch and the striped hit counter) and does not check its context. Close
+// touch and the hit counter, hitcount.go) and does not check its context. Close
 // must not run concurrently with any other method.
 //
 // Cancellation: a fault checks ctx before it takes a frame to read a page and
@@ -178,7 +178,7 @@ type Pager struct {
 	closed atomic.Bool
 
 	stats pagerCounters
-	hits  stripedCounter
+	hits  *hitCounter
 }
 
 // wbFrame orders the write-backs of one frame (rmp #3729). Two write-backs of
@@ -238,6 +238,7 @@ func NewPager(cfg *PagerConfig) (*Pager, error) {
 		wal:    cfg.WAL,
 		seed:   pagefile.SeedOf(cfg.StoreID),
 		acct:   cfg.Acct,
+		hits:   new(hitCounter),
 	}
 	p.log, _ = cfg.WAL.(durableLog) // nil without the position
 	cfg.Frames.arena = cfg.Arena
@@ -675,7 +676,19 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 	// Bytes past the end of the file read as zero (§1.8); a page cut short by
 	// a torn extension is then caught by its checksum.
 	clear(dst[n:])
-	img := (*[pagefile.PageSize]byte)(dst)
+	if err := p.check(dst, k, page); err != nil {
+		return err
+	}
+	if raceBuild {
+		p.arena.StoreWords(f, 0, p.scratch.Words(slot))
+	}
+	return nil
+}
+
+// check verifies img, the PageSize bytes read from page of data file k (§4.3, §4.4, 3392 R8). A
+// failure fail-stops the Pager.
+func (p *Pager) check(b []byte, k pagefile.FileKind, page uint64) error {
+	img := (*[pagefile.PageSize]byte)(b)
 	empty, err := pagefile.VerifyCRC(img, page, k, p.seed)
 	if err != nil {
 		p.stats.checksumFailures.Add(1)
@@ -702,9 +715,6 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 		if p.log != nil && h.LSN > uint64(p.log.DurablePos()) { //nolint:gosec // G115: log positions are non-negative
 			return p.fail(&pagefile.CorruptError{File: k, Page: page, Reason: "page is newer than the end of the write-ahead log: the log has lost its last records"})
 		}
-	}
-	if raceBuild {
-		p.arena.StoreWords(f, 0, p.scratch.Words(slot))
 	}
 	return nil
 }

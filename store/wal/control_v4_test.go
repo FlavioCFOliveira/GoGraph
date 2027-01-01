@@ -16,8 +16,9 @@ func fullControl() Control {
 	return Control{
 		Version: ControlVersionPaged, StoreID: 0x1112131415161718, Lineage: 0x2122232425262728, CheckpointSeq: 9,
 		OldestRetainedPos: 100, PrevFramePosAtOR: 60, CheckpointRedoPos: 200, DurableFloor: 300, CreatedUnixNano: 400,
-		Flags: ControlPrefixTruncated,
-		Self:  FileIdentity{Valid: true, Inode: 5, BirthSec: -6, BirthNsec: 7, ModSec: 8, ModNsec: 9},
+		Incompat: featureNoPairCounts,
+		Flags:    ControlPrefixTruncated,
+		Self:     FileIdentity{Valid: true, Inode: 5, BirthSec: -6, BirthNsec: 7, ModSec: 8, ModNsec: 9},
 	}
 }
 
@@ -35,7 +36,7 @@ func TestControlV4Layout(t *testing.T) {
 	for _, f := range []struct {
 		off  int
 		want uint64
-	}{{8, c.StoreID}, {16, c.Lineage}, {24, 9}, {32, 0}, {56, 100}, {64, 60}, {72, 200}, {80, 300}, {88, 400}, {96, 5}, {104, ^uint64(5)}, {112, 8}} {
+	}{{8, c.StoreID}, {16, c.Lineage}, {24, 9}, {32, 1}, {56, 100}, {64, 60}, {72, 200}, {80, 300}, {88, 400}, {96, 5}, {104, ^uint64(5)}, {112, 8}} {
 		if got := le.Uint64(b[f.off:]); got != f.want {
 			t.Errorf("offset %d: %#x, want %#x", f.off, got, f.want)
 		}
@@ -84,7 +85,7 @@ func TestControlV4Refusals(t *testing.T) {
 			format("reserved byte", func(b []byte) { b[i] = 1 })
 		}
 	}
-	for bit := range 64 {
+	for bit := 1; bit < 64; bit++ { // bit 0 is known
 		format("unknown feature flag", func(b []byte) { b[32+bit/8] = 1 << (bit % 8) })
 	}
 	format("checksum algorithm 1", func(b []byte) { b[129] = 1 })

@@ -21,6 +21,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
@@ -130,7 +131,7 @@ func TestCheckpointerPanicIsContained(t *testing.T) {
 func TestWriteBackPanicIsContained(t *testing.T) {
 	b := &goroutineBackend{names: []string{"store.wal.SyncGroup.leader", "store.wal.SyncGroup.coalesced"}, frame: "(*Evictor).writeBack("}
 	installGoroutineBackend(t, b)
-	pg, markClosed := openPanicFamily(t, &paged.Options{PageCacheBytes: 8 << 20})
+	pg, markClosed := openPanicFamily(t, &paged.Options{PageCacheBytes: 8 << 20, WALFS: faultfs.OSWALFS{}}) // a log to force (rmp #4188)
 	ctx := context.Background()
 	b.armed.Store(true)
 	tx, err := pg.Begin(ctx)

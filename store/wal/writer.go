@@ -392,7 +392,8 @@ type Writer struct {
 	appendedPos int64
 	// insertPos mirrors appendedPos for lock-free readers ([Writer.InsertPos]):
 	// stored under mu after every change of appendedPos (under the reservation
-	// lock on a paged writer).
+	// lock on a paged writer). A paged writer that keeps no record adds to it
+	// without a lock ([pagedLog.dropFrame]).
 	insertPos atomic.Int64
 	// durableAt mirrors durablePos for lock-free readers ([Writer.DurablePos],
 	// the fast path of [Writer.EnsureDurable]): stored under mu after every
@@ -593,7 +594,11 @@ func openSegmented(ctx context.Context, walPath string, fsys walFS, dirFsync fun
 		w.closeFiles()
 		return nil, err
 	}
-	if opts.RenewControl && version == PagedVersion {
+	// Without the flag an earlier revision would still open the store and believe counters that
+	// this one lets go stale. The first open of a copy publishes the file with its
+	// end-of-recovery checkpoint, before any commit; until then it keeps its mark of a copy.
+	unmarked := w.ctl.Incompat&featureNoPairCounts == 0 && !opts.Copied
+	if version == PagedVersion && (opts.RenewControl || unmarked) {
 		c := w.ctl
 		if err := w.publishControl(&c, "wal.control.tmp-written-pre-rename", "wal.control.renamed-pre-dirfsync"); err != nil {
 			w.closeFiles()
@@ -725,6 +730,7 @@ func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 		return err
 	}
 	log.hint, log.hintBy = opts.DurableHint, opts.DurableHintBy
+	log.fromRedo = true
 	for range log.Frames() {
 	}
 	if err := contextErr(lfs); err != nil {
@@ -746,8 +752,9 @@ func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 		}
 	}
 	secured := false
+	torn := errors.Is(tailErr, ErrTornFrame)
 	if w.frameVersion == PagedVersion {
-		if secured, err = w.secureEnd(log, opts.Copied, errors.Is(tailErr, ErrTornFrame)); err != nil {
+		if secured, err = w.secureEnd(log, opts.Copied, torn || log.zeroTail); err != nil {
 			return err
 		}
 	}
@@ -793,7 +800,7 @@ func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 	if active < 0 && len(retained) > 0 {
 		active = 0
 	}
-	if errors.Is(tailErr, ErrTornFrame) && w.frameVersion == PagedVersion {
+	if (torn || log.zeroTail) && w.frameVersion == PagedVersion {
 		// The log ends in the segment where the scan stopped. The segments after it hold
 		// zeros at most, and are removed below.
 		active = log.stopSeg - list.start
@@ -826,7 +833,7 @@ func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 		return nil
 	}
 	act := retained[active]
-	if errors.Is(tailErr, ErrTornFrame) {
+	if torn {
 		// Discard the benign torn tail so new frames are never appended
 		// behind junk every reader stops at. The torn bytes were never part of
 		// an acknowledged commit, so discarding them loses nothing.
@@ -868,17 +875,24 @@ func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 		}
 		w.segs = append(w.segs, m)
 	}
-	if active+1 < len(retained) {
-		sf, err := w.fsys.OpenFile(retained[active+1].path, os.O_RDWR|os.O_APPEND)
-		if err != nil {
-			return fmt.Errorf("wal: open spare segment: %w", err)
-		}
-		if _, err := sf.Seek(0, io.SeekEnd); err != nil {
-			_ = sf.Close()
-			return fmt.Errorf("wal: probe spare segment: %w", err)
-		}
-		w.spare, w.spareNo, w.spareFound = sf, retained[active+1].no, true
+	return w.adoptSpare(retained[active+1:])
+}
+
+// adoptSpare opens the first of after, the segments that follow the active one, as the spare. It does
+// nothing when after is empty.
+func (w *Writer) adoptSpare(after []segEntry) error {
+	if len(after) == 0 {
+		return nil
 	}
+	sf, err := w.fsys.OpenFile(after[0].path, w.segmentFlags())
+	if err != nil {
+		return fmt.Errorf("wal: open spare segment: %w", err)
+	}
+	if _, err := sf.Seek(0, io.SeekEnd); err != nil {
+		_ = sf.Close()
+		return fmt.Errorf("wal: probe spare segment: %w", err)
+	}
+	w.spare, w.spareNo, w.spareFound = sf, after[0].no, true
 	return nil
 }
 
@@ -898,7 +912,7 @@ func (w *Writer) openActive(act *segEntry, synced bool) (WALFile, int64, error) 
 			return nil, 0, fmt.Errorf("wal: close segment %d: %w", act.no, err)
 		}
 	}
-	f, err := w.fsys.OpenFile(act.path, os.O_RDWR|os.O_APPEND)
+	f, err := w.fsys.OpenFile(act.path, w.segmentFlags())
 	if err != nil {
 		return nil, 0, fmt.Errorf("wal: open segment %d: %w", act.no, err)
 	}
@@ -1022,13 +1036,22 @@ type eofReader struct{}
 
 func (eofReader) Read([]byte) (int, error) { return 0, io.EOF }
 
+// segmentFlags returns the flags that a segment is opened with to append to it. A paged writer writes
+// at the position of the file, over the zeros that it has put there (fill.go).
+func (w *Writer) segmentFlags() int {
+	if w.frameVersion == PagedVersion {
+		return os.O_RDWR
+	}
+	return os.O_RDWR | os.O_APPEND
+}
+
 // createSegment creates segment no durably: exclusive create, header, fsync,
 // directory fsync. A crash part-way leaves a short or invalid trailing
 // segment, which readers ignore and the next open deletes. A failure removes the
 // file; when that fails too, the next call for no replaces it.
 func (w *Writer) createSegment(no uint64) (WALFile, error) {
 	p := SegmentPath(w.path, no)
-	const flags = os.O_RDWR | os.O_CREATE | os.O_EXCL | os.O_APPEND
+	flags := w.segmentFlags() | os.O_CREATE | os.O_EXCL
 	f, err := w.fsys.OpenFile(p, flags)
 	if errors.Is(err, os.ErrExist) {
 		// Left by a creation that failed before (rmp #3994).
@@ -1379,7 +1402,7 @@ var ErrNotPaged = errors.New("wal: v5 records need a writer opened with FrameVer
 
 // DiscardedTail returns the error of the benign torn final frame whose bytes
 // the open of a segmented writer truncated (it wraps [ErrTornFrame]), or nil
-// when the log ended cleanly. A reader opened after the writer finds a clean
+// when the log ended cleanly. Zeros after the last frame of a [PagedVersion] log are a clean end. A reader opened after the writer finds a clean
 // end, so recovery reports the discarded tail through this value. It is set
 // once by the open and safe for concurrent reads.
 func (w *Writer) DiscardedTail() error { return w.discardedTail }
@@ -1567,7 +1590,7 @@ func (w *Writer) SyncCtx(ctx context.Context) error {
 		return err
 	}
 	if p := w.pl; p != nil {
-		if err := p.syncTo(w.insertPos.Load()); err != nil {
+		if err := p.syncTo(w.insertPos.Load(), nil); err != nil {
 			metrics.IncCounter("store.wal.SyncCtx.errors", 1)
 			return err
 		}
@@ -1669,7 +1692,7 @@ func (w *Writer) SyncCtx(ctx context.Context) error {
 // reserved frame returns an error wrapping [ErrLSNBeyondLog].
 func (w *Writer) SyncGroup(target int64) error {
 	if p := w.pl; p != nil {
-		return p.syncTo(target)
+		return p.syncTo(target, nil)
 	}
 	defer metrics.Time("store.wal.SyncGroup").Stop()
 	if w.closed.Load() {
@@ -1702,7 +1725,7 @@ func (w *Writer) SyncBuffered() error {
 		return ErrWriterClosed
 	}
 	if p := w.pl; p != nil {
-		return p.syncTo(w.insertPos.Load())
+		return p.syncTo(w.insertPos.Load(), nil)
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1834,7 +1857,7 @@ func (w *Writer) Stats() Stats {
 // paged writer: one atomic load, [Writer.DurablePos]).
 func (w *Writer) DurableOffset() int64 {
 	if w.pl != nil {
-		return w.durableAt.Load()
+		return w.durableEnd()
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1892,7 +1915,7 @@ func (w *Writer) MarkCheckpoint(redoPos, floor int64) error {
 	}
 	var durable int64
 	if w.pl != nil {
-		durable = w.durableAt.Load()
+		durable = w.durableEnd()
 	} else {
 		w.mu.Lock()
 		durable = w.durablePos
@@ -1967,6 +1990,10 @@ func (w *Writer) markCheckpoint(redoPos, floor int64) error {
 	c.OldestRetainedPos = uint64(or) //nolint:gosec // G115: positions are non-negative
 	c.PrevFramePosAtOR = framePosToCtl(prev)
 	c.CheckpointRedoPos = uint64(redoPos) //nolint:gosec // G115: positions are non-negative
+	if w.pl != nil && w.pl.drop {
+		w.ctl = c // no open will read the file
+		return nil
+	}
 	if err := w.publishControl(&c, "checkpoint.control-tmp-pre-rename", "checkpoint.control-renamed-pre-dirfsync"); err != nil {
 		metrics.IncCounter("store.wal.MarkCheckpoint.errors", 1)
 		return err

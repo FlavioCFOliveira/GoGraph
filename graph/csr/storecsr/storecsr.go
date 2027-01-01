@@ -378,7 +378,7 @@ func (b *builder[W]) counted() (uint64, bool, error) {
 	counts := b.src.Kernel.Counts(b.src.Snapshot, nil)
 	var total uint64
 	for _, t := range slices.Compact(types) {
-		n, exact, err := counts.Relationships(b.ctx, count.AnyLabel, t, count.AnyLabel)
+		n, exact, err := counts.Relationships(b.ctx, t)
 		if err != nil {
 			return 0, false, b.fail(err)
 		}

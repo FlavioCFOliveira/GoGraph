@@ -502,7 +502,7 @@ func (s *UserKeyStore) finishPurge(ctx context.Context, sc *ukScratch, tx undo.P
 	for mi := range sc.maps {
 		m := &sc.maps[mi]
 		ops := &sc.ops[mi]
-		ops.Reset()
+		s.env.logger.ResetOps(ops)
 		s.env.logger.BeginChange(m.frame)
 		w := s.env.arena.Words(m.frame)
 		for _, cp := range sc.pages[m.first : m.first+m.n] {

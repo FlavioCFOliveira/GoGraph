@@ -234,7 +234,7 @@ func (op *MergeRelationship) WithParams(params map[string]expr.Value) (*MergeRel
 	if !isNilPropMap(op.relProps) {
 		parsed, err := propMapWithParams(op.relProps, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", propMapText(op.relProps), err)
+			return nil, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", propMapTextAsWritten(op.relProps, params), err)
 		}
 		op.relPropPreds = parsed
 		op.relPropPredsParsed = true

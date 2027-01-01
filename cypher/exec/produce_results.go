@@ -201,16 +201,12 @@ func Run(ctx context.Context, plan Operator, cols []string) *ResultSet {
 }
 
 // Next advances to the next result row. It returns true when a row is
-// available (accessible via [Record]), and false at end-of-stream or on error.
+// available (accessible via [Record]), and false at end-of-stream or on error. The plan
+// looks at the context for each row.
 func (rs *ResultSet) Next() bool {
 	if rs.closed || rs.err != nil {
 		return false
 	}
-	if err := rs.ctx.Err(); err != nil {
-		rs.err = err
-		return false
-	}
-
 	// Receive the row directly into the reused rs.curRow field rather than a
 	// fresh local: a local `var row Row` whose address is passed to the
 	// interface method rs.drive.Next escapes to the heap, costing one slice-header
@@ -225,6 +221,7 @@ func (rs *ResultSet) Next() bool {
 		return false
 	}
 	if !ok {
+		rs.err = rs.ctx.Err() // a failed read must not pass for the end of the rows
 		return false
 	}
 
@@ -309,5 +306,11 @@ func (rs *ResultSet) Close() error {
 		return nil
 	}
 	rs.closed = true
-	return rs.plan.Close()
+	// A caller may hold a closed ResultSet for long, and its last row; the plan may run again
+	// for another. So this one forgets the plan, and the plan forgets the row.
+	plan := rs.plan
+	rs.plan, rs.drive, rs.ctx = nil, nil, nil
+	err := plan.Close()
+	giveRowOf(plan)
+	return err
 }

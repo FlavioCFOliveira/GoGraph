@@ -117,6 +117,16 @@ func (r *nowAwareRegistry) bind(delegate expr.FunctionRegistry, t time.Time) exp
 	return r
 }
 
+// forget takes everything of the statement out of r, for an owner that keeps r for a later one
+// ([readTree.idle]): the call-site table holds values computed from the parameters.
+func (r *nowAwareRegistry) forget() {
+	r.delegate, r.foldsBuiltins = nil, false
+	if r.nSites.Load() != 0 {
+		r.sites.Clear()
+		r.nSites.Store(0)
+	}
+}
+
 // ResolveBuiltin implements the evaluator's capability to call a built-in function the
 // host replaces.
 func (r *nowAwareRegistry) ResolveBuiltin(name string) (expr.BuiltinFn, bool) {

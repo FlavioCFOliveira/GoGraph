@@ -30,17 +30,14 @@ import (
 
 // synthEstRows returns the row figure of the "est. rows" annotation on line, and
 // false when the line carries none. It reads both renderings — the logical
-// "(est. rows=3, exact)" and the physical "(est. rows=3 exact)".
+// "(est. rows=3, exact)" and the physical "(est. rows=3 exact)" — also of a figure that is no
+// exact one: "(est. rows~3, sample)" and "(est. rows=~3 sample)".
 func synthEstRows(line string) (string, bool) {
 	i := strings.Index(line, "est. rows")
 	if i < 0 {
 		return "", false
 	}
-	rest := line[i+len("est. rows"):]
-	if rest == "" {
-		return "", false
-	}
-	rest = rest[1:] // the '=' or '~' marker
+	rest := strings.TrimLeft(line[i+len("est. rows"):], "=~") // "=", "~" or "=~"
 	j := 0
 	for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
 		j++
@@ -187,7 +184,7 @@ func TestPlanEstimateSynthesised_ColumnarExpandChain(t *testing.T) {
 	t.Cleanup(func() { _ = e.Close() })
 	const q = `MATCH (a:A)-[:L]->(b) WHERE b.v = 0 RETURN b.k`
 	if got := synthAgree(t, e, q, "columnarPagedExpand", "Expand"); got != "3" {
-		t.Errorf("the columnar expand's estimate is %s, want the exact degree count 3", got)
+		t.Errorf("the columnar expand's estimate is %s, want the degree count 3", got)
 	}
 }
 

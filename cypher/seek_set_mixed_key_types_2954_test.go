@@ -3,15 +3,17 @@ package cypher_test
 // seek_set_mixed_key_types_2954_test.go — regression gate for rmp #2954.
 //
 // The key-set seek (seek_set_plan.go) replaces the Selection that carries a
-// disjunction of equalities on one property, so its answer is the answer. It
-// probed the string hash index for every string key and SKIPPED every other
-// key, on the premise that a key the index cannot hold matches nothing. That
+// disjunction of equalities on one property, so its answer is the answer. Over the
+// in-memory index of that time it probed the string hash index for every string
+// key and SKIPPED every other key, on the premise that a key the index cannot hold matches nothing. That
 // premise is false: a string hash index holds only the string-valued nodes, so
 // a node whose property is the integer 5 is simply absent from it while
 // `n.s = 5` is TRUE for it. Measured at 25999b58, `n.s = 5 OR n.s = 'v1'` lost
 // the nodes holding 5 and 5.0 (openCypher 9: 5 = 5.0 is true across the numeric
 // types), and `n.s = true OR n.s = 'v1'` lost the node holding true; the
 // UNWIND-correlated form, whose pushed hint the seek also serves, lost them too.
+// The paged index holds the values of every kind, so the seek now serves each of
+// these sets (rmp #4215), and must find those nodes.
 //
 // Each shape runs with a hash index and with a btree index, in memory and on
 // the WAL engine and the engine recovered from its log (with its indexes), and
@@ -31,19 +33,17 @@ import (
 
 const seed2954 = `UNWIND range(1, 100) AS i CREATE (:L {id: i, s: 'v' + toString(i)})`
 
-// mixed2954 holds the non-string values the string index cannot hold, and the
+// mixed2954 holds values that are no strings, and the
 // string '5', which must NOT equal the integer 5.
 const mixed2954 = `CREATE (:L {id: 201, s: 5}), (:L {id: 202, s: 5.0}), (:L {id: 203, s: true}), (:L {id: 204, s: '5'}), (:M {id: 301, s: 5})`
 
 type case2954 struct {
 	name, where string
 	want        []string
-	// seek marks the all-string control, where the key-set seek must still fire.
-	seek bool
 }
 
 var cases2954 = []case2954{
-	{name: "all strings (control)", where: `n.s = 'v1' OR n.s = 'v2'`, want: []string{"1", "2"}, seek: true},
+	{name: "all strings (control)", where: `n.s = 'v1' OR n.s = 'v2'`, want: []string{"1", "2"}},
 	{name: "integer and string", where: `n.s = 5 OR n.s = 'v1'`, want: []string{"1", "201", "202"}},
 	{name: "string and integer", where: `n.s = 'v1' OR n.s = 5`, want: []string{"1", "201", "202"}},
 	{name: "float and string", where: `n.s = 5.0 OR n.s = 'v1'`, want: []string{"1", "201", "202"}},
@@ -81,14 +81,12 @@ func check2954(t *testing.T, eng, ref *cypher.Engine, kind string) {
 		if scan := run2954(t, ref, q); !slices.Equal(scan, c.want) {
 			t.Errorf("%s: scan engine %q\n got %v\nwant %v", c.name, q, scan, c.want)
 		}
-		if c.seek && kind == "hash" {
-			plan, err := eng.ExplainLogical(q, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(plan, "NodeByIndexSeekSet") {
-				t.Errorf("%s: the key-set seek must still serve an all-string set:\n%s", c.name, plan)
-			}
+		plan, err := eng.ExplainLogical(q, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(plan, "NodeByIndexSeekSet") {
+			t.Errorf("%s: no key-set seek over a %s index:\n%s", c.name, kind, plan)
 		}
 	}
 	// The UNWIND-correlated form: the key set reaches the seek as a pushed hint.

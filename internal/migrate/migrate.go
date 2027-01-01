@@ -41,8 +41,8 @@ import (
 //  2. Stream ([CrashpointStream]): every snapshot component into the
 //     external sorts.
 //  3. Sort ([CrashpointSort]): the slots joined with their label cells.
-//  4. Identity ([CrashpointIdentity]): node ids assigned, relationship
-//     endpoints translated (inside the build's relationship stream).
+//  4. Identity ([CrashpointIdentity]): relationship endpoints translated to
+//     stream positions (inside the build's relationship stream).
 //  5. Build ([CrashpointBuild]): store/bulk Build into <dir>.migrating.
 //  6. Replay ([CrashpointReplay]): the staged store opened, the clock floor
 //     raised, the tail replayed ([ReplayTail]), the store counted, a checkpoint made durable,

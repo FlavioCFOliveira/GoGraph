@@ -25,6 +25,12 @@ func HasAutoParams(text string) bool { return strings.Contains(text, autoParamRe
 //     CONTAINS, unless the other operand is a COUNT subquery (the bounded-count
 //     peephole matches only an integer literal).
 //   - A3: an element of a list literal that is the right operand of IN.
+//   - A4: the whole right side of `<expression>.p = …` in SET, ON CREATE SET or ON
+//     MATCH SET.
+//
+// A1 holds in CREATE and MERGE too, but for a map with a value that is no property
+// however it is computed, such as `{a: 5, b: {c: 1}}`: the error of the statement
+// shows the text of the map.
 //
 // Everywhere else a literal can decide a compile-time error, its phase, a static
 // bound or a column name — the positions are enumerated, with their openCypher
@@ -64,18 +70,30 @@ func AutoParamsAdmitted(q ast.Query, text string) bool {
 			}
 		}
 	}
+	admitAssigned := func(items []*ast.SetItem) {
+		for _, item := range items {
+			if item == nil || item.Operator != "=" {
+				continue
+			}
+			if _, ok := item.Target.(*ast.Property); ok {
+				admit(item.Value)
+			}
+		}
+	}
+	refuse := func(e ast.Expression) {
+		for nd := range ast.Walk(e) {
+			if prm, ok := nd.(*ast.Parameter); ok && IsAutoParam(prm.Name) {
+				refused[prm] = true
+			}
+		}
+	}
 	refuseUnaliased := func(p *ast.Projection) {
 		if p == nil {
 			return
 		}
 		for _, item := range p.Items {
-			if item == nil || item.Alias != nil {
-				continue
-			}
-			for nd := range ast.Walk(item.Expr) {
-				if prm, ok := nd.(*ast.Parameter); ok && IsAutoParam(prm.Name) {
-					refused[prm] = true
-				}
+			if item != nil && item.Alias == nil {
+				refuse(item.Expr)
 			}
 		}
 	}
@@ -107,6 +125,16 @@ func AutoParamsAdmitted(q ast.Query, text string) bool {
 					}
 				}
 			}
+		case *ast.Set:
+			admitAssigned(v.Items)
+		case *ast.Merge:
+			admitAssigned(v.OnCreate)
+			admitAssigned(v.OnMatch)
+			refuseUnstorable(refuse, v.Pattern)
+		case *ast.Create:
+			if v.Pattern != nil {
+				refuseUnstorable(refuse, v.Pattern.Paths...)
+			}
 		case *ast.Return:
 			refuseUnaliased(v.Projection)
 		case *ast.With:
@@ -128,4 +156,46 @@ func AutoParamsAdmitted(q ast.Query, text string) bool {
 		}
 	}
 	return true
+}
+
+// hasUnstorableValue reports whether props is a map literal with a value written as a map,
+// or as a list with a map, a list or a null in it: no property, whatever the statement
+// reads.
+func hasUnstorableValue(props ast.Expression) bool {
+	m, ok := props.(*ast.MapLiteral)
+	if !ok || m == nil {
+		return false
+	}
+	for _, v := range m.Values {
+		switch v := v.(type) {
+		case *ast.MapLiteral:
+			return true
+		case *ast.ListLiteral:
+			for _, el := range v.Elements {
+				switch el.(type) {
+				case *ast.MapLiteral, *ast.ListLiteral, *ast.NullLiteral:
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// refuseUnstorable calls refuse on each property map of paths with a value that
+// is no property however it is computed.
+func refuseUnstorable(refuse func(ast.Expression), paths ...*ast.PathPattern) {
+	for _, path := range paths {
+		if path == nil {
+			continue
+		}
+		for el := path.Head; el != nil; el = el.Next {
+			if el.Node != nil && hasUnstorableValue(el.Node.Properties) {
+				refuse(el.Node.Properties)
+			}
+			if el.Relationship != nil && hasUnstorableValue(el.Relationship.Properties) {
+				refuse(el.Relationship.Properties)
+			}
+		}
+	}
 }

@@ -190,7 +190,7 @@ func TestPanicAtFirstWriteFreesItsEntry(t *testing.T) {
 	testfw.Begin(t)
 	ctx := t.Context()
 	p := &panicOnce{}
-	installPanicBackend(t, panicBackend{p: p, frame: ").ensureWriter(", names: []string{"undo.pages.allocated"}})
+	installPanicBackend(t, panicBackend{p: p, frame: ").ReserveHolding(", names: []string{"undo.pages.allocated"}})
 	g := open3973(t, nil)
 	before := begun3973(g)
 	tx, err := g.Begin(ctx)

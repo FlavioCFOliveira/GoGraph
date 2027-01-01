@@ -15,13 +15,13 @@ package mvcc
 //
 // The slots are split into 16 pages of 64, one per occupancy word. Pages 0 and
 // 1 are inline in the Horizon; every other page is allocated by the first
-// claim in its word. [Horizon.claim] rotates over the first `span` words only.
-// The span starts at the two inline words and doubles, up to all 16, whenever
-// a claim observes contention — its compare-and-swap on an occupancy word lost
-// to another reader's — or finds every word in the span full. A graph read by
-// one goroutine at a time therefore allocates no page; a graph under
-// concurrent readers widens within a few contended claims to the full spread
-// the fixed array had. Readers past [HorizonCapacity] go to horizon_overflow.go.
+// claim in its word. A reader looks in the inline words first ([Horizon.register]), and
+// keeps the slot it finds there for its next snapshot (horizon_idle.go), so readers seldom meet
+// on an occupancy word. Only when both are full does [Horizon.claim] rotate over the first
+// `span` words. The span starts at the two inline words and doubles, up to all 16, whenever
+// a claim finds every word in the span full, or observes contention: its compare-and-swap
+// on an occupancy word lost to another reader's. A graph with at most 128 snapshots open at once
+// therefore allocates no page. Readers past [HorizonCapacity] go to horizon_overflow.go.
 //
 // # Why two inline words and not one
 //
@@ -35,7 +35,7 @@ package mvcc
 //
 // # What does not change
 //
-// Exclusivity, the occupancy summary, the scan's cost and every ordering
+// Exclusivity, the occupancy summary and every ordering
 // argument in horizon.go hold as before. The one new ordering is that a page is
 // published before any bit in its word can be set, so a reader of a set bit
 // always finds the slot's page: both are sequentially consistent atomics, and
@@ -73,17 +73,21 @@ func (h *Horizon) pageIfPresent(w int) *horizonPage {
 
 // slotAt returns slot's state. The caller holds the slot, or read its
 // occupancy bit as set, so its page exists.
-func (h *Horizon) slotAt(slot int) *horizonSlot {
-	if slot >= horizonSlots {
-		return h.overflowSlot(slot)
-	}
-	return &h.pageIfPresent(slot >> 6)[slot&63]
-}
+func (h *Horizon) slotAt(slot int) *horizonSlot { return h.slotIfPresent(slot) }
 
 // slotIfPresent is [Horizon.slotAt] for a slot number the caller does not
 // hold: it returns nil when the slot's page was never allocated, which means
-// the slot was never claimed and so reads as free.
+// the slot was never claimed and so reads as free. A slot of the inline pages takes no load, and
+// this much is inlined into the tests that every read makes.
 func (h *Horizon) slotIfPresent(slot int) *horizonSlot {
+	if slot < idleSlots {
+		return &h.inline[slot>>6][slot&63]
+	}
+	return h.pagedSlot(slot)
+}
+
+// pagedSlot is [Horizon.slotIfPresent] for a slot at or past idleSlots.
+func (h *Horizon) pagedSlot(slot int) *horizonSlot {
 	if slot >= horizonSlots {
 		return h.overflowSlot(slot)
 	}

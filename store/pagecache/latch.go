@@ -9,11 +9,17 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
 // frameMetaBytes is the RAM metadata of one frame: state word, binding word and
-// recLSN, 8 bytes each (docs/storage-format-v1.md §16).
-const frameMetaBytes = 24
+// recLSN, 8 bytes each (docs/storage-format-v1.md §16), and the frame's check
+// marks ([FrameTable.MarkChecked]).
+const frameMetaBytes = 24 + checkMarks*8
+
+// checkMarks is the number of check marks of one frame, one for each quarter of
+// the page (rmp #4175).
+const checkMarks = 4
 
 // spinAttempts bounds the CAS attempts a latch acquirer makes before it parks
 // (3390 C4: bounded spin, then park). After the first attempt each retry yields
@@ -51,6 +57,7 @@ type FrameTable struct {
 	state   []atomic.Uint64 // §16 state word per frame
 	binding []atomic.Uint64 // §16 binding word per frame; written under X only
 	recLSN  []atomic.Uint64 // §16 recLSN per frame; valid iff DIRTY
+	checked []atomic.Uint64 // checkMarks per frame: the word checked << versionBits+1 | its Version
 
 	waits waitTable
 
@@ -58,8 +65,11 @@ type FrameTable struct {
 	bytes int64 // reserved through acct
 }
 
+// FrameTableBytes returns the memory that [NewFrameTable] reserves for numFrames frames.
+func FrameTableBytes(numFrames uint32) int64 { return int64(numFrames)*frameMetaBytes + waitTableBytes }
+
 // NewFrameTable returns the metadata for numFrames frames, every frame FREE,
-// clean and unbound. Its RAM (24 bytes per frame plus the fixed wait table) is
+// clean and unbound. Its RAM (56 bytes per frame plus the fixed wait table) is
 // reserved through acct before it is allocated; a refusal returns the budget's
 // error (wrapping memtrack.ErrPoolExhausted) and allocates nothing. A nil acct
 // leaves the metadata unaccounted.
@@ -67,7 +77,7 @@ func NewFrameTable(numFrames uint32, acct *memtrack.Account) (*FrameTable, error
 	if numFrames == 0 || numFrames == math.MaxUint32 {
 		return nil, fmt.Errorf("%w: frame count %d", ErrInvalidConfig, numFrames)
 	}
-	need := int64(numFrames)*frameMetaBytes + waitTableBytes
+	need := FrameTableBytes(numFrames)
 	if acct != nil {
 		if err := acct.Reserve(need); err != nil {
 			return nil, fmt.Errorf("pagecache: frame metadata for %d frames: %w", numFrames, err)
@@ -77,6 +87,7 @@ func NewFrameTable(numFrames uint32, acct *memtrack.Account) (*FrameTable, error
 		state:   make([]atomic.Uint64, numFrames),
 		binding: make([]atomic.Uint64, numFrames),
 		recLSN:  make([]atomic.Uint64, numFrames),
+		checked: make([]atomic.Uint64, int(numFrames)*checkMarks),
 		acct:    acct,
 		bytes:   need,
 	}
@@ -154,6 +165,42 @@ func (t *FrameTable) OptimisticBegin(f uint32, b Binding) (Version, bool) {
 func (t *FrameTable) Validate(f uint32, v Version) bool {
 	return t.state[f].Load()&validateMask == uint64(v)
 }
+
+// Checked reports whether [FrameTable.MarkChecked] recorded, for version v of
+// frame f, the check of what starts at word word of its page.
+func (t *FrameTable) Checked(f uint32, v Version, word int) bool {
+	return t.checked[checkMark(f, word)].Load() == checkedAt(v, word)
+}
+
+// MarkChecked records that a reader has found right what starts at word word of
+// the page, in version v of frame f, the version its section validated
+// ([FrameTable.Validate]). What is checked must follow from the bytes of the
+// page alone.
+//
+// No writer has to clear a mark. The mark holds the version it was made for, and
+// whatever changes the bytes or the page of a frame holds the exclusive latch,
+// whose release makes a new version, so the mark no longer answers for the
+// frame. For the same reason a reader that is late with its mark does no harm.
+//
+// A mark is taken by the first reader that comes after a change; another check
+// in the same quarter of the page is then not recorded, so that readers of one
+// version write it once and do not take the cache line from each other.
+func (t *FrameTable) MarkChecked(f uint32, v Version, word int) {
+	m := &t.checked[checkMark(f, word)]
+	if old := m.Load(); old != 0 && Version(old&validateMask) == v || !t.Validate(f, v) {
+		return
+	}
+	m.Store(checkedAt(v, word))
+}
+
+// checkMark returns the index of the mark for word word of frame f's page.
+func checkMark(f uint32, word int) int {
+	return int(f)*checkMarks + word/(pagefile.PageSize/8/checkMarks)
+}
+
+// checkedAt returns the mark of word word, above 0, in version v. Bit 40 of a
+// validated version, the exclusive latch, is zero, and word needs 11 bits.
+func checkedAt(v Version, word int) uint64 { return uint64(word)<<(versionBits+1) | uint64(v) } //nolint:gosec // G115: 0 < word < PageSize/8
 
 // WaitUnlocked parks until frame f is not exclusively latched, honouring ctx.
 // It is the fallback of an optimistic reader that failed its bounded retries

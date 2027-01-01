@@ -106,8 +106,11 @@ func (op *relIndexScan) next(out *Row) (bool, error) {
 	if op.useFallback {
 		return op.cfg.Fallback.Next(out)
 	}
-	for op.pos < len(op.hits) {
-		if op.pos&0xFFF == 0 {
+	if err := op.ctx.Err(); err != nil {
+		return false, err
+	}
+	for refused := 1; op.pos < len(op.hits); refused++ {
+		if refused&0xFFF == 0 {
 			if err := op.ctx.Err(); err != nil {
 				return false, err
 			}

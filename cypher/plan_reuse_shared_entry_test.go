@@ -5,8 +5,8 @@ package cypher
 // # What is under test, and what is NOT
 //
 // #2693 asked whether the physical operator tree could be reused across
-// executions of one cached plan. It CANNOT, and the reason is recorded on
-// [readBuildScaffold]: the tree binds this execution's [lpg.ReadView] (whose
+// executions of one cached plan. For most statements it is not (those of rmp
+// #4194 are in read_tree.go): the tree binds this execution's [lpg.ReadView] (whose
 // snapshot the reclamation horizon releases at EndRead), this execution's
 // parameters (captured inside the compiled projection and filter closures) and
 // this statement's frozen now(). What #2693 delivered instead is three
@@ -20,7 +20,7 @@ package cypher
 //     object, and its [readEvaluators], built on first use.
 //
 // So the risk this file has to close is not "does a reused tree leak state"
-// (nothing is reused) but "does making these objects cheaper leak state between
+// (read_tree_4194_test.go does that) but "does making these objects cheaper leak state between
 // concurrent executions of one cached plan". Three ways it could:
 //
 //  1. the entry memo could be WRONG, and a write query would then execute through

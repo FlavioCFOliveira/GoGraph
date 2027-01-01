@@ -248,7 +248,7 @@ type CountsStats struct {
 
 // Counts is the durable count store of the paged engine (task 3442, decisions
 // D24, 3394 c4296/c4297, docs/storage-format-v1.md §12.7, §15.3, §15.7,
-// §15.9): node, node-by-label, E, D, T, WIDE and dense DEGREE counters, each stored
+// §15.9): node, node-by-label, E, WIDE and dense DEGREE counters, each stored
 // in the COUNTS B+tree as (count, lastChangeTS).
 //
 // # Protocol
@@ -263,9 +263,9 @@ type CountsStats struct {
 //   - [Counts.Count] answers a counter at a snapshot exactly or declines:
 //     count(s) = disk base + Σ RAM deltas with commit ts <= s, plus the
 //     reader's own deltas. It declines only when the log was trimmed above s
-//     (a snapshot older than the counter's exact floor), or for a D or T
-//     counter of a label that a wide node carries (§12.7), and the caller then
-//     takes the exact path (scan with visibility) (D24, §15.9).
+//     (a snapshot older than the counter's exact floor), and the caller then
+//     takes the exact path (scan with visibility) (D24, §15.9). It declines
+//     for every retired counter ([Key.Retired]).
 //   - The checkpoint calls [Counts.Fold] after its barrier (§15.3 step 3):
 //     every counter with unfolded deltas gets its entry rewritten in one SYS
 //     COUNT_FOLD record, lastChangeTS being the largest commit ts folded into
@@ -308,9 +308,6 @@ type Counts struct {
 	maint    sync.Mutex
 	rec      btree.RecordLogger
 	cellsBuf []*cell
-
-	// wide is what is known of the WIDE counters ([Counts.narrowAt]).
-	wide atomic.Uint32
 
 	cells       atomic.Int64
 	debt        atomic.Int64
@@ -564,9 +561,6 @@ func (c *Counts) Abandon(td *TxDeltas) {
 // what it needs beyond it is reserved or, if refused, recorded as overdraft
 // (CountsStats.Overdraft) rather than lost.
 func (c *Counts) Apply(stream int, commitTS uint64, td *TxDeltas) {
-	if td.wide {
-		c.wide.Store(wideSome)
-	}
 	si := int(uint(stream) % countStripes)
 	var charged, freed int64
 	for i := range td.entries {
@@ -716,79 +710,14 @@ func (c *Counts) sumStripes(cl *cell, base int64, s uint64, hint int) (int64, bo
 // exactly at that snapshot — its RAM log was trimmed above snapshotTS — and
 // the caller must take the exact path (D24: counts are exact or nothing).
 // A registered snapshot declines only after a forced trim
-// (CountDeltaLogMaxEntries), or for a D or T counter of a label that a wide
-// node carries at the snapshot, own's changes included: such a counter leaves
-// the relationships of that node out (§12.7). Errors are page-cache and
+// (CountDeltaLogMaxEntries). A retired counter ([Key.Retired]) always declines:
+// what the tree holds of it is stale. Errors are page-cache and
 // corruption errors of the COUNTS tree and ctx's error.
 func (c *Counts) Count(ctx context.Context, k Key, snapshotTS uint64, own *TxDeltas) (int64, bool, error) {
-	var labels []uint64
-	switch k.Kind() {
-	case CounterDegreeSum:
-		labels = k[1:2]
-	case CounterTriple:
-		labels = k[1:3]
-	default:
-		return c.count(ctx, k, snapshotTS, own)
-	}
-	narrow, err := c.narrowAt(ctx, labels, snapshotTS, own)
-	if err != nil {
-		return 0, false, err
-	}
-	if !narrow {
+	if k.Retired() {
 		c.declines.Add(1)
 		return 0, false, nil
 	}
-	return c.count(ctx, k, snapshotTS, own)
-}
-
-// What [Counts.wide] knows. It only ever moves away from wideUnknown, and from
-// wideNone to wideSome.
-const (
-	wideUnknown uint32 = iota // nothing read or published since the store opened
-	wideNone                  // no commit up to now made a wide node
-	wideSome                  // there may be wide nodes: read the counters
-)
-
-// narrowAt reports that no wide node carries one of labels (label words of a
-// [Key]) at snapshotTS, own's changes included. It is false when that cannot be
-// told. In a store that never had a wide node it reads nothing but c.wide:
-// [Counts.Apply] sets it before the commit of a wide node becomes visible.
-func (c *Counts) narrowAt(ctx context.Context, labels []uint64, snapshotTS uint64, own *TxDeltas) (bool, error) {
-	if c.wide.Load() == wideUnknown {
-		// No delta of a WIDE counter was published or replayed, so the entry on
-		// disk is the whole history. An Apply that runs meanwhile wins the swap.
-		ds, err := c.readDisk(ctx, WideKey(AnyLabel))
-		if err != nil {
-			return false, err
-		}
-		state := wideNone
-		if ds.present {
-			state = wideSome
-		}
-		c.wide.CompareAndSwap(wideUnknown, state)
-	}
-	some := c.wide.Load() == wideSome
-	if !some && (own == nil || !own.wide) {
-		return true, nil
-	}
-	for _, l := range labels {
-		k := Key{keyW0(CounterWide, 0, 0), l, 0}
-		if !some {
-			if own.Get(k) != 0 {
-				return false, nil
-			}
-			continue
-		}
-		n, exact, err := c.count(ctx, k, snapshotTS, own)
-		if err != nil || !exact || n != 0 {
-			return false, err
-		}
-	}
-	return true, nil
-}
-
-// count is [Counts.Count] of a counter that is complete by itself.
-func (c *Counts) count(ctx context.Context, k Key, snapshotTS uint64, own *TxDeltas) (int64, bool, error) {
 	for {
 		cl, hint := c.lookupHint(k)
 		if cl == nil {
@@ -845,11 +774,8 @@ func (c *Counts) Replay(ctx context.Context, v wal.CommitView) error {
 		if !k.Valid() {
 			return corrupt("COMMIT %d carries an invalid counter key %x", ts, d.Key)
 		}
-		if d.Delta == 0 {
+		if d.Delta == 0 || k.Retired() { // retired: in the log of an earlier revision
 			continue
-		}
-		if k.Kind() == CounterWide {
-			c.wide.Store(wideSome)
 		}
 		if err := c.replayDelta(ctx, k, ts, d.Delta); err != nil {
 			return err

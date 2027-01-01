@@ -1003,6 +1003,14 @@ func (c *Chunk) BoxCell(j, row int) expr.Value {
 	return expr.Null
 }
 
+// boxCell is [Chunk.BoxCell] that takes the memory of an integer from boxes.
+func (c *Chunk) boxCell(j, row int, boxes *idBoxer) expr.Value {
+	if col := &c.cols[j]; col.store == stI64 && row < len(col.i64) && isValid(col, row) {
+		return boxes.box(col.i64[row])
+	}
+	return c.BoxCell(j, row)
+}
+
 // BoxRow boxes the whole logical row at index row into dst, one [expr.Value] per
 // column, and returns dst (reused when it has capacity, else freshly allocated).
 // It is the row-materialization primitive later phases use to emit a [Row] at the
@@ -1119,6 +1127,32 @@ func (c *Chunk) Reset() {
 		}
 		col.allValid = true
 		col.n = 0
+	}
+}
+
+// truncate drops the rows from n on, the last of which a failed fill may have left in a part
+// of the columns only. Nothing may be appended before the next Reset.
+func (c *Chunk) truncate(n int) {
+	for j := range c.cols {
+		col := &c.cols[j]
+		if col.n <= n {
+			continue
+		}
+		col.n = n
+		switch col.store {
+		case stI64:
+			col.i64 = col.i64[:n]
+		case stF64:
+			col.f64 = col.f64[:n]
+		case stStr:
+			clear(col.str[n:])
+			col.str = col.str[:n]
+		case stBool:
+			col.b = col.b[:n]
+		case stBoxed:
+			clear(col.boxed[n:])
+			col.boxed = col.boxed[:n]
+		}
 	}
 }
 

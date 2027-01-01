@@ -55,7 +55,7 @@ const (
 	// therefore be revoked. Bit 62: a slot value is a commit timestamp plus one,
 	// below [TxIDBase] and far below 2^62 for the life of any clock.
 	slotRevocable uint64 = 1 << 62
-	// slotRevoked marks a revoked slot. [Horizon.Oldest] skips it.
+	// slotRevoked marks a revoked slot. [Horizon.Oldest] skips it. Alone it is [slotIdle].
 	slotRevoked uint64 = 1 << 63
 	// slotFlags is both marks, cleared to decode the timestamp.
 	slotFlags = slotRevocable | slotRevoked
@@ -77,7 +77,7 @@ func (h *Horizon) MarkRevocable(slot int) {
 	s := &sl.ts
 	for {
 		v := s.Load()
-		if v <= holdEverything || v&slotRevocable != 0 {
+		if v <= holdEverything || v == slotIdle || v&slotRevocable != 0 {
 			return
 		}
 		// Only the owner writes an unmarked slot; the CAS loop is defensive
@@ -89,7 +89,7 @@ func (h *Horizon) MarkRevocable(slot int) {
 }
 
 // Revoked reports whether the reader in slot has been revoked. One atomic load. A
-// slot that was never handed out is never revoked.
+// slot that no reader has is never revoked.
 //
 // Safe for concurrent use.
 func (h *Horizon) Revoked(slot int) bool {
@@ -97,7 +97,11 @@ func (h *Horizon) Revoked(slot int) bool {
 		return false
 	}
 	sl := h.slotIfPresent(slot)
-	return sl != nil && sl.ts.Load()&slotRevoked != 0
+	if sl == nil {
+		return false
+	}
+	v := sl.ts.Load()
+	return v&slotRevoked != 0 && v != slotIdle
 }
 
 // SnapshotRevoked reports whether the reader s is bound to
@@ -211,7 +215,7 @@ func (sc *revokeScan) page(p *horizonPage, m uint64) bool {
 		if v == 0 || v == holdEverything {
 			return false
 		}
-		if v&slotRevoked != 0 {
+		if v&slotRevoked != 0 { // or idle
 			continue
 		}
 		ts := (v &^ slotFlags) - 1

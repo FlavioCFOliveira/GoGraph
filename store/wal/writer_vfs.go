@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/nolog"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
@@ -22,6 +23,10 @@ import (
 // exported for the snapshot seam. Production callers open WAL files via [Open]
 // and never reference this type directly; tests reach for
 // [OpenWith] / [OpenFS].
+//
+// A file that was opened without os.O_APPEND reads and writes at its position, which every Read, Write and
+// Seek moves, as an *os.File does. The segments of a [PagedVersion] log are opened so: the writer
+// seeks back and writes over zeros. A file that appended there would put frames behind the zeros.
 //
 // Concurrency: a WALFile is used by a single [Writer] whose own mutex
 // serialises every access; any implementation's further guarantees are its own.
@@ -51,7 +56,8 @@ type Preallocator interface {
 
 // PreallocateFile allocates disk space in f as [Preallocator] states, where the system
 // can do it without changing the size of the file (Linux, macOS), and returns an error
-// that wraps errors.ErrUnsupported elsewhere. Safe for concurrent use.
+// that wraps errors.ErrUnsupported elsewhere. Safe for concurrent use as long as nobody changes the
+// size of f meanwhile.
 func PreallocateFile(f *os.File, off, n int64) error { return osPreallocate(f, off, n) }
 
 // preallocate allocates disk space in f when f can.
@@ -90,6 +96,15 @@ type walFS interface {
 	ReadDir(dir string) ([]string, error)
 	// MkdirAll creates dir and any missing parent.
 	MkdirAll(dir string) error
+}
+
+// logDropper is implemented by a filesystem whose log nobody will ever read: that of an in-memory
+// graph (graph/lpg/paged), which deletes its directory at Close. A [PagedVersion] writer over it
+// hands out positions and keeps no record ([pagedLog.drop]).
+type logDropper interface {
+	// DropsLog reports whether the writer keeps no record. The type of its result is internal,
+	// so no filesystem of a caller of the module has this method by accident.
+	DropsLog() nolog.Answer
 }
 
 // osWALFS is the production WAL filesystem backend over the os package.

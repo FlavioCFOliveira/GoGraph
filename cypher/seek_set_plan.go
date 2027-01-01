@@ -1,8 +1,11 @@
 package cypher
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"math"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -24,9 +27,9 @@ import (
 //	   └─ Selection(a.name = 'name-7' OR a.name = 'name-9') <- pushed
 //	      └─ NodeByLabelScan [a:P]
 //
-// This file recognises that pushed disjunction and replaces the scan with a
-// single [exec.NodeByIndexSeekSet] — one probe per distinct key, merged into one
-// ascending NodeID run.
+// This file recognises that pushed disjunction, the same one written in a WHERE, and
+// `a.name IN list`, and replaces the scan with a single [exec.NodeByIndexSeekSet] — one
+// probe per distinct key, merged into one ascending NodeID run.
 //
 // # The cost gate is mandatory, and why
 //
@@ -44,8 +47,8 @@ import (
 //
 // The gate reuses the range seek's policy rather than inventing a second one
 // (rangeSeekMinLabelPopulation, rangeSeekMaxSelectivity), and the quantity it
-// tests is EXACT — the cardinality of the merged posting run, not an estimate — so
-// it needs no margin for estimation error. That exactness is the same property
+// tests is COUNTED, not estimated — the index entries of the keys, which are the entries that
+// the seek reads — so it needs no margin for estimation error. That is the same property
 // that made the range seek's gate provably non-regressing.
 //
 // Two things are gated, both at plan time:
@@ -54,11 +57,10 @@ import (
 //     microseconds and an index descent cannot win.
 //  2. The merged posting count must stay within the selectivity ceiling. This does
 //     NOT require probing: the distinct keys are on one property, so a node matches
-//     at most one of them, which makes the per-key cardinalities DISJOINT and their
-//     sum the exact count. So the whole decision is made before a single posting
-//     list is built. [exec.NodeByIndexSeekSet] enforces the same budget itself and
-//     reports [exec.ErrSeekSetOverBudget], which is defence in depth for a Go-API
-//     caller that builds the operator directly, not the planner's mechanism.
+//     at most one of them, which makes the per-key counts DISJOINT and their
+//     sum the whole count. So the whole decision is made before a single posting
+//     list is built. The operator of the plan gets no budget of its own
+//     ([newPagedSeekSet]).
 //
 // # An unclaimed hint must be dropped, not evaluated
 //
@@ -73,22 +75,28 @@ import (
 //
 // # Result-identity
 //
-// The retained outer Selection is never removed, so this can only narrow what
-// that filter examines — the same argument correlated_seek_plan.go relies on. The
-// seek must therefore not UNDER-return. A NULL key matches nothing under
-// openCypher, so [exec.NodeByIndexSeekSet.Init] skips it. A key of any other
-// non-string kind is NOT skippable: the string hash index holds only the
-// string-valued nodes, so a node whose property is the integer 5 is absent from
-// it while `n.s = 5` (or `n.s = 5.0`) is true for it. A set carrying such a key
-// is therefore declined, and the scan answers it (rmp #2954).
+// The seek stands for the Selection it is built from, so its answer must be the answer of
+// the predicate: no node too few and none too many. The paged index gives that for each kind
+// of key it can be asked for: it holds the values of every kind, and a seek of one key returns
+// the nodes whose value equals it under openCypher `=`, an integer and a float of the same
+// number and two DateTime of one instant among them, each checked against the version the
+// snapshot sees. A set is declined, and the scan answers it, when one of its keys is not of
+// that sort ([seekSetKeys]). The outer Selection that correlated_seek_plan.go keeps above the
+// Apply stays where it is.
+//
+// `IN` over a list of constants is the same predicate as the disjunction: it is TRUE when
+// one element equals the value, and a filter drops the row on FALSE and on NULL alike. So a
+// NULL element adds nothing, and an empty list gives no row.
 
-// tryBuildIndexSeekSetFromSelection inspects a Selection whose predicate is a
-// disjunction of equalities on one property of a scanned node, and returns a
-// key-set seek when a covering hash index exists and the cost gate allows it.
+// tryBuildIndexSeekSetFromSelection inspects a Selection whose predicate is a disjunction of
+// equalities on one property of a scanned node, or an `IN` over a list literal or a list
+// parameter, and returns a key-set seek when an index covers the property and the cost gate
+// allows it.
 //
 // ok is false whenever the rewrite does not apply, which the caller treats as
 // "build the child scan instead". An over-budget key set is one such case, not an
-// error: the scan is the correct and cheaper answer.
+// error: the scan is the correct and cheaper answer. EXPLAIN calls it too, and everything it
+// decides on comes from its arguments and from g, so both get one answer.
 // bopts supplies the rmp #2814 condition the key-set seek shares with the
 // single-key seek it sits behind: the DisableIndexSeek kill switch. A nil
 // bopts declines, exactly as in
@@ -104,7 +112,8 @@ func tryBuildIndexSeekSetFromSelection(
 	if bopts == nil || !bopts.indexSeekEnabled {
 		return nil, false
 	}
-	if sel.PredicateExpr == nil || idxMgr == nil || g == nil {
+	ps := pagedOf(g)
+	if sel.PredicateExpr == nil || idxMgr == nil || ps == nil {
 		return nil, false
 	}
 	// A bare scan leaf, or a multi-label conjunction over one (rmp #2207); see
@@ -140,10 +149,8 @@ func tryBuildIndexSeekSetFromSelection(
 	// that WOULD have passed the exact gate is declined here. That set is answered
 	// by the scan, which is correct and, for a set that large, close to what the
 	// seek would have cost anyway.
-	n, ok := countOrDisjuncts(sel.PredicateExpr)
-	// A single key is the ordinary seek's business; routing it here would add the
-	// set operator's merge for no gain.
-	if !ok || n < 2 {
+	n, ok := seekSetSize(sel.PredicateExpr, params)
+	if !ok {
 		return nil, false
 	}
 	var leaf leafLabels
@@ -151,8 +158,10 @@ func tryBuildIndexSeekSetFromSelection(
 		leaf = leafLabels{scan: scanLabel, extra: extra}
 	}
 	var (
-		propKey string
-		keys    []expr.Value
+		propKey   string
+		keys      []expr.Value
+		vals      []lpg.PropertyValue // of keys
+		extracted bool
 	)
 	for i := 0; i <= len(extra); i++ {
 		label := scanLabel
@@ -162,52 +171,139 @@ func tryBuildIndexSeekSetFromSelection(
 		if hint != nil && hint.label != label {
 			continue
 		}
-		budget, ok := seekSetBudget(bopts.context(), g, label)
+		budget, ok := pagedLabelBudget(bopts.context(), ps, label)
 		if hint != nil {
 			budget, ok = math.MaxUint64/2, true
 		}
 		if !ok || uint64(n) > budget {
 			continue
 		}
-		if keys == nil {
-			var extracted bool
-			propKey, keys, extracted = extractKeySetFromAST(sel.PredicateExpr, nodeVar, params)
-			if !extracted || !stringOrNullKeys(keys) {
+		if !extracted {
+			if propKey, keys, extracted = extractKeySetFromAST(sel.PredicateExpr, nodeVar, params); !extracted {
+				return nil, false
+			}
+			if keys, vals, ok = seekSetKeys(keys); !ok {
 				return nil, false
 			}
 		}
 		if hint != nil && hint.prop != propKey {
 			return nil, false
 		}
-		// The labels the subsumed leaf carried must still qualify every candidate
-		// (rmp #2423); a set seek that cannot verify them declines, exactly as the
-		// single-key seek does.
-		guard := hashSeekGuard{snap: bopts.idxSnap, label: label, key: propKey, leaf: leaf}
-		admit, canVerify := labelsAdmitFn(labelSrcFromView(g), label, leaf)
-		if !canVerify {
-			return nil, false
+		// The catalogue decides that an index is there; the store decides whether the
+		// reader's snapshot may use it, and declines the count otherwise.
+		if !hasSeekSetIndex(idxMgr, label, propKey) ||
+			!pagedPostingCountWithinBudget(bopts.context(), ps, label, propKey, vals, budget) {
+			continue
 		}
-		guard.admit = admit
-		if op, ok := buildSeekSetOperator(bopts.context(), idxMgr, label, propKey, keys, budget, &guard); ok {
-			bopts.bindLeaf(sel, schema, nodeVar)
-			bopts.hints.claimIndex(nodeVar, label, propKey)
-			return op, true
-		}
+		// The paged index checks the label and every leaf label of each candidate
+		// (rmp #2423, task 3455).
+		op := newPagedSeekSet(ps, label, propKey, leaf, keys)
+		bopts.handSought(op, nodeVar, g)
+		bopts.bindLeaf(sel, schema, nodeVar)
+		bopts.hints.claimIndex(nodeVar, label, propKey)
+		return op, true
 	}
 	return nil, false
 }
 
-// stringOrNullKeys reports whether every key is a string or NULL — the only
-// kinds the string hash index answers completely. A numeric, boolean, list or
-// temporal key can equal a node the index does not hold, so a set carrying one
-// must not be served by the seek alone (rmp #2954).
-func stringOrNullKeys(keys []expr.Value) bool {
+// seekSetSize returns how many keys the predicate e offers to a key-set seek, duplicates
+// included, without a look at any of them; ok is false when e is no such predicate. The list
+// of an `IN` tells its length, so that a long one is declined at no cost.
+//
+// A single equality is the ordinary seek's business; routing it here would add the
+// set operator's merge for no gain. That seek knows no `IN`, so a list of one key comes here.
+func seekSetSize(e ast.Expression, params map[string]expr.Value) (int, bool) {
+	if in, isIn := inList(e); isIn {
+		return boundListLength(in.Right, params)
+	}
+	n, ok := countOrDisjuncts(e)
+	return n, ok && n >= 2
+}
+
+// inList returns e when it is an `IN`.
+func inList(e ast.Expression) (*ast.BinaryOp, bool) {
+	in, ok := e.(*ast.BinaryOp)
+	return in, ok && in.Operator == "IN"
+}
+
+// seekSetKeys returns the distinct keys of a set without its NULLs, which match nothing, and
+// their stored forms. ok is false when a key is none that the paged index can be trusted
+// with: a value that no property can hold (a map, a node, a list that holds a list or a
+// NULL), or a point with a NaN coordinate, which equals nothing but has an index entry equal
+// to itself. A key that the index does not seek, a list with numbers in it for example, is
+// found by the count ([pagedPostingCountWithinBudget]).
+func seekSetKeys(keys []expr.Value) (distinct []expr.Value, vals []lpg.PropertyValue, ok bool) {
+	distinct, vals = make([]expr.Value, 0, len(keys)), make([]lpg.PropertyValue, 0, len(keys))
+	// The encodings of the keys so far lie one after the other in enc. A few are compared one by one.
+	const few = 8
+	var seen map[string]struct{}
+	if len(keys) > few {
+		seen = make(map[string]struct{}, len(keys))
+	}
+	var encBuf [128]byte
+	var endBuf [few]int
+	enc, ends := encBuf[:0], endBuf[:0]
 	for _, k := range keys {
-		if k != nil && k.Kind() != expr.KindString && k.Kind() != expr.KindNull {
-			return false
+		if k == nil || k.Kind() == expr.KindNull {
+			continue
+		}
+		v, storable := exprValueToLPGProp(k)
+		if !storable || holdsNaNPoint(k) {
+			return nil, nil, false
+		}
+		var err error
+		if seen != nil {
+			enc = enc[:0]
+		}
+		from := len(enc)
+		if enc, err = sindex.AppendKey(enc, v); err != nil {
+			return nil, nil, false // the store refuses the value
+		}
+		if seen != nil {
+			if _, dup := seen[string(enc)]; dup {
+				continue
+			}
+			seen[string(enc)] = struct{}{}
+		} else {
+			start := 0
+			dup := slices.ContainsFunc(ends, func(end int) bool {
+				one := enc[start:end]
+				start = end
+				return bytes.Equal(one, enc[from:])
+			})
+			if dup {
+				enc = enc[:from]
+				continue
+			}
+			ends = append(ends, len(enc))
+		}
+		distinct, vals = append(distinct, k), append(vals, v)
+	}
+	return distinct, vals, true
+}
+
+// holdsNaNPoint reports whether v is a point with a NaN coordinate, or a list that holds one.
+func holdsNaNPoint(v expr.Value) bool {
+	switch x := v.(type) {
+	case expr.PointValue:
+		return math.IsNaN(x.X) || math.IsNaN(x.Y) || math.IsNaN(x.Z)
+	case expr.ListValue:
+		return slices.ContainsFunc(x, holdsNaNPoint)
+	}
+	return false
+}
+
+// hasSeekSetIndex reports whether the catalogue has a hash or a btree index bound to (label,
+// propKey). The paged store keeps both as one ordered tree with the values of every kind
+// (D10a).
+func hasSeekSetIndex(idxMgr *index.Manager, label, propKey string) bool {
+	for _, name := range idxMgr.ListIndexes() {
+		sub, err := idxMgr.GetIndex(name)
+		if err == nil && (sub.Kind() == "hash" || sub.Kind() == "btree") && indexCoversNode(sub, label, propKey) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // countOrDisjuncts counts the operands of a chain of OR without allocating.
@@ -235,108 +331,35 @@ func countOrDisjuncts(e ast.Expression) (int, bool) {
 // maxSeekSetDisjuncts caps the disjunction width countOrDisjuncts will count.
 const maxSeekSetDisjuncts = 1 << 20
 
-// seekSetBudget returns the maximum merged posting count a key-set seek may
-// produce for label, and false when the label is too small for any seek to win.
-//
-// This is the plan-time half of the gate; [exec.NodeByIndexSeekSet] enforces the
-// budget itself once the exact count is known.
-func seekSetBudget(ctx context.Context, g *lpg.ReadView[string, float64], label string) (uint64, bool) {
-	ps := pagedOf(g)
-	// Paged engine (task 3456): the population is the durable N(label)
-	// counter; a declined counter declines the seek (a cost decision).
-	return pagedLabelBudget(ctx, ps, label)
+// pagedPostingCountWithinBudget is the posting half of the gate ([pagedPostingCount]).
+func pagedPostingCountWithinBudget(ctx context.Context, ps exec.PagedSource, label, prop string, vals []lpg.PropertyValue, budget uint64) bool {
+	_, ok := pagedPostingCount(ctx, ps, label, prop, vals, budget)
+	return ok
 }
 
-// buildSeekSetOperator finds a hash index covering (label, propKey) and builds the
-// key-set seek, declining when the exact merged posting count exceeds budget.
-//
-// The count is obtained from the index's per-key cardinality, not by probing: the
-// distinct keys are on ONE property, so a node matches at most one of them and the
-// per-key counts are DISJOINT, which makes their sum the exact cardinality of the
-// merged result. That is what lets the whole gate run at plan time, with no
-// posting list built for a set that is about to be rejected, and with no estimate
-// anywhere in the decision.
-func buildSeekSetOperator(
-	ctx context.Context,
-	idxMgr *index.Manager,
-	label, propKey string,
-	keys []expr.Value,
-	budget uint64,
-	guard *hashSeekGuard,
-) (exec.Operator, bool) {
-	for _, name := range idxMgr.ListIndexes() {
-		sub, err := idxMgr.GetIndex(name)
-		if err != nil || sub.Kind() != "hash" || !indexCoversNode(sub, label, propKey) {
-			continue
-		}
-		sl, isStr := sub.(hashStringLookup)
-		if !isStr {
-			continue
-		}
-		if ps := guard.snap.paged; ps != nil && guard.label != "" && guard.key != "" {
-			// Paged engine (task 3456): the catalogue entry decides the plan shape;
-			// the merged posting count is the paged index's, at the reader's
-			// snapshot, and an index the paged store has not registered declines.
-			if !pagedPostingCountWithinBudget(ctx, ps, guard.label, guard.key, keys, budget) {
-				return nil, false
-			}
-			// The paged index rechecks the label and every leaf label per
-			// candidate (task 3455); no proof, no admit closure.
-			return newPagedSeekSet(keys, budget, guard), true
-		}
-		card, hasCard := sub.(hashStringCardinality)
-		if !hasCard {
-			continue
-		}
-		// Over budget: the scan is the cheaper answer. An EMPTY result seeks (rmp
-		// #3062): the per-key cardinalities that proved it empty have already paid
-		// the probes, and the scan it used to fall back to reads every node of the
-		// label to return the same zero rows. The range seek's gate follows the same
-		// rule (rmp #3061).
-		if !mergedPostingCountWithinBudget(card, keys, budget) {
-			return nil, false
-		}
-		op := exec.NewNodeByIndexSeekSet(exec.NewStringHashIndex(sl), keys, budget)
-		op.Admitting(guard.admit)
-		return op, true
-	}
-	return nil, false
-}
-
-// pagedPostingCountWithinBudget is [mergedPostingCountWithinBudget] on the
-// paged engine: the count of each distinct string key is the paged node
-// index's equality count on (label, prop) at the reader's snapshot, old versions
-// included ([exec.PagedPropIndex.CountRange]), and the running total stops past budget. The
-// keys are on one property, so their sum is an upper bound of the
-// merged result's size, and the number of entries the seek reads. An index the paged store has not registered
-// declines the seek — a cost decision, never a correctness one: the scan answers
-// instead. A read failure ends the statement ([planReadFailed]).
-func pagedPostingCountWithinBudget(ctx context.Context, ps exec.PagedSource, label, prop string, keys []expr.Value, budget uint64) bool {
+// pagedPostingCount returns the number of index entries of a key set: the entries of each of the
+// distinct vals in the paged node index on (label, prop) at the reader's snapshot, old
+// versions included ([exec.PagedPropIndex.CountRange]), and the running total stops past
+// budget. The keys are on one property, so their sum is an upper bound of the
+// merged result's size, and the number of entries the seek reads. ok is false, which leaves
+// the answer to the scan, for an index that the store cannot serve at the snapshot and for a
+// key that the index does not seek ([sindex.ErrUnsupportedSeek]): each such key would read the
+// whole label. A read failure ends the statement ([planReadFailed]).
+func pagedPostingCount(ctx context.Context, ps exec.PagedSource, label, prop string, vals []lpg.PropertyValue, budget uint64) (total uint64, ok bool) {
 	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
-	var total uint64
-	seen := make(map[string]struct{}, len(keys))
-	for _, k := range keys {
-		sv, isStr := k.(expr.StringValue)
-		if !isStr {
-			continue
-		}
-		s := string(sv)
-		if _, dup := seen[s]; dup {
-			continue
-		}
-		seen[s] = struct{}{}
-		b := &sindex.Bound{Value: lpg.StringValue(s)}
+	for _, v := range vals {
+		b := &sindex.Bound{Value: v}
 		n, exact, err := idx.CountRange(ctx, b, b, budget-total)
-		if err != nil {
+		if err != nil && !errors.Is(err, sindex.ErrUnsupportedSeek) {
 			planReadFailed(ps, err)
-			return false
+			return 0, false
 		}
-		if !exact {
-			return false
+		if err != nil || !exact {
+			return 0, false
 		}
 		total += n
 	}
-	return true
+	return total, true
 }
 
 // pagedLabelBudget is the population half of the seek gates on the paged
@@ -355,51 +378,26 @@ func pagedLabelBudget(ctx context.Context, ps exec.PagedSource, label string) (u
 	return budget, true
 }
 
-// mergedPostingCountWithinBudget sums the exact posting counts of the distinct
-// string keys, stopping as soon as the running total exceeds budget, and reports
-// whether the total stays within budget.
-//
-// A NULL key contributes nothing and is skipped, mirroring
-// [exec.NodeByIndexSeekSet.Init]. Every other key is a string: a set carrying a
-// key of another kind was declined by [stringOrNullKeys] before this runs.
-func mergedPostingCountWithinBudget(card hashStringCardinality, keys []expr.Value, budget uint64) bool {
-	var total uint64
-	seen := make(map[string]struct{}, len(keys))
-	for _, k := range keys {
-		if k == nil || k.Kind() != expr.KindString {
-			continue
-		}
-		//nolint:forcetypeassert // k reaches here only from the StringValue arm of the kind switch above, which is what selects this seek-set encoding
-		s := string(k.(expr.StringValue))
-		if _, dup := seen[s]; dup {
-			continue
-		}
-		seen[s] = struct{}{}
-		total += card.Cardinality(s)
-		if total > budget {
-			return false
-		}
-	}
-	return true
-}
-
 // extractKeySetFromAST returns the property and the key values of a predicate
-// that is a disjunction of equalities on ONE property of nodeVar.
+// that is a disjunction of equalities on ONE property of nodeVar, or an `IN` of such a
+// property over a list of constants ([inListKeys]).
 //
 // Every disjunct must be such an equality on the SAME property. A disjunction
 // mixing properties, or carrying any other predicate, describes a union of
 // different access paths and is declined: serving part of it with a seek would
 // leave the rest to a scan, which is two access paths for one predicate.
 //
-// A key that resolves to NULL is retained in the returned set rather than
-// dropped, because [exec.NodeByIndexSeekSet] skips it deliberately and the count
-// of keys is what distinguishes a set from a single seek.
+// A key that resolves to NULL is retained in the returned set; [seekSetKeys] drops it.
 func extractKeySetFromAST(
 	predExpr ast.Expression,
 	nodeVar string,
 	params map[string]expr.Value,
 ) (propKey string, keys []expr.Value, ok bool) {
-	disjuncts := orDisjuncts(predExpr)
+	if in, isIn := inList(predExpr); isIn {
+		return inListKeys(in, nodeVar, params)
+	}
+	var buf [8]ast.Expression
+	disjuncts := orDisjuncts(buf[:0], predExpr)
 	if len(disjuncts) < 2 {
 		return "", nil, false
 	}
@@ -409,8 +407,8 @@ func extractKeySetFromAST(
 		if !got {
 			// A null-literal key is not a "literal" to astLiteralToValue, which
 			// serves several other callers and is left alone. Recognised here
-			// instead: within a key set a NULL contributes no postings, and the
-			// seek operator skips it, so the set stays servable.
+			// instead: within a key set a NULL matches nothing, so the set stays
+			// servable.
 			pk, got = nullKeyEquality(d, nodeVar)
 			if !got {
 				return "", nil, false
@@ -425,6 +423,35 @@ func extractKeySetFromAST(
 		keys = append(keys, v)
 	}
 	return propKey, keys, true
+}
+
+// inListKeys returns the property and the elements of `nodeVar.prop IN list`, where list is a
+// parameter bound to a list, or a list literal of constants. The elements of a literal are
+// parameters too once the plan cache has taken the constants out of the text. Any other list
+// is declined: its elements are not known when the plan is built.
+func inListKeys(in *ast.BinaryOp, nodeVar string, params map[string]expr.Value) (propKey string, keys []expr.Value, ok bool) {
+	if propKey, ok = propertyKeyOf(in.Left, nodeVar); !ok {
+		return "", nil, false
+	}
+	switch list := in.Right.(type) {
+	case *ast.Parameter:
+		keys, ok = params[list.Name].(expr.ListValue)
+		return propKey, keys, ok
+	case *ast.ListLiteral:
+		keys = make([]expr.Value, len(list.Elements))
+		for i, el := range list.Elements {
+			if _, isNull := el.(*ast.NullLiteral); isNull {
+				continue // nil is NULL
+			}
+			v, err := astLiteralToValue(el, params)
+			if err != nil {
+				return "", nil, false
+			}
+			keys[i] = v
+		}
+		return propKey, keys, true
+	}
+	return "", nil, false
 }
 
 // nullKeyEquality matches `nodeVar.prop = null` in either operand order and
@@ -452,14 +479,14 @@ func nullKeyEquality(e ast.Expression, nodeVar string) (propKey string, ok bool)
 	return "", false
 }
 
-// orDisjuncts flattens a chain of OR into its operands. A predicate that is not
-// an OR yields itself, so callers need no special case.
-func orDisjuncts(e ast.Expression) []ast.Expression {
+// orDisjuncts appends the operands of a chain of OR to dst. A predicate that is not
+// an OR is its own operand, so callers need no special case.
+func orDisjuncts(dst []ast.Expression, e ast.Expression) []ast.Expression {
 	binOp, ok := e.(*ast.BinaryOp)
 	if !ok || (binOp.Operator != "OR" && binOp.Operator != "or") {
-		return []ast.Expression{e}
+		return append(dst, e)
 	}
-	return append(orDisjuncts(binOp.Left), orDisjuncts(binOp.Right)...)
+	return orDisjuncts(orDisjuncts(dst, binOp.Left), binOp.Right)
 }
 
 // seekClaimsHint reports whether some index access path would claim sel, the

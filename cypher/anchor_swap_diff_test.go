@@ -10,10 +10,9 @@ package cypher
 // cases that must re-root and did NOT fire for the veto cases (a balanced cost,
 // a suppressed order), so the test cannot silently pass by never triggering.
 //
-// The graphs are built through a seed engine's write path so the count-store's
-// exact D(label,relType,dir) cells are populated exactly as production maintains
-// them; both the ON and OFF engines are then constructed fresh on the shared
-// graph, each recomputing an identical, clean count-store at construction.
+// The graphs are built through a seed engine's write path; both the ON and OFF
+// engines are then constructed fresh on the shared graph. Nobody refreshes their
+// statistics: the ON engine samples the relationships itself.
 
 import (
 	"context"
@@ -42,8 +41,7 @@ func runWrite(t *testing.T, e *Engine, q string) {
 }
 
 // buildAnchorGraph creates an in-memory graph and populates it by running the
-// given write statements through a seed engine (so the count-store is maintained
-// exactly as production does), then returns the graph for the ON/OFF engines to
+// given write statements through a seed engine, then returns the graph for the ON/OFF engines to
 // share.
 func buildAnchorGraph(t *testing.T, stmts ...string) *lpg.Graph[string, float64] {
 	t.Helper()

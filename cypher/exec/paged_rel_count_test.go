@@ -40,7 +40,7 @@ func TestPagedRelCount_DeclinedCounterCountsByScan(t *testing.T) {
 		t.Fatalf("type token: found=%v err=%v", found, err)
 	}
 	for commits := 0; ; commits++ {
-		_, exact, err := ps.PagedKernel().Counts(ps.PagedSnapshot(), nil).Relationships(ctx, count.AnyLabel, tok, count.AnyLabel)
+		_, exact, err := ps.PagedKernel().Counts(ps.PagedSnapshot(), nil).Relationships(ctx, tok)
 		if err != nil {
 			t.Fatal(err)
 		}

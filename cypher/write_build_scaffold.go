@@ -63,6 +63,8 @@ type writeEvalScaffold struct {
 	ctx context.Context //nolint:containedctx // per-statement build scope, mirrors buildOpts.queryCtx
 	// readCtx is the context the statement runs under ([endAtReadFailure]).
 	readCtx readfail.Statement
+	// bopts are the options of the build that this scaffold is bound to, nil before.
+	bopts *buildOpts
 }
 
 // init wires the scaffold for one writing statement against wv — that
@@ -109,9 +111,21 @@ func (sc *writeEvalScaffold) bindInto(bopts *buildOpts, params map[string]expr.V
 	if sc == nil {
 		return
 	}
+	sc.bopts = bopts
 	bopts.queryCtx = sc.ctx
 	bopts.subEval = &sc.subEval
 	bopts.patEval = &sc.patEval
 	sc.subEval.bind(params, bopts)
 	sc.patEval.bind(params, &sc.subEval)
+}
+
+// releaseReads gives back the nodes that the statement keeps. The last expression to read one
+// can stand in an updating clause, which has no operator that does it at its Close.
+func (sc *writeEvalScaffold) releaseReads() {
+	if sc.bopts == nil {
+		return
+	}
+	if reads, ok := sc.bopts.nodeResolver.(*nodeReads); ok {
+		reads.ReleaseReads()
+	}
 }

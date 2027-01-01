@@ -990,9 +990,9 @@ on the stored string without materialising a value per row (rmp #2246).
 **A range keeps the index whatever its number of conditions.** The planner reads
 every comparison on the property in the `AND` chain and seeks the tightest
 interval they state: `n.p >= 'a' AND n.p < 'b' AND n.p <> 'ax'` seeks `['a', 'b']`
-and applies the whole predicate to the rows it returns (rmp #2245). It does not
-seek when the chain contains a `NOT`, `OR` or `XOR`, or range comparisons on two
-different properties (served by the conjunction composition below instead).
+and applies the whole predicate to the rows it returns (rmp #2245). A chain that
+contains a `NOT`, `OR` or `XOR`, or range comparisons on two different properties, is
+served by the two rules for conjunctions below instead.
 
 The rewrite applies to `n.p STARTS WITH <literal>` only. A negated prefix
 (`NOT n.p STARTS WITH 'abc'`) selects the *complement* of the interval and is
@@ -1048,25 +1048,38 @@ MATCH (a:Person {email: $email})          RETURN a
 WITH $email AS k MATCH (a:Person {email: k}) RETURN a
 ```
 
-A key **set** written as a list literal also seeks, with one probe per distinct
-key merged into a single result:
+A key **set** also seeks, with one probe per distinct key merged into a single
+result. It is an `IN` over a list literal or a list parameter, an `OR` of
+equalities on one property, or an `UNWIND` of a list literal:
 
 ```cypher
+MATCH (a:Person) WHERE a.email IN $emails                      RETURN a
+
+MATCH (a:Person) WHERE a.age IN [30, 40]                       RETURN a
+
+MATCH (a:Person) WHERE a.age = 30 OR a.age = 40                RETURN a
+
 UNWIND ['a@example.com', 'b@example.com'] AS k MATCH (a:Person {email: k}) RETURN a
 ```
 
-Duplicate keys in the list cost nothing extra — they are deduplicated before
-probing — and a `null` or type-incompatible element simply contributes no rows
-rather than disabling the seek.
+The keys may be of any kind, and of different kinds in one set. Duplicate keys
+cost nothing extra — they are deduplicated before probing — and a `null` contributes
+no rows rather than disabling the seek. A key that the index cannot seek (a list
+that holds a number, a `DateTime` or a `Time`, a list in a list, a map) leaves the
+whole set to a scan.
 
 A key bound to something that varies per row does not reach the access paths
 above, because their elements cannot be enumerated when the plan is built:
 a key drawn from the graph (`MATCH (q:Q) WITH q.email AS k …`), or a key list
 supplied at runtime (`UNWIND $keys AS k …`).
 
-**Such a key can still be sought, once per row, when it is a number.** The index
-nested-loop join reads a numeric index for each outer row when the label has at
-least 64 nodes. A string key gives a label scan under a `HashJoin` instead.
+**Such a key can still be sought, once per row.** The index nested-loop join seeks
+the index for each outer row, whatever the kind of the key, when the label has at
+least 64 nodes and the number of outer rows is known or can be estimated. When that number,
+the length of a list or all nodes of another label, is more than a fifth of the number of nodes, one
+read of the label under a `HashJoin` costs less and is the plan. Without an
+index on the property, or when the index holds only lists, the plan is a label scan
+under a `HashJoin`.
 
 `MERGE` of a node finds its match through an index on one of its properties, for
 numbers and for strings, also when the transaction has written to that index
@@ -1075,11 +1088,11 @@ before. Without an index it reads every node of the label once per row.
 The seek is chosen for the same reasons in all cases, so it can also decline.
 There are three reasons it does:
 
-- **The key's type is one the index cannot serve** — an integer against a
-  string-keyed hash index. The plan falls back to a scan carrying the original
+- **The key is one the index cannot serve**, a list that holds a number for
+  example. The plan falls back to a scan carrying the original
   predicate as the filter, and returns the rows openCypher requires either way.
 - **A key set covers too much of the label.** The key-set path is additionally
-  cost-gated on its exact merged posting count: a set covering more than 10 % of
+  cost-gated on the index entries of its keys: a set covering more than 10 % of
   the label is answered by a scan, because probing that many keys costs more than
   the scan it would replace.
 - **The caller turned it off.** `EngineOptions.DisableIndexSeek` disables the
@@ -1093,6 +1106,15 @@ scanned label first, then the others in written order — and keeps a posting on
 the pattern, so the seek alone answers the pattern. When no pattern label has an
 index on `p`, the labels are served set-at-a-time (see below) and the property
 equality remains a filter.
+
+**One indexed condition of a conjunction is enough.** `WHERE n.k = $x AND n.v > 3` finds
+its nodes through the index on `k`, and the whole condition stays as the filter above the
+seek, whatever the order in which it is written. The condition for the index can be an equality, a key set or a
+range; of several, the one with the fewest index entries is taken, and it must clear the cost
+gate of a range seek. The other conditions must be of forms that cannot fail: comparisons,
+string tests, `IN` and `IS NULL` over properties of the node and constants, and `NOT`, `AND`,
+`OR`, `XOR` of these. With arithmetic, a function call or `=~` among them the plan is a label
+scan, because the scan reports their errors on every node.
 
 **Conjunctions of indexed properties compose.** `WHERE n.a > 1 AND n.b < 9` uses
 **both** indexes: each conjunct's index yields a bitmap and the planner intersects
@@ -2077,26 +2099,40 @@ planning when `ctx` is cancelled or its deadline passes; it then returns no plan
 and an error that matches `ctx.Err()` under `errors.Is`. `Explain` is
 `ExplainCtx` with `context.Background()`.
 
-### Nodes with more than 32 labels
+### Where a pattern starts
 
-The planner reads exact counts of the relationships of a type, of those with a label at one
-end, and of those with a label at both ends. The counts with labels leave out nodes that
-carry more than 32 labels. While one such node exists, the counts that involve any of its
-labels, with any type, give no answer, in the whole store. Results are not affected. The
-planner then uses its default plan for a choice that needs such a count, which can be a
-slower plan: it can start a pattern at the larger of two labels, and
-`db.schema.visualization` reads every relationship. One node with 33 labels among a million
-is enough for that, for its 33 labels.
+A relationship pattern can be walked from either end. The planner turns a pattern round when
+the other end has far fewer relationships of the type. For that it needs the number of
+relationships of a type at the nodes with a label, which the store does not count. It
+estimates the number from a sample:
 
-`Explain` then shows a derived estimate or none in place of an exact count, and the counter
-`cypher.countstore.lookup.veto` grows. Counts without a label, and the count of the nodes of
-a label, stay exact. When the last such node loses its labels or is deleted, the counts
-answer again. Put values that differ from node to node in a property, not in labels.
+* The first statement that has such a choice samples the type itself: all relationships of a type
+  with up to 128, else 8 from the whole range of ids, and then more, up to 128, as long as these
+  leave the choice open. A statement whose choice the exact counts settle, or that has none, a read or
+  write of one node for example, takes no sample.
+* The engine keeps the sample in memory for all statements. The next statement that has the choice
+  takes a new one after the number of relationships of the type, or of nodes with the label, has
+  changed by about a tenth, or takes a larger one when the kept one leaves its choice open. A new `Engine` begins without samples.
+* A share of the sample stands for an interval, that of two standard errors: with 128 relationships about
+  9 points of 100 to each side at most, with 8 about 33, and wider when the relationships drawn lie close together. The planner turns the
+  pattern round only when that pays at the ends of the intervals that speak against it. With a
+  sample of 128, the written end needs about 12 in 100 of the relationships of the type for that.
+* `Engine.RefreshStatistics` and `CALL db.stats.refresh()` take a larger sample, of up to some
+  32,000 relationships. It is used while it is fresh, and tells smaller differences apart. No
+  plan needs it.
+* Results are not affected, only the plan. `Explain` and `ExplainLogical` show the estimate with its
+  source, `est. rows~42, sample` or `est. rows~42, stats`, and none where the relationships of a type are
+  too unevenly spread for a sample. The counter `cypher.countstore.lookup.veto` counts the decisions
+  without an answer, and `cypher.relsample.drawn` the samples.
+
+The counts of the relationships of a type and of the nodes with a label are always exact.
+`db.schema.visualization` reads every relationship once, and keeps the result in memory: a later call
+reads no relationship until a commit creates or deletes a relationship or changes the labels of a node.
 
 ### `Engine.ExplainLogical` — what the planner thought
 
 Returns the **logical** plan with each operator's cardinality **estimate** and its
-provenance (`exact` / `stats` / `heuristic`):
+provenance (`exact` / `stats` / `sample` / `heuristic`):
 
 ```
 ProduceResults

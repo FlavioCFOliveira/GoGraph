@@ -15,9 +15,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
-// build_adj.go — step 3 of the build: node records with their inline
-// adjacency, dense sub-trees, degree counts and the halves of the triple
-// counts (task 3462; §8.3–§8.6, §12.7, §12.10; D12a).
+// build_adj.go — step 3 of the build: the label index, node records with their inline
+// adjacency, dense sub-trees and degree counts (task 3462; §8.3–§8.6, §12.7, §12.10; D12a).
 
 // typeCount is the adjacency of one node and one relationship type: its
 // segment lengths and whether the group goes dense.
@@ -159,10 +158,6 @@ func (a *nodeAdj) close() error {
 	return err
 }
 
-// Triple-count halves: (dst, type, srcLabel) as big-endian fields; step 4
-// joins them with the labels of dst.
-const triRecBytes = 16
-
 // buildAdjacency is step 3.
 func (b *builder) buildAdjacency(ctx context.Context) error {
 	cur, err := b.adj.finish(ctx)
@@ -170,9 +165,6 @@ func (b *builder) buildAdjacency(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = cur.close() }() // its runs are scratch; the close error cannot change the build
-	if b.tri, err = newSorter(b.env.acctSort, b.scratch, "triples", b.cfg.sortChunk, bytesCompare16); err != nil {
-		return err
-	}
 	rd, err := b.openSpool()
 	if err != nil {
 		return err
@@ -201,13 +193,18 @@ func (b *builder) buildAdjacency(ctx context.Context) error {
 		if err := na.reset(); err != nil {
 			return err
 		}
+		for _, l := range n.labels {
+			if err := b.addTokenWord(b.labelWord, uint16(btree.TreeLabelIndex), l, n.id); err != nil {
+				return err
+			}
+		}
 		types = types[:0]
 		for cur.valid {
 			if err := decodeAdj(cur.rec, &e, weighted); err != nil {
 				return err
 			}
 			if e.owner < n.id {
-				return fmt.Errorf("%w: relationship %d has endpoint %d, which is not a node", ErrInvalidInput, e.rel, e.owner)
+				return errNoNode(e.rel, e.owner)
 			}
 			if e.owner > n.id {
 				break
@@ -243,10 +240,13 @@ func (b *builder) buildAdjacency(ctx context.Context) error {
 		if err := decodeAdj(cur.rec, &e, weighted); err != nil {
 			return err
 		}
-		return fmt.Errorf("%w: relationship %d has endpoint %d, which is not a node", ErrInvalidInput, e.rel, e.owner)
+		return errNoNode(e.rel, e.owner)
 	}
 	if cur.err != nil {
 		return cur.err
+	}
+	if err := b.flushTokenWords(b.labelWord, uint16(btree.TreeLabelIndex)); err != nil {
+		return err
 	}
 	if err := page.flush(ctx, b.env); err != nil {
 		return err
@@ -255,19 +255,6 @@ func (b *builder) buildAdjacency(ctx context.Context) error {
 		return err
 	}
 	return b.env.flushDyn(ctx)
-}
-
-// bytesCompare16 orders triple records.
-func bytesCompare16(x, y []byte) int {
-	for i := range triRecBytes {
-		if x[i] != y[i] {
-			if x[i] < y[i] {
-				return -1
-			}
-			return 1
-		}
-	}
-	return 0
 }
 
 // pad8 rounds n up to a multiple of 8.
@@ -318,7 +305,7 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 			}
 		}
 		if big < 0 {
-			return fmt.Errorf("%w: node %d body exceeds %d bytes without adjacency", ErrInvalidInput, n.id, record.MaxNodeBodyBytes)
+			return fmt.Errorf("%w: node %d body exceeds %d bytes without adjacency", ErrInvalidInput, b.inputNodeID(n.id), record.MaxNodeBodyBytes)
 		}
 		types[big].dense = true
 		denseN++
@@ -386,17 +373,9 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 		b.stats.DenseNodes++
 	}
 
-	// Counts: degree sums of the node's labels (D), dense degrees (DEGREE),
-	// and the triple halves of its outgoing relationships (T).
-	narrow := count.Narrow(n.labels)
+	// The dense degrees (DEGREE).
 	for i := range types {
 		tc := &types[i]
-		for _, l := range narrow {
-			for _, t := range [2]uint32{tc.typ, count.AnyType} {
-				b.agg.add(count.DegreeSumKey(l, t, count.DirOut), int64(tc.out+tc.loop))
-				b.agg.add(count.DegreeSumKey(l, t, count.DirIn), int64(tc.in+tc.loop))
-			}
-		}
 		if tc.dense {
 			b.agg.add(count.DegreeKey(n.id, tc.typ, count.DirOut), int64(tc.out))
 			b.agg.add(count.DegreeKey(n.id, tc.typ, count.DirLoop), int64(tc.loop))
@@ -406,27 +385,6 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 	if err := b.agg.err(); err != nil {
 		return err
 	}
-	if len(narrow) > 0 {
-		var tr [triRecBytes]byte
-		err := na.each(n.id, func(e *adjEntry) error {
-			if e.dir == record.DirIn {
-				return nil
-			}
-			binary.BigEndian.PutUint64(tr[0:], e.nbr)
-			binary.BigEndian.PutUint32(tr[8:], e.typ)
-			for _, l := range narrow {
-				binary.BigEndian.PutUint32(tr[12:], l)
-				if err := b.tri.add(tr[:]); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-
 	spec := record.NodeBodySpec{DenseTypes: denseTypes, DenseAll: denseN > record.MaxDenseTypes, Adjacency: block}
 	if n.labelsChained {
 		spec.LabelChain, spec.LabelCount = n.labelChain, len(n.labels)

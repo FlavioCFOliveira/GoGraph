@@ -55,8 +55,11 @@ func TestPlanCacheEntryBytes(t *testing.T) {
 			held := live() - before
 			counted := cypher.PlanCacheBytes(e)
 			runtime.KeepAlive(e)
-			before = live() // less what an engine takes without a plan
+			// Less what an engine takes without the plan. A part of the cache takes its memory with its
+			// first entry, so this one keeps a small plan.
+			before = live()
 			other := cypher.NewEngine(g)
+			_ = finishShape(other.Run(t.Context(), "RETURN 1", nil))
 			held -= live() - before
 			runtime.KeepAlive(other)
 			t.Logf("%s ×%d: %d bytes of text, held %d, counted %d", s.name, n, len(q), held, counted)

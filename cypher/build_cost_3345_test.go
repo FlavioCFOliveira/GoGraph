@@ -444,7 +444,7 @@ func TestScalarPropFills_MatchPerItemFillers(t *testing.T) {
 	props := []string{"s", "i", "f", "missing"}
 	set := make(scalarPropFills, len(props))
 	for c, p := range props {
-		set[c] = scalarPropFillItem{g: rv, fallback: fallback(c), propName: p, nodeCol: 0}
+		set[c] = scalarPropFillItem{g: rv, eval: fallback(c), propName: p, nodeCol: 0}
 	}
 	rows := []exec.Row{
 		{expr.IntegerValue(ids[0])},
@@ -462,7 +462,7 @@ func TestScalarPropFills_MatchPerItemFillers(t *testing.T) {
 			if err := shared[c](row, got, c); err != nil {
 				t.Fatal(err)
 			}
-			if err := buildScalarPropertyFiller(0, p, rv, fallback(c))(row, want, c); err != nil {
+			if err := buildScalarPropertyFiller(0, p, rv, nil, fallback(c))(row, want, c); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -482,7 +482,7 @@ func TestScalarPropFills_MatchPerItemFillers(t *testing.T) {
 			if err := sharedChunk[c](src, row, got, c); err != nil {
 				t.Fatal(err)
 			}
-			if err := buildScalarPropertyChunkFiller(0, p, rv, fallback(c))(src, row, want, c); err != nil {
+			if err := buildScalarPropertyChunkFiller(0, p, rv, nil, fallback(c))(src, row, want, c); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -22,7 +22,7 @@
 // store is written by store/bulk and graph/lpg/paged, and every replayed
 // transaction is applied and made durable by the paged commit path
 // (store/txn/pagedcommit). Node and relationship ids are not preserved (user
-// decision of 2026-12-12): the build assigns dense ids, and every reference
+// decision of 2026-12-12): the build assigns new ids, and every reference
 // is translated. It is internal, so it adds no public API, and it retires
 // with the previous engine (D16a).
 //

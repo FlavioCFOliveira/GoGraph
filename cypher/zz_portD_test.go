@@ -136,7 +136,7 @@ func portDBulkStore(tb testing.TB, nodes []portDBulkNode, rels []portDBulkRel) *
 	}
 	ids := make(map[string]uint64, len(nodes))
 	for i, n := range nodes {
-		ids[n.Key] = uint64(i) + 1 // bulk.Build assigns ids 1, 2, 3, … in stream order
+		ids[n.Key] = uint64(i) + 1 // a bulk.Rel names a node by its position in the stream
 	}
 	in := &bulk.Input{
 		Nodes: func(yield func(*bulk.Node, error) bool) {

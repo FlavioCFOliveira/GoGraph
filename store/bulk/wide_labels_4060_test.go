@@ -12,7 +12,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
-// TestBuildWideNodes_4060: the counters of a built store follow the rule of the write path on
+// TestBuildWideNodes_4060: the counters of a built store are those of the write path on
 // both sides of the limit of labels: they equal a recount, a node with more labels is counted
 // as wide, and transactions can delete all of it, which leaves every counter at 0.
 func TestBuildWideNodes_4060(t *testing.T) {
@@ -55,12 +55,12 @@ func TestBuildWideNodes_4060(t *testing.T) {
 		if n, exact, err := cc.Count(t.Context(), count.WideKey(count.AnyLabel)); err != nil || !exact || n != want {
 			t.Errorf("wide nodes: %d, %v, %v, want %d", n, exact, err, want)
 		}
-		label, _, err := o.Paged().TokenIDs().Label(t.Context(), "L000")
-		if err != nil {
-			t.Fatal(err)
+		rels := int64(0)
+		if want > 0 {
+			rels = int64(len(g.rels))
 		}
-		if n, exact, err := cc.Relationships(t.Context(), uint32(label)+1, count.AnyType, count.AnyLabel); err != nil || exact != (want == 0) || exact && n != 0 {
-			t.Errorf("relationships of a label with %d wide nodes: %d, %v, %v", want, n, exact, err)
+		if n, exact, err := cc.Relationships(t.Context(), count.AnyType); err != nil || !exact || n != rels {
+			t.Errorf("relationships: %d, %v, %v, want %d", n, exact, err, rels)
 		}
 	}
 	wide(3)

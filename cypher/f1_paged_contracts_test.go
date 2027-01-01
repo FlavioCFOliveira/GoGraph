@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
@@ -260,8 +261,8 @@ func TestF1PagedScansUseTheNeo4jOperatorNames(t *testing.T) {
 }
 
 // TestF1RowNodeIDRefusesAViewWithoutASnapshot: FINDING 5785. A view of a paged
-// graph taken without a snapshot has no paged seam; the typed row predicate's
-// node binding then leaves the row undecided instead of dereferencing it.
+// graph taken without a snapshot has no paged seam, so no typed row predicate is
+// built over it and the boxed one decides every row.
 func TestF1RowNodeIDRefusesAViewWithoutASnapshot(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)
@@ -273,17 +274,19 @@ func TestF1RowNodeIDRefusesAViewWithoutASnapshot(t *testing.T) {
 	if pagedOf(view) != nil {
 		t.Fatal("a view without a snapshot has a paged seam: the case this guards no longer exists")
 	}
-	bp := &rowBindPlan{g: view}
-	id, ok := rowNodeID(exec.Row{expr.IntegerValue(1)}, &boundVar{name: "n", col: 0}, bp)
-	if ok {
-		t.Fatalf("rowNodeID = (%d, true) on a view without a snapshot, want undecided", id)
+	pred := &ast.BinaryOp{
+		Operator: "=", Left: &ast.Property{Receiver: &ast.Variable{Name: "n"}, Key: "x"}, Right: &ast.IntLiteral{Value: 1},
+	}
+	rs := newRowSchema(map[string]int{"n": 0})
+	if _, ok := newRowTypedPredicate(pred, newRowBindPlan(rs, &buildOpts{}, view, nil), nil, nil); ok {
+		t.Fatal("a typed row predicate was built over a view without a snapshot")
 	}
 }
 
-// TestF1DegreeEstimateReadsThePagedCounters: FINDING 5785. The anchor swap's
-// degree estimate D(label, type, dir) is the paged store's exact counter, and a
+// TestF1DegreeEstimateReadsThePagedStore: FINDING 5785. The anchor swap's
+// degree estimate D(label, type, dir) comes from the paged store, and a
 // source without a paged store falls back.
-func TestF1DegreeEstimateReadsThePagedCounters(t *testing.T) {
+func TestF1DegreeEstimateReadsThePagedStore(t *testing.T) {
 	t.Parallel()
 	eng := NewEngine(lpgtest.StringFloat64(t))
 	if err := f1Exec(eng, `CREATE (a:A)-[:R]->(:B), (a)-[:R]->(:B), (:A)-[:R]->(:B)`); err != nil {
@@ -300,9 +303,12 @@ func TestF1DegreeEstimateReadsThePagedCounters(t *testing.T) {
 		{"A", count.In, 0},
 	} {
 		e := degreeCardinalityEstimate(src, c.label, "R", c.dir)
-		if e.source != estExact || e.rows != c.want {
-			t.Errorf("D(%s, R, %v) = %+v, want an exact %v", c.label, c.dir, e, c.want)
+		if e.source != estSample || e.rows != c.want || e.low != c.want || e.high != c.want {
+			t.Errorf("D(%s, R, %v) = %+v, want %v of a sample, without an error", c.label, c.dir, e, c.want)
 		}
+	}
+	if e := degreeCardinalityEstimate(src, "", "R", count.Out); e.source != estExact || e.rows != 3 {
+		t.Errorf("D of no label = %+v, want the exact 3 of the type", e)
 	}
 	if e := degreeCardinalityEstimate(fmt.Stringer(nil), "A", "R", count.Out); e.source != estFallback {
 		t.Errorf("D over a source without a paged store = %+v, want estFallback", e)

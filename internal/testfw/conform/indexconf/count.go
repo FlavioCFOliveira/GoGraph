@@ -84,19 +84,13 @@ func (g *cgraph) step(r *rand.Rand) string {
 
 // countKeys lists every counter the suite checks.
 func countKeys() []count.Key {
-	ks := make([]count.Key, 0, 40)
+	ks := make([]count.Key, 0, 8)
 	ks = append(ks, count.NodesKey(), count.EdgesKey(count.AnyType))
 	for _, rt := range []uint32{typeR, typeS} {
 		ks = append(ks, count.EdgesKey(rt))
 	}
 	for _, l := range allLabels() {
 		ks = append(ks, count.NodesByLabelKey(l))
-		for _, rt := range []uint32{typeR, typeS} {
-			ks = append(ks, count.DegreeSumKey(l, rt, count.DirOut), count.DegreeSumKey(l, rt, count.DirIn))
-			for _, b := range allLabels() {
-				ks = append(ks, count.TripleKey(l, rt, b))
-			}
-		}
 	}
 	return ks
 }
@@ -115,22 +109,37 @@ func (g *cgraph) recount() map[count.Key]int64 {
 	for _, e := range g.edges {
 		c[count.EdgesKey(count.AnyType)]++
 		c[count.EdgesKey(e.rt)]++
+	}
+	return c
+}
+
+// dkey is a D cell of the in-memory store.
+type dkey struct {
+	label, rt uint32
+	dir       count.Direction
+}
+
+// recountPairs evaluates the D cells and the T cells (start label, type, end label), which
+// only the in-memory store keeps, over g from their definition.
+func (g *cgraph) recountPairs() (d map[dkey]int64, t map[[3]uint32]int64) {
+	d, t = map[dkey]int64{}, map[[3]uint32]int64{}
+	for _, e := range g.edges {
 		sl, dl := g.nodes[e.src], g.nodes[e.dst]
 		for _, l := range allLabels() {
 			if has(sl, l) {
-				c[count.DegreeSumKey(l, e.rt, count.DirOut)]++
+				d[dkey{l, e.rt, count.Out}]++
 			}
 			if has(dl, l) {
-				c[count.DegreeSumKey(l, e.rt, count.DirIn)]++
+				d[dkey{l, e.rt, count.In}]++
 			}
 			for _, b := range allLabels() {
 				if has(sl, l) && has(dl, b) {
-					c[count.TripleKey(l, e.rt, b)]++
+					t[[3]uint32{l, e.rt, b}]++
 				}
 			}
 		}
 	}
-	return c
+	return d, t
 }
 
 // RunCounts runs the durable count-store contract: a transaction's deltas
@@ -357,6 +366,7 @@ func edgeDeltas(before, after *cgraph) []count.Delta {
 
 func checkCountStore(s CountStore, g *cgraph) error {
 	rc := g.recount()
+	wantD, wantT := g.recountPairs()
 	snap := s.Snapshot()
 	var e, cells int
 	for _, rt := range []uint32{typeR, typeS} {
@@ -374,10 +384,9 @@ func checkCountStore(s CountStore, g *cgraph) error {
 			dk := uint64(l)<<32 | uint64(rt)
 			for _, d := range []struct {
 				dir  count.Direction
-				kd   count.KeyDir
 				snap map[uint64]int64
-			}{{count.Out, count.DirOut, snap.DOut}, {count.In, count.DirIn, snap.DIn}} {
-				want := rc[count.DegreeSumKey(l, rt, d.kd)]
+			}{{count.Out, snap.DOut}, {count.In, snap.DIn}} {
+				want := wantD[dkey{l, rt, d.dir}]
 				if got := s.CountD(l, rt, d.dir); got != want {
 					return fmt.Errorf("CountD(%d, %d, dir %d) = %d, want %d", l, rt, d.dir, got, want)
 				}
@@ -389,7 +398,7 @@ func checkCountStore(s CountStore, g *cgraph) error {
 				}
 			}
 			for _, b := range allLabels() {
-				want := rc[count.TripleKey(l, rt, b)]
+				want := wantT[[3]uint32{l, rt, b}]
 				if got := s.CountT(l, rt, b); got != want {
 					return fmt.Errorf("CountT(%d, %d, %d) = %d, want %d", l, rt, b, got, want)
 				}

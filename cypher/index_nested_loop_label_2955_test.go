@@ -2,16 +2,15 @@ package cypher
 
 // index_nested_loop_label_2955_test.go — guard for rmp #2955.
 //
-// The index nested-loop join emits its seek hits straight from the numeric
-// btree companion's posting list, with no label check of its own. That is
-// correct only because the planner admits the join solely over a companion
-// BOUND to the inner scan's (label, property) — findBoundNumericBTree — and a
-// bound companion files a node only while it carries that label. Re-validated
+// The index nested-loop join emits its seek hits with no label check of its own.
+// That is correct only because the planner joins through the paged index on the
+// inner scan's (label, property), which checks the label of each candidate at the
+// reader's snapshot. Re-validated
 // at 25999b58: a node of another label sharing the indexed value, a node whose
 // label was removed, a node whose label was added after CREATE INDEX, and the
 // same label changes made earlier in the reading transaction all leave the
 // seek's answer equal to the nested loop's, in memory and on the reopened
-// paged store. The guarantee is the binding, so this test pins it: it fails if a
+// paged store. The guarantee is that check, so this test pins it: it fails if a
 // seek hit of another label is ever emitted.
 
 import (

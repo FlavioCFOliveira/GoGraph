@@ -10,21 +10,20 @@ import (
 	"math/rand/v2"
 	"slices"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
-// build_index.go — step 4 of the build: triple counts and the statistics
+// build_index.go — step 4 of the build: the statistics
 // sample (one pass over the node spool), the token, schema and stream-fed
 // trees of index.bin, the UNIQUE checks, the meta high-waters and statistics
 // generation 1 (task 3462; §5.2, §12.1–§12.9).
 
 // buildIndexes is step 4.
 func (b *builder) buildIndexes(ctx context.Context) error {
-	if err := b.triplesAndSample(ctx); err != nil {
+	if err := b.sampleStatistics(ctx); err != nil {
 		return err
 	}
 	if err := b.agg.flush(); err != nil {
@@ -46,78 +45,39 @@ func (b *builder) buildIndexes(ctx context.Context) error {
 	return b.writeStatistics(ctx)
 }
 
-// triplesAndSample walks the node spool once, in id order: it joins the
-// triple halves (dst, type, srcLabel) with the labels of dst into the
-// T(labelA, type, labelB) counts, and feeds the statistics sample, drawn by
+// sampleStatistics feeds the statistics sample from one walk of the node spool, drawn by
 // Knuth's selection sampling (Algorithm S, TAOCP vol. 2 §3.4.2) as the paged
-// statistics refresh draws pages.
-func (b *builder) triplesAndSample(ctx context.Context) error {
-	cur, err := b.tri.finish(ctx)
-	if err != nil {
-		return err
+// statistics refresh draws pages. The walk ends with the sample.
+func (b *builder) sampleStatistics(ctx context.Context) error {
+	total := b.stats.Nodes
+	want := min(total, uint64(b.cfg.sample)) //nolint:gosec // G115: non-negative, checked by resolveOptions
+	sb := b.cfg.statistics
+	if sb == nil || want == 0 {
+		return nil
 	}
-	defer func() { _ = cur.close() }() // its runs are scratch
+	b.sampled = want < total
 	rd, err := b.openSpool()
 	if err != nil {
 		return err
 	}
-	defer func() { _ = rd.close() }() // read-only scratch file
-	total := b.stats.Nodes
-	want := min(total, uint64(b.cfg.sample)) //nolint:gosec // G115: non-negative, checked by resolveOptions
-	sb := b.cfg.statistics
+	defer func() { _ = rd.close() }()         // read-only scratch file
 	rng := rand.New(rand.NewPCG(total, want)) //nolint:gosec // G404: sampling, not security
 	var seen, chosen uint64
-	var run [triRecBytes]byte
-	for rd.next() {
-		n := &rd.node
+	for chosen < want && rd.next() {
 		if seen%4096 == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		if sb != nil && chosen < want && rng.Uint64N(total-seen) < want-chosen {
+		if rng.Uint64N(total-seen) < want-chosen {
 			chosen++
-			if err := b.observe(sb, n); err != nil {
+			if err := b.observe(sb, &rd.node); err != nil {
 				return err
 			}
 		}
 		seen++
-		for cur.valid {
-			dst := binary.BigEndian.Uint64(cur.rec)
-			if dst < n.id {
-				return fmt.Errorf("%w: relationship target %d is not a node", ErrInvalidInput, dst)
-			}
-			if dst > n.id {
-				break
-			}
-			copy(run[:], cur.rec)
-			var times int64
-			for cur.valid && bytes.Equal(cur.rec, run[:]) {
-				times++
-				cur.advance()
-			}
-			t := binary.BigEndian.Uint32(run[8:])
-			a := binary.BigEndian.Uint32(run[12:])
-			for _, l := range count.Narrow(n.labels) {
-				b.agg.add(count.TripleKey(a, t, l), times)
-				b.agg.add(count.TripleKey(a, count.AnyType, l), times)
-			}
-			if err := b.agg.err(); err != nil {
-				return err
-			}
-		}
-		if cur.err != nil {
-			return cur.err
-		}
 	}
-	if rd.err != nil {
-		return rd.err
-	}
-	if cur.valid {
-		return fmt.Errorf("%w: relationship target %d is not a node", ErrInvalidInput, binary.BigEndian.Uint64(cur.rec))
-	}
-	b.sampled = chosen < total
-	return cur.err
+	return rd.err
 }
 
 // observe hands the labels and inline property values of sampled node n to
@@ -338,7 +298,8 @@ func (b *builder) loadGroup(ctx context.Context, cur *sortCursor, tag uint16) er
 					node = binary.LittleEndian.Uint64(v[record.RecordHeaderBytes:])
 				}
 				if prev != nil && bytes.Equal(prev, key[:p]) {
-					groupErr = fmt.Errorf("%w: nodes %d and %d", ErrDuplicateKey, prevID, node)
+					x, y := b.inputNodeID(prevID), b.inputNodeID(node)
+					groupErr = fmt.Errorf("%w: nodes %d and %d", ErrDuplicateKey, min(x, y), max(x, y))
 					yield(btree.Entry{}, groupErr)
 					return
 				}
@@ -402,9 +363,12 @@ func (b *builder) checkUnique(cur *sortCursor, tag uint16) error {
 		}
 		form, id := k[:len(k)-8], binary.BigEndian.Uint64(k[len(k)-8:])
 		if have && bytes.Equal(form, prev) {
+			if it.entity == index.EntityNode {
+				id, prevID = b.inputNodeID(id), b.inputNodeID(prevID)
+			}
 			return &ConstraintViolationError{
 				Constraint: it.def.Name, Kind: index.ConstraintUnique, Entity: it.entity,
-				EntityID: id, Holder: prevID, Reason: index.ReasonDuplicate,
+				EntityID: max(id, prevID), Holder: min(id, prevID), Reason: index.ReasonDuplicate,
 			}
 		}
 		prev, prevID, have = append(prev[:0], form...), id, true
@@ -479,12 +443,12 @@ func (b *builder) writeStatistics(ctx context.Context) error {
 
 // closeAll releases the sorters, the aggregation and the environment.
 func (b *builder) closeAll(ctx context.Context) error {
-	for _, s := range []*sorter{b.ix, b.adj, b.tri} {
+	for _, s := range []*sorter{b.ix, b.adj} {
 		if s != nil {
 			s.release()
 		}
 	}
-	b.ix, b.adj, b.tri = nil, nil, nil
+	b.ix, b.adj = nil, nil
 	if b.agg != nil {
 		b.agg.release()
 	}

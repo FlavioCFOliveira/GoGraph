@@ -152,6 +152,16 @@ func (w *worker) close() {
 	w.view.Close()
 }
 
+// nodeIDs returns the ids of the nodes in the view. A bulk load leaves free ids
+// between them (rmp #4257), and a read of a free one would measure nothing.
+func (w *worker) nodeIDs(ctx context.Context) ([]uint64, error) {
+	var ids []uint64
+	for w.nc.Scan(ctx, w.snap, 1, 0); w.nc.Next(); {
+		ids = append(ids, w.nc.ID())
+	}
+	return ids, w.nc.Err()
+}
+
 // pointRead reads node id and every one of its properties.
 func pointRead(ctx context.Context, w *worker, id uint64) (uint64, error) {
 	ok, err := w.nc.Single(ctx, w.snap, id)
@@ -181,8 +191,8 @@ func expand(ctx context.Context, w *worker, id uint64) (uint64, error) {
 
 // BenchmarkPageCache times point reads and one-hop expands through the page
 // cache, per cache regime and concurrency level. Each of the g goroutines
-// pins one read view and draws node ids uniformly from the fixture's id
-// range with its own seeded generator; b.N operations are split across them.
+// pins one read view and draws nodes uniformly from the fixture's with its own
+// seeded generator; b.N operations are split across them.
 func BenchmarkPageCache(b *testing.B) {
 	for _, op := range []struct {
 		name string
@@ -201,10 +211,6 @@ func BenchmarkPageCache(b *testing.B) {
 func runReads(b *testing.B, f *fixture.Fixture, op readOp, goroutines int, warm bool) {
 	ctx := context.Background()
 	pg := fixture.PagedOf(f.Graph())
-	hw := pg.Kernel().NodeIDHighWater()
-	if hw < 2 {
-		b.Fatalf("fixture %s holds no node", f.Spec().Key())
-	}
 	workers := make([]*worker, goroutines)
 	for i := range workers {
 		v, err := pg.View(ctx)
@@ -222,9 +228,13 @@ func runReads(b *testing.B, f *fixture.Fixture, op readOp, goroutines int, warm 
 			w.close()
 		}
 	}()
+	ids, err := workers[0].nodeIDs(ctx)
+	if err != nil || len(ids) == 0 {
+		b.Fatalf("fixture %s: %d nodes, %v", f.Spec().Key(), len(ids), err)
+	}
 	// Warm the resident regime outside the timer so its loop measures hits.
 	if warm {
-		for id := uint64(1); id < hw; id++ {
+		for _, id := range ids {
 			if _, err := op(ctx, workers[0], id); err != nil {
 				b.Fatal(err)
 			}
@@ -246,7 +256,7 @@ func runReads(b *testing.B, f *fixture.Fixture, op readOp, goroutines int, warm 
 		go func(i int, w *worker, n int) {
 			defer wg.Done()
 			for range n {
-				v, err := op(ctx, w, 1+w.rng.Uint64N(hw-1))
+				v, err := op(ctx, w, ids[w.rng.IntN(len(ids))])
 				if err != nil {
 					errs[i] = err
 					return

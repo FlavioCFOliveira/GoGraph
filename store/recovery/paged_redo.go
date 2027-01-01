@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/pageredo"
@@ -13,14 +14,29 @@ import (
 
 // Page redo of the paged engine (storage format §14.3, §14.4, §15.7 step 4).
 //
-// A block is redone on a private copy of its page (internal/pageredo): the copy is built (image
-// restored, or ops applied to the frame's current content), given the record's
-// LSN, header-validated (§4.4), and only then stored into the frame under its
-// exclusive latch, after the frame is marked dirty with the record's start as
-// its recLSN. A failure therefore never leaves a half-applied frame that
-// eviction could write back. The frame is written with sync/atomic stores
-// (Arena.StoreWords, 3392 R1) although no optimistic reader runs before Open
-// returns: the frame stays a frame of the shared cache.
+// A block is redone in the frame of its page (internal/pageredo), under the exclusive latch of the
+// frame: an image or a WILL_INIT block builds the page there, any other block changes only the bytes that
+// its operations name. The page then gets the record's LSN, its header is validated (§4.4), and the
+// frame is marked dirty with the record's start as its recLSN.
+//
+// # A failed block is never written back
+//
+// The evictor runs during redo and may write any frame that is dirty and not latched. An operation can
+// fail after others of its block have changed the page, and the frame can be dirty from an earlier record. So
+// a block that fails, or panics, fail-stops the Pager while its latch is still held
+// ([redoer.redo]). A write-back copies a page under the shared latch, which it gets only after that, and asks
+// the Pager for a failure between the copy and the write ([pagecache.Pager.WriteBack]): no copy of the
+// page as the failed block left it reaches a file. A copy that was taken before the latch
+// holds the page as it was. Nothing else writes a page: recovery has failed, so no checkpoint runs, and
+// the pages stay as the next recovery needs them.
+//
+// # Plain writes
+//
+// The frame is written as bytes, which [pagecache.Arena.Frame] allows for a bound frame only when no
+// optimistic reader can be inside. Recovery is that case: the goroutine that redoes is the only one that
+// reads pages before Open returns, but for the write-backs, which take the shared latch. Whoever reads the
+// frame later begins after the release of the latch. A host whose words are not little-endian uses a copy of the
+// page instead ([redoer.scratch]).
 
 // Header offsets of the common page header (§4.1) and of the B+tree node
 // header (§11.1) that redo reads from a page copy.
@@ -38,98 +54,131 @@ const (
 	pageWordCount = pagefile.PageSize / 8
 )
 
-// redoer applies blocks to pages through the page cache. Its scratch buffers
-// are reused for every block. It is owned by the recovery goroutine.
+// hostLittleEndian reports whether the memory of a frame holds its words as the bytes of the page.
+var hostLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
+
+// redoer applies blocks to pages through the page cache. It is owned by the recovery goroutine.
 type redoer struct {
 	pager  *pagecache.Pager
 	frames *pagecache.FrameTable
 	arena  *pagecache.Arena
 	stats  *PagedStats
-	words  [pageWordCount]uint64
-	page   [pagefile.PageSize]byte
+	// copies makes every block go through a copy of its page, as a host needs that is not
+	// little-endian; scratch is that copy, made at the first block.
+	copies  bool
+	scratch *pageCopy
 	// named[k] is one past the highest page of file kind k a block named
 	// (0: none); [coverRedone] raises the allocators' extents to it.
 	named [pagefile.FileKindUndo + 1]uint64
 }
 
+// pageCopy is a page as words of a frame and as bytes.
+type pageCopy struct {
+	words [pageWordCount]uint64
+	page  [pagefile.PageSize]byte
+}
+
 // block redoes one block of the record that starts at pos and ends at lsn.
+//
+// An image or a WILL_INIT block binds its page without reading the file: a torn on-disk copy is
+// never read (D13a). Any other block faults the page and applies its ops iff the page LSN is below
+// the record's LSN (§15.7 step 4). A page that fails its verification fails the fault (Pager
+// fail-stop): no image or init preceded it after the redo position, so nothing can repair it.
 func (r *redoer) block(ctx context.Context, b wal.BlockView, pos, lsn uint64) error {
 	k := pagefile.FileKind(b.FileKind)
 	if k.Valid() {
 		r.named[k] = max(r.named[k], b.PageNo+1)
 	}
+	var (
+		f    uint32
+		err  error
+		what = "fault"
+	)
 	switch {
 	case pageredo.Rebuilds(b):
-		// The page is rebuilt from nothing before the frame is taken (NewPage zeroes a
-		// resident page).
-		if err := pageredo.Rebuild(&r.page, b, lsn); err != nil {
-			return pagedCorrupt(pos, "redo", err)
-		}
-		if err := r.install(ctx, k, b.PageNo, pos); err != nil {
-			return err
-		}
-		if b.Flags&wal.BlockImage != 0 {
-			r.stats.Images++
-		} else {
-			r.stats.Inits++
-		}
-		return nil
+		what = "bind"
+		f, err = r.pager.NewPage(ctx, k, b.PageNo)
 	case b.Flags&wal.BlockOps != 0:
-		return r.applyBlock(ctx, k, b, pos, lsn)
+		f, err = r.pager.LatchExclusive(ctx, k, b.PageNo)
+	default:
+		return nil // a block reference without image or ops changes nothing
 	}
-	// A block reference without image or ops changes nothing.
-	return nil
-}
-
-// install stores r.page, the complete new content of page pageNo of file k,
-// into a frame bound without reading the file (an image or a WILL_INIT
-// rebuild: a torn on-disk copy is never read, D13a).
-func (r *redoer) install(ctx context.Context, k pagefile.FileKind, pageNo, pos uint64) error {
-	f, err := r.pager.NewPage(ctx, k, pageNo)
 	if err != nil {
-		return fmt.Errorf("recovery: redo record at %d: bind %s page %d: %w", pos, k, pageNo, err)
+		return fmt.Errorf("recovery: redo record at %d: %s %s page %d: %w", pos, what, k, b.PageNo, err)
 	}
 	defer r.frames.ExclusiveRelease(f)
-	r.finish(f, pos)
-	return nil
-}
-
-// applyBlock faults the page of an op block and applies the ops iff the page
-// LSN is below the record's LSN (§15.7 step 4). A page that fails its
-// verification fails the fault (Pager fail-stop): no image or init preceded
-// it after the redo position, so nothing can repair it.
-func (r *redoer) applyBlock(ctx context.Context, k pagefile.FileKind, b wal.BlockView, pos, lsn uint64) error {
-	f, err := r.pager.LatchExclusive(ctx, k, b.PageNo)
-	if err != nil {
-		return fmt.Errorf("recovery: redo record at %d: fault %s page %d: %w", pos, k, b.PageNo, err)
-	}
-	defer r.frames.ExclusiveRelease(f)
-	r.arena.CopyWords(f, 0, r.words[:])
-	if r.words[0] >= lsn {
-		r.stats.Skipped++
-		return nil
-	}
-	for i, w := range &r.words { // &: ranging over the array would copy 16 KiB
-		binary.LittleEndian.PutUint64(r.page[8*i:], w)
-	}
-	applied, err := pageredo.Apply(&r.page, b, lsn)
-	if err != nil {
+	changed, err := r.redo(f, b, pos, lsn)
+	switch {
+	case err != nil:
 		return pagedCorrupt(pos, "redo", err)
+	case !changed:
+		r.stats.Skipped++
+	case b.Flags&wal.BlockImage != 0:
+		r.stats.Images++
+	case b.Flags&wal.BlockWillInit != 0:
+		r.stats.Inits++
+	default:
+		r.stats.Applied++
 	}
-	if !applied {
-		return nil // no operation; the page LSN was compared above
-	}
-	r.finish(f, pos)
-	r.stats.Applied++
 	return nil
 }
 
-// finish stores r.page, which redo has completed and validated, into frame f, which the
-// caller holds exclusively.
-func (r *redoer) finish(f uint32, pos uint64) {
-	for i := range r.words {
-		r.words[i] = binary.LittleEndian.Uint64(r.page[8*i:])
+// redo changes frame f, which the caller holds exclusively, by block b. It reports false when the page
+// holds the change already. When it does not return in the regular way, the Pager has failed before the
+// caller can release the latch, so that the frame is never written back.
+func (r *redoer) redo(f uint32, b wal.BlockView, pos, lsn uint64) (changed bool, err error) {
+	done := false
+	defer func() {
+		if !done {
+			cause := err
+			if cause == nil {
+				cause = errRedoPanic
+			}
+			_ = r.pager.Fail(pagedCorrupt(pos, "redo", cause)) // err is what recovery reports
+		}
+	}()
+	page := r.load(f)
+	if pageredo.Rebuilds(b) {
+		changed, err = true, pageredo.Rebuild(page, b, lsn)
+	} else {
+		changed, err = pageredo.Apply(page, b, lsn)
 	}
-	r.frames.MarkDirty(f, pos)
-	r.arena.StoreWords(f, 0, r.words[:])
+	if err != nil {
+		return false, err
+	}
+	if changed {
+		r.store(f)
+		r.frames.MarkDirty(f, pos)
+	}
+	done = true
+	return changed, nil
+}
+
+// errRedoPanic is why the Pager fails when the redo of a block panics.
+var errRedoPanic = errors.New("the redo of a block did not end")
+
+// load returns the page in frame f: the frame itself, or a copy that [redoer.store] writes back to it.
+func (r *redoer) load(f uint32) *[pagefile.PageSize]byte {
+	if !r.copies {
+		return (*[pagefile.PageSize]byte)(r.arena.Frame(f))
+	}
+	if r.scratch == nil {
+		r.scratch = new(pageCopy)
+	}
+	r.arena.CopyWords(f, 0, r.scratch.words[:])
+	for i, w := range &r.scratch.words { // &: ranging over the array would copy 16 KiB
+		binary.LittleEndian.PutUint64(r.scratch.page[8*i:], w)
+	}
+	return &r.scratch.page
+}
+
+// store writes the page that [redoer.load] returned for f to the frame, when that was a copy.
+func (r *redoer) store(f uint32) {
+	if !r.copies {
+		return
+	}
+	for i := range r.scratch.words {
+		r.scratch.words[i] = binary.LittleEndian.Uint64(r.scratch.page[8*i:])
+	}
+	r.arena.StoreWords(f, 0, r.scratch.words[:])
 }

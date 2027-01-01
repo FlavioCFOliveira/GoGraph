@@ -19,6 +19,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
@@ -180,6 +181,25 @@ func structureRows() []corruptRow {
 				seg := framedSegment(t, b)
 				editWAL(t, b, seg, func(data []byte) []byte {
 					data[32+wal.PagedHeaderSize+4] ^= 0xFF // a payload byte of the segment's first frame
+					return data
+				})
+				return walFile, NoPage, nil
+			}},
+		// No open reads a frame below the redo point (store/wal, redostart.go), so only a check can find this.
+		{name: "wal-frame-below-the-redo-point", level: LevelChecksum, kind: KindWALFrame,
+			apply: func(t *testing.T, _ *testfw.Env, c *checker, _ *fixture, b *backend) (string, uint64, *Input) {
+				seg := framedSegment(t, b)
+				editWAL(t, b, seg, func(data []byte) []byte {
+					first, err := wal.DecodePaged(bytes.NewReader(data[32:]))
+					if err != nil {
+						t.Fatal(err)
+					}
+					off := 32 + wal.PagedHeaderSize + len(first.Payload) // the second frame
+					second, err := wal.DecodePaged(bytes.NewReader(data[off:]))
+					if err != nil || second.Pos+uint64(wal.PagedHeaderSize+len(second.Payload)) >= c.ctl.CheckpointRedoPos {
+						t.Fatalf("the second frame, at %d, is not below the redo point %d (%v)", second.Pos, c.ctl.CheckpointRedoPos, err)
+					}
+					data[off+wal.PagedHeaderSize+4] ^= 0xFF
 					return data
 				})
 				return walFile, NoPage, nil
@@ -440,6 +460,30 @@ func crossRefRows() []corruptRow {
 					}
 				}
 				t.Fatalf("no ID_BY_KEY entry of node %d", victim)
+				return "", 0, nil
+			}},
+		{name: "stored-key-is-derived-key", level: LevelCrossRef, kind: KindUserKey,
+			apply: func(t *testing.T, _ *testfw.Env, c *checker, f *fixture, b *backend) (string, uint64, *Input) {
+				epoch := c.s3.nodes[f.uniq[0]].rec.slot.Header.Epoch
+				text := synthkey.Derived{Store: c.hdr.StoreID, ID: f.uniq[0], Epoch: epoch}.String()
+				byID := uint64(NoPage)
+				for i := range c.tree(btree.TreeKeyByID) {
+					e := &c.s2.trees[btree.TreeKeyByID][i]
+					if binary.BigEndian.Uint64(e.key) == f.short {
+						vo := valOff(btree.TreeKeyByID, e) + 4
+						editPage(t, c, b, pagefile.FileKindIndex, e.page, true, func(p *page) { copy(p[vo:], text) })
+						byID = e.page
+					}
+				}
+				for i := range c.tree(btree.TreeIDByKey) {
+					e := &c.s2.trees[btree.TreeIDByKey][i]
+					if binary.LittleEndian.Uint64(e.val[record.RecordHeaderBytes:]) == f.short {
+						ko := keyOff(btree.TreeIDByKey, e) + 1 + 4 // the marker and the length
+						editPage(t, c, b, pagefile.FileKindIndex, e.page, true, func(p *page) { copy(p[ko:], text) })
+						return indexFile, byID, nil
+					}
+				}
+				t.Fatalf("no ID_BY_KEY entry of node %d", f.short)
 				return "", 0, nil
 			}},
 		orphanRunRow(),

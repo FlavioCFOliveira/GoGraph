@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -60,6 +59,10 @@ import (
 //     wakes them all. A durable syncer so never waits behind a later round's
 //     fsync (task 3521; MariaDB group_commit_lock::release,
 //     storage/innobase/log/log0sync.cc).
+//   - Publication (rmp #4250). The leader of a round hands the commits that its fsync
+//     covered, its own among them, to [GroupMember.PublishGroup] after it has released
+//     writeMu, then wakes the followers, and last the next leader
+//     ([pagedLog.endRound]). See docs/design-group-publication.md.
 //   - Buffer space (credits). The WAL buffer is a fixed ring. A frame's ring
 //     bytes are taken from the free pool before it is reserved, and returned
 //     when the bytes are written, so the copy never waits. A page writer takes
@@ -76,6 +79,19 @@ import (
 //     space of the frame ([pagedLog.makeRoom]), so a full disk refuses the
 //     append with [ErrNoRoom] and leaves the log as it was.
 //
+// # A log that nobody reads (rmp #4188)
+//
+// The writer of an in-memory graph ([logDropper]) keeps no record. An append adds
+// [droppedRecordBytes] to the insert position with one atomic addition, and returns the sum, which is
+// durable at once: every record has a position of its own, above every position handed out before
+// it, as the page LSNs, the recLSNs and the trigger of the checkpoint need, and nothing waits for
+// a write. No lock is taken (rmp #4219): the position is all that appenders share. A structure
+// modification of a B+tree takes an equal page LSN for an unchanged page (store/btree, lockAt), so
+// two records must never get one position. [Writer.AppendRecordFPIWith] does not even call the
+// function that builds the record, and [OpBuffer.ResetFor] makes the buffers of the callers check
+// their ops without encoding them. There is no buffer, no write and no new segment, and a
+// checkpoint publishes no control file.
+//
 // No goroutine is started: the log is written by the goroutines that need it
 // written, exactly as before.
 
@@ -91,6 +107,12 @@ const (
 	// MaxBufferBytes is the largest WAL buffer [Options] accepts.
 	MaxBufferBytes int64 = 1 << 30
 )
+
+// droppedRecordBytes is the distance between the positions of two records that are not kept
+// ([pagedLog.drop]): about the size of a record of a load, so that checkpoints, whose trigger
+// is the growth of the log, come about as often as with a log. Those of such a log write no page; they
+// fold the count deltas (store/checkpoint).
+const droppedRecordBytes = 512
 
 // epochStripes is the number of striped completion counters per epoch. Eight
 // matches PostgreSQL's NUM_XLOGINSERT_LOCKS (xlog.c:151): the decrement after
@@ -160,6 +182,11 @@ type epochStripe struct {
 type pagedLog struct {
 	w *Writer
 
+	// drop says that no record is kept ([logDropper]); set once. ring is nil then, every
+	// position handed out is durable ([Writer.durableEnd]), and the insert position of the Writer
+	// takes the place of resPos, which stays where the log was opened.
+	drop bool
+
 	// ring is the WAL buffer; ringCap its size; directOver the largest frame
 	// copied through it (half the ring) and the cap of pre-acquired credits.
 	ring       []byte
@@ -196,6 +223,7 @@ type pagedLog struct {
 	written     int64  // log position written to the active segment
 	ringWritten int64  // ring cursor of the next byte to write
 	block       []byte // the block that joins two parts of a write (writePair)
+	fill        logFill
 	shut        bool
 
 	// Group-commit wait list, guarded by waitMu: the syncTo callers parked
@@ -203,27 +231,52 @@ type pagedLog struct {
 	// length is bounded by the number of goroutines inside syncTo.
 	waitMu   sync.Mutex
 	syncWait []*syncWaiter
+	grouped  uint64 // commits that the leader of their round published, its own included
 	// waiterPool recycles syncWaiters, so parking allocates nothing in the
 	// steady state.
 	waiterPool sync.Pool
+	roundPool  sync.Pool     // *groupRound
+	parks      atomic.Uint64 // how often a syncer slept
 
 	failed atomic.Pointer[error]
 }
 
-// syncWaiter is one syncTo caller parked in the wait list. ch has capacity 1
-// and is sent to only under waitMu, by the release that removes the waiter
-// from the list, so a send never blocks.
+// GroupMember is a commit that waits for the fsync of its record ([Writer.SyncMember]).
+//
+// Concurrency: a member is not safe for concurrent use. Its owner has it until it calls SyncMember, and the
+// leader of the round until the owner wakes.
+type GroupMember interface {
+	// PublishGroup publishes the commits members, whose records are durable. The leader of the round
+	// calls it on its own member; members holds that one and at least one other, in no order, all given to the
+	// same Writer. Their owners are asleep until it has returned or panicked, so it may read and write
+	// what they own, and must leave there whether it has published each: an owner that was not
+	// reached publishes its commit itself. It holds no lock of the Writer. It must not append to the log
+	// nor wait for a commit. members is valid during the call only.
+	PublishGroup(members []GroupMember)
+}
+
+// syncWaiter is one syncTo caller parked in the wait list. ch has capacity 1.
+// Whoever takes the waiter out of the list sends to it, once, unless it is the waiter
+// itself; so a send never blocks, and a waiter that is no longer in the list has a send coming.
 type syncWaiter struct {
 	target int64
+	member GroupMember // nil when its owner publishes, or has nothing to publish
 	ch     chan struct{}
+}
+
+// groupRound is the working memory of [pagedLog.endRound].
+type groupRound struct {
+	waiters []*syncWaiter
+	members []GroupMember
 }
 
 // newPagedLog returns the insertion state of w, whose open-time scan has set
 // the end of the log. It runs before w is shared.
 func newPagedLog(w *Writer, bufBytes int64) *pagedLog {
+	d, ok := w.fsys.(logDropper)
 	p := &pagedLog{
 		w:            w,
-		ring:         make([]byte, bufBytes),
+		drop:         ok && bool(d.DropsLog()),
 		ringCap:      bufBytes,
 		directOver:   bufBytes / 2,
 		resPos:       w.appendedPos,
@@ -232,7 +285,12 @@ func newPagedLog(w *Writer, bufBytes int64) *pagedLog {
 		free:         bufBytes,
 		written:      w.appendedPos,
 	}
+	if !p.drop {
+		p.ring = make([]byte, bufBytes)
+	}
+	p.fill.end = w.activeOffset(p.written)
 	p.waiterPool.New = func() any { return &syncWaiter{ch: make(chan struct{}, 1)} }
+	p.roundPool.New = func() any { return new(groupRound) }
 	w.durableAt.Store(w.durablePos)
 	return p
 }
@@ -373,6 +431,61 @@ func (p *pagedLog) releaseWrite() {
 	p.wakeSyncers()
 }
 
+// endRound releases writeMu after a round that made the record of m durable. The commits that the round
+// covered are published together, on this goroutine, and their owners woken after that, so each of them
+// finds its commit published. With no such owner nothing is published: the caller does it.
+//
+// The next leader is woken last. A committer that is running may lead before that, and otherwise the next
+// round waits for the publication, a few microseconds, in which more commits come to share it: to wake
+// the leader first cost one fsync in sixteen commits more (docs/design-group-publication.md).
+func (p *pagedLog) endRound(m GroupMember) {
+	r, _ := p.roundPool.Get().(*groupRound)
+	p.writeMu.Unlock()
+	p.takeMembers(r)
+	defer func() { // also when PublishGroup panics
+		for _, sw := range r.waiters {
+			sw.ch <- struct{}{}
+		}
+		clear(r.waiters)
+		clear(r.members)
+		r.waiters, r.members = r.waiters[:0], r.members[:0]
+		p.roundPool.Put(r)
+		p.wakeSyncers()
+		if p.waiters.Load() > 0 {
+			p.notify()
+		}
+	}()
+	if len(r.waiters) == 0 {
+		return
+	}
+	r.members = append(r.members, m)
+	for _, sw := range r.waiters {
+		r.members = append(r.members, sw.member)
+	}
+	m.PublishGroup(r.members)
+}
+
+// takeMembers moves the durable syncers that are group members from the wait list to r. The caller, which
+// holds no lock, wakes them.
+func (p *pagedLog) takeMembers(r *groupRound) {
+	p.waitMu.Lock()
+	defer p.waitMu.Unlock()
+	durable := p.w.durableEnd()
+	keep := p.syncWait[:0]
+	for _, sw := range p.syncWait {
+		if sw.member != nil && sw.target <= durable {
+			r.waiters = append(r.waiters, sw)
+		} else {
+			keep = append(keep, sw)
+		}
+	}
+	clear(p.syncWait[len(keep):])
+	p.syncWait = keep
+	if len(r.waiters) > 0 {
+		p.grouped += uint64(len(r.waiters)) + 1
+	}
+}
+
 // wakeSyncers wakes, and removes from the wait list, every parked syncer whose
 // target is durable and the oldest other one, which leads the next round
 // (MariaDB main 3527e3bc, storage/innobase/log/log0sync.cc
@@ -385,7 +498,7 @@ func (p *pagedLog) wakeSyncers() {
 		p.waitMu.Unlock()
 		return
 	}
-	durable := p.w.durableAt.Load()
+	durable := p.w.durableEnd()
 	all := p.w.closed.Load() || p.err() != nil
 	keep := p.syncWait[:0]
 	led := false
@@ -412,13 +525,18 @@ func (p *pagedLog) park(sw *syncWaiter) {
 	p.waitMu.Unlock()
 }
 
-// unpark removes sw from the wait list when a release has not already done so.
+// unpark takes sw, whose owner calls it, out of the wait list. When a release has already done so it
+// waits for the word of that release, which may be publishing the commit of sw meanwhile.
 func (p *pagedLog) unpark(sw *syncWaiter) {
 	p.waitMu.Lock()
-	if i := slices.Index(p.syncWait, sw); i >= 0 {
+	i := slices.Index(p.syncWait, sw)
+	if i >= 0 {
 		p.syncWait = slices.Delete(p.syncWait, i, i+1)
 	}
 	p.waitMu.Unlock()
+	if i < 0 {
+		<-sw.ch
+	}
 }
 
 // reservation is one reserved frame.
@@ -502,13 +620,26 @@ func (p *pagedLog) drain() int64 {
 	return upto
 }
 
-// copyIn copies b into the ring at cursor off, wrapping at the end.
-func (p *pagedLog) copyIn(off int64, b []byte) {
-	i := off % p.ringCap
-	n := copy(p.ring[i:], b)
-	if n < len(b) {
-		copy(p.ring, b[n:])
+// dropFrame is the append of a log that keeps no record: it returns the position after a record of
+// [droppedRecordBytes], by one atomic addition (rmp #4219). The caller holds the exclusive latch of
+// every page that gets the position, so the positions of one page rise in the order of its changes.
+//
+// An append that a Close overtakes between the check and the addition gets its position all the
+// same, as if it had come before the Close: there is nothing that the Close would have had to write.
+func (p *pagedLog) dropFrame() (int64, error) {
+	if err := p.usable(); err != nil {
+		return 0, err
 	}
+	return p.w.insertPos.Add(droppedRecordBytes), nil
+}
+
+// copyIn copies b into the ring at cursor off, wrapping at the end, XORed with the pattern mask
+// of a payload that begins with b (mask.go; 0 changes nothing).
+func (p *pagedLog) copyIn(off int64, b []byte, mask uint16) {
+	i := off % p.ringCap
+	n := int(min(int64(len(b)), p.ringCap-i))
+	maskCopy(p.ring[i:], b[:n], mask, 0)
+	maskCopy(p.ring, b[n:], mask, n) // what wrapped around
 }
 
 // appendFrame appends payload as one frame and returns the position after it.
@@ -516,6 +647,10 @@ func (p *pagedLog) copyIn(off int64, b []byte) {
 // with ctx. With check set, the reservation is refused (ok false, nothing
 // appended, nothing consumed) when the FPI horizon is no longer horizon.
 func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, check bool, horizon int64) (lsn int64, ok bool, err error) {
+	if p.drop {
+		lsn, err := p.dropFrame()
+		return lsn, err == nil, err
+	}
 	if len(payload) > maxFrameSize {
 		p.w.count(ctrEncodeErrors)
 		return 0, false, ErrFrameTooLarge
@@ -560,15 +695,9 @@ func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, 
 		// The header wraps around the end of the ring: once per turn of the ring.
 		b := make([]byte, PagedHeaderSize)
 		putPagedHeader(b, &h)
-		p.copyIn(r.ringOff, b)
+		p.copyIn(r.ringOff, b, 0)
 	}
-	p.copyIn(r.ringOff+PagedHeaderSize, payload)
-	if mask != 0 {
-		i := (r.ringOff + PagedHeaderSize) % p.ringCap
-		first := min(int64(len(payload)), p.ringCap-i)
-		maskPayload(p.ring[i:i+first], mask, 0)
-		maskPayload(p.ring[:int64(len(payload))-first], mask, int(first)) // what wrapped around
-	}
+	p.copyIn(r.ringOff+PagedHeaderSize, payload, mask)
 	r.stripe.Add(-1)
 	if p.waiters.Load() > 0 {
 		p.notify()
@@ -667,8 +796,9 @@ func (p *pagedLog) appendDirect(payload []byte, crc uint32, mask uint16, n int64
 	hdr := make([]byte, PagedHeaderSize)
 	putPagedHeader(hdr, &h)
 	if mask != 0 {
-		payload = bytes.Clone(payload) // it belongs to the caller; rare, for so large a frame
-		maskPayload(payload, mask, 0)
+		masked := make([]byte, len(payload)) // payload belongs to the caller; rare, for so large a frame
+		maskCopy(masked, payload, mask, 0)
+		payload = masked
 	}
 	if err := p.writePair(hdr, payload); err != nil {
 		return 0, false, p.poison(err)
@@ -756,6 +886,9 @@ func (p *pagedLog) popBound() {
 // way and at upto. It returns the poison error on failure. The caller holds
 // writeMu.
 func (p *pagedLog) writeLocked(upto int64) error {
+	if p.drop {
+		return nil // nothing is buffered
+	}
 	for {
 		if err := p.err(); err != nil {
 			return err
@@ -792,6 +925,11 @@ func (p *pagedLog) writeLocked(upto int64) error {
 // b is written. The caller holds writeMu.
 func (p *pagedLog) switchSegment(b segBoundary) error {
 	w := p.w
+	// Nothing is left to cut here (fill.go). If there were, it would have to be durable before the next
+	// segment gets a byte.
+	if err := p.cutFill(); err != nil {
+		return p.poison(err)
+	}
 	crashpoint.Breakpoint("wal.rollover.old-flushed-pre-fsync")
 	if err := w.dataSyncFile(); err != nil {
 		return p.poison(err)
@@ -810,6 +948,7 @@ func (p *pagedLog) switchSegment(b segBoundary) error {
 	_ = old.Close() // best-effort: every byte of it is durable
 	w.segNo++
 	w.segStart, w.fileBase = b.pos, segHeaderSize
+	p.fill.end, p.fill.off = segHeaderSize, false
 	w.segMu.Lock()
 	w.segs = append(w.segs, segMeta{no: w.segNo, start: b.pos, prevFramePos: b.prevFramePos})
 	w.segMu.Unlock()
@@ -820,11 +959,15 @@ func (p *pagedLog) switchSegment(b segBoundary) error {
 }
 
 // syncLocked fsyncs the active segment when the written prefix is not yet
-// durable, and publishes the new durable position. The caller holds writeMu.
+// durable, and publishes the new durable position. Before the fsync it may write zeros ahead of the
+// end of the log (fill.go). The caller holds writeMu.
 func (p *pagedLog) syncLocked() error {
 	w := p.w
 	if w.durableAt.Load() >= p.written {
 		return nil
+	}
+	if err := p.fillAhead(); err != nil {
+		return err
 	}
 	crashpoint.Breakpoint("wal.sync.pre-datasync")
 	if err := w.dataSyncFile(); err != nil {
@@ -862,12 +1005,15 @@ func (p *pagedLog) poison(cause error) error {
 // durable position is published, so no wake-up is lost: a release either
 // precedes the registration, and the re-check or TryLock then sees its effect,
 // or it finds the caller listed.
-func (p *pagedLog) syncTo(target int64) error {
+//
+// m is nil, or the commit whose record ends at target: the leader of a round publishes those of the
+// round ([GroupMember]). m may have been published only when syncTo returns nil.
+func (p *pagedLog) syncTo(target int64, m GroupMember) error {
 	w := p.w
 	if w.closed.Load() {
 		return ErrWriterClosed
 	}
-	if target <= w.durableAt.Load() {
+	if target <= w.durableEnd() {
 		// Another round's fsync already covered target: a coalesced follower,
 		// counted as on the parked path below.
 		metrics.IncCounter("store.wal.SyncGroup.coalesced", 1)
@@ -880,47 +1026,53 @@ func (p *pagedLog) syncTo(target int64) error {
 		return fmt.Errorf("%w: %d > %d", ErrLSNBeyondLog, target, end)
 	}
 	if p.writeMu.TryLock() {
-		return p.leadLocked(target)
+		return p.leadLocked(target, m)
 	}
 	sw, _ := p.waiterPool.Get().(*syncWaiter)
-	sw.target = target
-	defer p.recycle(sw)
+	sw.target, sw.member = target, m
+	defer func() { // sw is not in the list and its channel is empty on every way out
+		sw.member = nil
+		p.waiterPool.Put(sw)
+	}()
 	for {
 		p.park(sw)
-		if target <= w.durableAt.Load() {
-			// Durability is tested before the poison (rmp #2322): a round that
-			// fails after the one that covered target does not fail this caller.
+		if target > w.durableAt.Load() && p.err() == nil {
+			if p.writeMu.TryLock() {
+				p.unpark(sw)
+				return p.leadLocked(target, m)
+			}
+			p.parks.Add(1)
+			<-sw.ch
+		} else {
 			p.unpark(sw)
+		}
+		// Out of the list. Durability is tested before the poison (rmp #2322): a round that
+		// fails after the one that covered target does not fail this caller.
+		if target <= w.durableAt.Load() {
 			metrics.IncCounter("store.wal.SyncGroup.coalesced", 1)
 			return nil
 		}
 		if err := p.err(); err != nil {
-			p.unpark(sw)
 			return err
 		}
 		if p.writeMu.TryLock() {
-			p.unpark(sw)
-			return p.leadLocked(target)
+			return p.leadLocked(target, m)
 		}
-		<-sw.ch
 	}
 }
 
-// recycle returns sw, no longer listed, to the pool, consuming the wake a
-// release may have sent between its last registration and its removal.
-func (p *pagedLog) recycle(sw *syncWaiter) {
-	select {
-	case <-sw.ch:
-	default:
-	}
-	p.waiterPool.Put(sw)
-}
-
-// leadLocked runs one group-commit round for target. The caller holds writeMu;
-// leadLocked releases it.
-func (p *pagedLog) leadLocked(target int64) error {
+// leadLocked runs one group-commit round for target, the end of the record of m when that is not nil.
+// The caller holds writeMu; leadLocked releases it.
+func (p *pagedLog) leadLocked(target int64, m GroupMember) error {
 	w := p.w
-	defer p.unlockWrite()
+	led := false
+	defer func() {
+		if led && m != nil {
+			p.endRound(m)
+			return
+		}
+		p.unlockWrite()
+	}()
 	if target <= w.durableAt.Load() {
 		metrics.IncCounter("store.wal.SyncGroup.coalesced", 1)
 		return nil
@@ -941,7 +1093,41 @@ func (p *pagedLog) leadLocked(target int64) error {
 	// writer's SyncGroup counts it, so leaders + coalesced followers account for
 	// every round on either writer kind.
 	metrics.IncCounter("store.wal.SyncGroup.leader", 1)
+	led = true
 	return nil
+}
+
+// GroupStats is what the group commits of a [PagedVersion] writer have done.
+//
+// Concurrency: it is a plain value without references; copies are safe for concurrent use.
+type GroupStats struct {
+	// Parks counts how often a caller of [Writer.SyncGroup] or [Writer.SyncMember] slept.
+	Parks uint64
+	// Published counts the commits that the leader of their round published
+	// ([GroupMember.PublishGroup]), its own included.
+	Published uint64
+}
+
+// GroupStats returns the counts since the open, zero for another kind of writer. Safe for concurrent use.
+func (w *Writer) GroupStats() GroupStats {
+	p := w.pl
+	if p == nil {
+		return GroupStats{}
+	}
+	p.waitMu.Lock()
+	defer p.waitMu.Unlock()
+	return GroupStats{Parks: p.parks.Load(), Published: p.grouped}
+}
+
+// SyncMember is [Writer.SyncGroup] for the commit m, whose record ends at target. When an fsync covers
+// it together with others, the leader of the round publishes them all
+// ([GroupMember.PublishGroup]) before SyncMember returns nil; m knows then whether it was published. After an
+// error it was not. It returns [ErrNotPaged] on a writer that is not a [PagedVersion] writer.
+func (w *Writer) SyncMember(target int64, m GroupMember) error {
+	if w.pl == nil {
+		return ErrNotPaged
+	}
+	return w.pl.syncTo(target, m)
 }
 
 // appendRun is [Writer.AppendRun] on a paged writer: every emitted payload is
@@ -975,6 +1161,9 @@ func (p *pagedLog) beginCheckpoint() (int64, error) {
 		return 0, err
 	}
 	p0 := p.resPos
+	if p.drop {
+		p0 = p.w.insertPos.Load()
+	}
 	p.w.fpiHorizon.Store(p0)
 	return p0, nil
 }
@@ -1006,7 +1195,12 @@ func (p *pagedLog) close() error {
 	// reads the ring again. Drop it: a closed Writer can stay reachable for
 	// two collections through the sync.Pools of the store objects that
 	// reference it (rmp #3620), and the ring must not stay with it.
-	p.ring = nil
+	p.ring, p.fill.zeros = nil, nil
+	if err == nil {
+		// A closed log ends at its last frame. No fsync follows: zeros that come back at a power
+		// failure are a clean end for the next open, which cuts them.
+		_ = p.cutFill()
+	}
 	if err != nil {
 		// Second-chance truncation of the non-durable suffix, as Writer.Close.
 		_ = w.f.Truncate(w.activeOffset(w.durableAt.Load()))
@@ -1055,6 +1249,13 @@ func (w *Writer) AcquireCredits(ctx context.Context, c *Credits, n int64) error 
 	if c.n+n > p.directOver {
 		return fmt.Errorf("%w: %d bytes requested, %d held, cap %d", ErrCreditsTooLarge, n, c.n, p.directOver)
 	}
+	if p.drop { // there is no buffer to wait for
+		if err := p.usable(); err != nil {
+			return err
+		}
+		c.n += n
+		return nil
+	}
 	if err := p.acquire(ctx, n, true); err != nil {
 		return err
 	}
@@ -1070,7 +1271,9 @@ func (w *Writer) ReleaseCredits(c *Credits) {
 	if p == nil || c.n == 0 {
 		return
 	}
-	p.held.Add(-c.n)
-	p.release(c.n)
+	if !p.drop {
+		p.held.Add(-c.n)
+		p.release(c.n)
+	}
 	c.n = 0
 }

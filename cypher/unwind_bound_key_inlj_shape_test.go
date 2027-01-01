@@ -119,10 +119,9 @@ func inljFindSelectionOverApply(plan ir.LogicalPlan) (*ir.Selection, *ir.Apply) 
 // one that fails. "admitted" means every condition the probe can evaluate without
 // a live index manager holds.
 //
-// It deliberately stops short of the index conditions (findBoundNumericBTree,
-// numericIndexCoversScan), which need the live graph; those are covered by the
-// counter-based cases, and by the existing
-// TestIndexNestedLoopJoin_DeclinesWithoutFullNumericCoverage.
+// It deliberately stops short of the index conditions (pagedIndexUsable,
+// pagedIndexHoldsKeys), which need the live graph; those are covered by the
+// counter-based cases, and by TestIndexNestedLoopJoin_AnyKind_4216.
 func inljTriggerStage(plan ir.LogicalPlan, params map[string]expr.Value, labelPop int) string {
 	sel, apply := inljFindSelectionOverApply(plan)
 	if sel == nil {
@@ -303,16 +302,12 @@ func TestUnwindBoundKey_StageWalkAgreesWithTheCounter(t *testing.T) {
 		n, b int
 		soak bool
 	}
-	// The grid spans both sides of the population floor. The cost gate admits
-	// every B for N below 2^indexSeekLevelsPerHashRow = 32768 (see
-	// TestIndexNestedLoopCrossover and the threshold check in this file), so no
-	// cell here reaches its decline side; the short layer covers B up to 10N with
-	// {400, 4000}. {2000, 200000} covers B = 100N, which only a change to the gate
-	// above B = 10N would distinguish; it costs 16 s under -race, so it runs in the
-	// soak layer (rmp #3152).
+	// The grid spans both sides of the population floor and both sides of the cost gate,
+	// which declines a batch of more than a fifth of the population. {2000, 200000} covers
+	// B = 100N; it costs 16 s under -race, so it runs in the soak layer (rmp #3152).
 	cells := []cell{
 		{40, 4, false}, {40, 20, false}, {63, 20, false}, {64, 20, false},
-		{400, 20, false}, {400, 400, false}, {400, 4000, false},
+		{400, 20, false}, {400, 80, false}, {400, 81, false}, {400, 4000, false},
 		{2000, 1, false}, {2000, 20, false}, {2000, 2000, false},
 		{2000, 200000, true},
 	}
@@ -433,14 +428,12 @@ func TestUnwindBoundKey_CountProjectionKeepsTheTriggerShape(t *testing.T) {
 	}
 }
 
-// TestUnwindBoundKey_TheThreeDeclineCauses enumerates every condition that can
-// send this shape to the hash join, and pins WHICH one each case exercises.
+// TestUnwindBoundKey_FloorAndKeyKind pins that the population decides the plan and the kind of
+// the key does not.
 //
-// The distinction matters because #2813's observation — NodeByLabelScan +
-// HashJoin — is produced by the LAST case here and by no other. A numeric key at
-// N ≥ 64 takes the seek, as the grid shows, so a report of "the seek is not
-// planned" is a report about the KEY TYPE, not about the trigger or the gate.
-func TestUnwindBoundKey_TheThreeDeclineCauses(t *testing.T) {
+// #2813's observation — NodeByLabelScan + HashJoin — came from a string key: the join asked
+// for a numeric index then. It seeks a key of any kind since rmp #4216.
+func TestUnwindBoundKey_FloorAndKeyKind(t *testing.T) {
 	const mod = 20
 	cases := []struct {
 		name string
@@ -466,14 +459,11 @@ func TestUnwindBoundKey_TheThreeDeclineCauses(t *testing.T) {
 				"so a sub-floor population is the plain nested loop — NOT the hash join",
 		},
 		{
-			name: "STRING key, population above the floor: HASH JOIN",
+			name: "STRING key, population above the floor: SEEK",
 			n:    400, b: 20,
 			ageIsString: true,
-			wantSeek:    false, wantHash: true,
-			because: "exec.NumericPointLookup is LookupAppend(float64, …): the operator is " +
-				"numeric-only BY CONSTRUCTION, so a string-valued property has an empty numeric " +
-				"companion, numericIndexCoversScan declines, and the hash join serves the shape. " +
-				"THIS is the NodeByLabelScan + HashJoin rendering #2813 reports",
+			wantSeek:    true, wantHash: false,
+			because: "the paged index holds the values of every kind (rmp #4216)",
 		},
 	}
 	for _, spelling := range []struct{ name, query string }{
@@ -516,66 +506,13 @@ func inljFixtureKeyed(t *testing.T, n, mod int, stringKey bool) *Engine {
 	return eng
 }
 
-// TestUnwindBoundKey_CostGateCannotDeclineBelow32768 pins the analytic reach of
-// the cost gate, which is the finding that rules it out as an explanation.
-//
-// The gate is B·log₂N < [indexSeekLevelsPerHashRow]·(N+B). Since
-// indexSeekLevelsPerHashRow is 15, log₂N < 15 makes B·log₂N < 15·B ≤ 15·(N+B) for
-// EVERY positive B: the gate cannot decline at all below N = 2¹⁵ = 32768. So no
-// choice of batch size can be the reason the seek is skipped on a population
-// smaller than that — which covers the whole regime #2813's report describes.
-//
-// This is a pure function of two integers, so exercising it directly IS the
-// measurement; no fixture can make it more true.
-func TestUnwindBoundKey_CostGateCannotDeclineBelow32768(t *testing.T) {
-	t.Parallel()
-	// 2^indexSeekLevelsPerHashRow is the first population at which log₂N reaches
-	// the constant. Derived from the constant rather than written as 32768, so the
-	// case follows the constant if it is ever recalibrated.
-	threshold := 1
-	for i := 0; i < indexSeekLevelsPerHashRow; i++ {
-		threshold *= 2
-	}
-	if threshold != 32768 {
-		t.Fatalf("indexSeekLevelsPerHashRow = %d puts the threshold at N = %d, not 32768; the "+
-			"finding recorded on #2813 was measured against 32768 and must be restated",
-			indexSeekLevelsPerHashRow, threshold)
-	}
-	// Below the threshold, no B declines. The batch sizes span nine orders of
-	// magnitude, including absurd ones, precisely to show the gate is insensitive
-	// to B in this regime.
-	for _, n := range []int{64, 400, 2000, 20000, threshold - 1} {
-		for _, b := range []int{1, 20, 500, 5000, 500000, 40_000_000, 1_000_000_000} {
-			if !indexNestedLoopWins(b, n) {
-				t.Errorf("indexNestedLoopWins(B=%d, N=%d) = false, but log₂N < %d makes the "+
-					"comparison hold for every positive B", b, n, indexSeekLevelsPerHashRow)
-			}
-		}
-	}
-	// At and above the threshold a decline becomes reachable, and the B it needs is
-	// B ≥ 15N/(log₂N − 15) — enormous, and the reason the gate is a boundary guard
-	// rather than an everyday decision.
-	if indexNestedLoopWins(1_000_000_000, 80000) {
-		t.Error("the gate admitted B=1e9 against N=80000; it must decline beyond the measured " +
-			"range, which is the whole reason it is kept")
-	}
-	if !indexNestedLoopWins(500, 80000) {
-		t.Error("the gate declined a small batch against a deep index; the seek's advantage is " +
-			"largest exactly there")
-	}
-}
-
-// TestUnwindBoundKey_ReportedRenderingComesOnlyFromTheStringKey captures the
-// rendering #2813's report cites, and pins which regime produces it.
+// TestUnwindBoundKey_RenderingAgreesWithTheCounter pins the rendering of each regime.
 //
 // The counter stays the authority on the chosen plan (#2233 AC4). Explain is
 // asserted here ONLY as a cross-check that it agrees with the counter for this
 // shape: #2222 found a class of divergence where a rendering agreed with the
-// planner's intent while the built operator differed, so establishing that this
-// shape is NOT such a case is what lets the report's rendering be taken at face
-// value — and it is the string-key regime, and no other, that renders
-// NodeByLabelScan + HashJoin.
-func TestUnwindBoundKey_ReportedRenderingComesOnlyFromTheStringKey(t *testing.T) {
+// planner's intent while the built operator differed.
+func TestUnwindBoundKey_RenderingAgreesWithTheCounter(t *testing.T) {
 	const mod = 20
 	cases := []struct {
 		name      string
@@ -593,10 +530,10 @@ func TestUnwindBoundKey_ReportedRenderingComesOnlyFromTheStringKey(t *testing.T)
 			wantSeek: true, wantHash: false,
 		},
 		{
-			name: "STRING key above the floor renders NodeByLabelScan + HashJoin",
+			name: "STRING key above the floor renders the seek",
 			n:    400, b: 20, stringKey: true,
-			wantOp: "HashJoin", wantAbsent: "IndexNestedLoopJoin",
-			wantSeek: false, wantHash: true,
+			wantOp: "IndexNestedLoopJoin", wantAbsent: "HashJoin",
+			wantSeek: true, wantHash: false,
 		},
 		{
 			name: "numeric key below the floor renders the plain Apply",
@@ -660,12 +597,11 @@ func TestUnwindBoundKey_VerbatimQueryFromTheTask(t *testing.T) {
 			"that it does NOT plan the seek, and this case is what refutes or confirms that",
 			seek, hash, b, n)
 	}
-	// And with a string-valued key it must render the reported plan instead.
+	// And so it does with a string-valued key, which gave the reported plan (rmp #4216).
 	strEng := inljFixtureKeyed(t, n, mod, true)
 	seek, hash = inljObserve(t, strEng, inljQueryNodeReturn, inljAnyParams(b, mod))
-	if seek || !hash {
-		t.Fatalf("with a STRING key the verbatim query built seek=%v hash=%v; the reported "+
-			"NodeByLabelScan + HashJoin rendering must come from exactly this regime", seek, hash)
+	if !seek || hash {
+		t.Fatalf("with a STRING key the verbatim query built seek=%v hash=%v, want the seek", seek, hash)
 	}
 }
 

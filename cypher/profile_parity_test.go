@@ -315,6 +315,7 @@ var profileCorpus = []string{
 	"MATCH (a:P), (b:P) WHERE a.age = b.age RETURN count(*)",
 	"MATCH (a:P), (b:P) WHERE a.age = b.age RETURN a.age",
 	"MATCH (a:P), (b:P) WHERE a.name = b.name RETURN count(*)",
+	"MATCH (a:P) WHERE a.big < 100005 WITH a MATCH (b:P) WHERE b.age = a.age RETURN b.name",
 	"MATCH (a:P), (b:P) RETURN count(*)",
 
 	// Access paths: equality seek, key-set seek, range seek, prefix seek.

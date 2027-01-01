@@ -264,6 +264,46 @@ func minCount(m map[lpg.TemporalKind]int) int {
 	return lo
 }
 
+// TestDerivedKey: a derived key says what it was made of, any other spelling of it says nothing, and it is
+// no minted key.
+func TestDerivedKey(t *testing.T) {
+	env := testfw.Begin(t)
+	r := env.Rand()
+	for range testfw.AtLeast(r, 2000) {
+		d := synthkey.Derived{Store: randgen.Uint64(r, 0, ^uint64(0)), ID: randgen.Uint64(r, 0, 1<<56-1), Epoch: r.Uint32N(1 << 24)}
+		k := d.String()
+		if got, ok := synthkey.ParseDerived(k); !ok || got != d || len(k) != synthkey.DerivedLen {
+			t.Fatalf("ParseDerived(%q) = %+v, %v; want %+v", k, got, ok, d)
+		}
+		if !strings.HasPrefix(k, synthkey.DerivedPrefix(d.Store)) || strings.HasPrefix(k, synthkey.DerivedPrefix(d.Store+1)) {
+			t.Fatalf("the beginning of %q is not that of its store alone", k)
+		}
+		if _, ok := synthkey.Value(k); ok || !synthkey.Generated(k) || !synthkey.Is(k) {
+			t.Fatalf("%q counts as minted, or not as generated", k)
+		}
+		i := r.IntN(len(k))
+		c := byte(r.IntN(256))
+		other := k[:i] + string([]byte{c}) + k[i+1:]
+		if got, ok := synthkey.ParseDerived(other); ok && (got.String() != other || (got == d) != (other == k)) {
+			t.Fatalf("ParseDerived(%q) = %+v, whose key is %q", other, got, got.String())
+		}
+	}
+	k := synthkey.Derived{Store: 0xabcdef, ID: 0xabc, Epoch: 0xab}.String()
+	for _, bad := range []string{"", k[1:], k[:len(k)-1], k + "0", strings.ToUpper(k), synthkey.Prefix + "n" + strings.ToUpper(k[len(synthkey.Prefix)+1:])} {
+		if d, ok := synthkey.ParseDerived(bad); ok {
+			t.Errorf("ParseDerived(%q) = %+v", bad, d)
+		}
+	}
+	for _, minted := range []string{synthkey.Prefix + "1", synthkey.Prefix + synthkey.MergeInfix + "ff"} {
+		if !synthkey.Generated(minted) {
+			t.Errorf("Generated(%q) = false", minted)
+		}
+	}
+	if synthkey.Generated("user") || synthkey.Generated(synthkey.Prefix+"user") {
+		t.Error("a key of a program counts as generated")
+	}
+}
+
 // TestSynthKey: a key minted as Prefix, an optional MergeInfix and the
 // hexadecimal form of a random uint64 is Is and its Value is that number; a
 // string without the prefix is not Is and has no Value; a prefixed key whose

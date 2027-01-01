@@ -409,17 +409,17 @@ func refused(w *AdjWrite, rec *NodeRecord) error {
 	return conflict(rec.ID) // the claim has no snapshot, or the version was rolled back meanwhile
 }
 
-// placement reads node's newest version into w.node.cur and reports whether
+// placement reads node's newest version into w.node.cur, returns it for
+// [NodeStore.WriteOver], and reports whether
 // type t is dense for w's transaction ([DenseStore.denseHere]). forAdd
 // refuses a node that is free or delete-stamped (a delete stamp of another
 // transaction the snapshot does not see is a conflict).
-func (s *DenseStore) placement(ctx context.Context, w *AdjWrite, node uint64, t uint32, forAdd bool) (bool, error) {
-	rec, err := s.nodes.Read(ctx, node, &w.node.cur)
-	if err != nil {
-		return false, err
+func (s *DenseStore) placement(ctx context.Context, w *AdjWrite, node uint64, t uint32, forAdd bool) (rec *NodeRecord, dense bool, err error) {
+	if rec, err = s.nodes.Read(ctx, node, &w.node.cur); err != nil {
+		return nil, false, err
 	}
 	if !rec.InUse() {
-		return false, fmt.Errorf("%w: node %d does not exist", ErrInvalidNode, node)
+		return nil, false, fmt.Errorf("%w: node %d does not exist", ErrInvalidNode, node)
 	}
 	if forAdd && rec.Slot.Header.Has(FlagDeleted) {
 		// A delete in flight, or committed after the writer's snapshot, is a
@@ -428,15 +428,16 @@ func (s *DenseStore) placement(ctx context.Context, w *AdjWrite, node uint64, t 
 		// FINDING: CREATE of a relationship to a node a concurrent transaction
 		// deleted and committed returned ErrInvalidNode).
 		if err := w.Claim(rec); err != nil {
-			return false, err
+			return nil, false, err
 		}
-		return false, fmt.Errorf("%w: node %d is deleted", ErrInvalidNode, node)
+		return nil, false, fmt.Errorf("%w: node %d is deleted", ErrInvalidNode, node)
 	}
 	body, err := rec.Parse(s.nodes.EntryBytes())
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
-	return s.denseHere(ctx, w, rec, &body, t)
+	dense, err = s.denseHere(ctx, w, rec, &body, t)
+	return rec, dense, err
 }
 
 // topUpCredits makes w hold the WAL credits of one dense WRITE record.
@@ -804,7 +805,7 @@ func (s *DenseStore) AddAdj(ctx context.Context, w *AdjWrite, node uint64, t uin
 	}
 	defer s.wal.ReleaseCredits(&w.credits)
 	for range adjWriteAttempts {
-		dense, err := s.placement(ctx, w, node, t, true)
+		rec, dense, err := s.placement(ctx, w, node, t, true)
 		if err != nil {
 			return err
 		}
@@ -819,7 +820,7 @@ func (s *DenseStore) AddAdj(ctx context.Context, w *AdjWrite, node uint64, t uin
 			// write-then-check on both sides (3426 FINDING 4614).
 			return s.recheckNode(ctx, w, node, t)
 		}
-		_, err = s.nodes.Write(ctx, &w.node, node, func(cur *NodeRecord, next *NodeUpdate) error {
+		_, err = s.nodes.WriteOver(ctx, &w.node, node, rec, func(cur *NodeRecord, next *NodeUpdate) error {
 			return s.planAdd(w, cur, next, t, d, e)
 		})
 		if errors.Is(err, errBecameDense) {
@@ -969,7 +970,7 @@ func (s *DenseStore) RemoveAdj(ctx context.Context, w *AdjWrite, node uint64, t 
 	defer s.wal.ReleaseCredits(&w.credits)
 	k := DenseKey{Nbr: nbr, RelID: relID, Type: t, Dir: d}
 	for range adjWriteAttempts {
-		dense, err := s.placement(ctx, w, node, t, false)
+		rec, dense, err := s.placement(ctx, w, node, t, false)
 		if err != nil {
 			return false, err
 		}
@@ -980,7 +981,7 @@ func (s *DenseStore) RemoveAdj(ctx context.Context, w *AdjWrite, node uint64, t 
 			}
 			return found, err
 		}
-		_, err = s.nodes.Write(ctx, &w.node, node, func(cur *NodeRecord, next *NodeUpdate) error {
+		_, err = s.nodes.WriteOver(ctx, &w.node, node, rec, func(cur *NodeRecord, next *NodeUpdate) error {
 			return s.planInline(w, cur, next, t, func(dst []byte, blk AdjBlock) (AdjBlock, bool, error) {
 				return RemoveAdjEntry(dst, blk, t, d, nbr, relID)
 			})
@@ -1018,14 +1019,14 @@ func (s *DenseStore) UpdateAdjWeight(ctx context.Context, w *AdjWrite, node uint
 	defer s.wal.ReleaseCredits(&w.credits)
 	k := DenseKey{Nbr: nbr, RelID: relID, Type: t, Dir: d}
 	for range adjWriteAttempts {
-		dense, err := s.placement(ctx, w, node, t, false)
+		rec, dense, err := s.placement(ctx, w, node, t, false)
 		if err != nil {
 			return false, err
 		}
 		if dense {
 			return s.updateEntry(ctx, w, node, k, denseReweight, weight)
 		}
-		_, err = s.nodes.Write(ctx, &w.node, node, func(cur *NodeRecord, next *NodeUpdate) error {
+		_, err = s.nodes.WriteOver(ctx, &w.node, node, rec, func(cur *NodeRecord, next *NodeUpdate) error {
 			return s.planInline(w, cur, next, t, func(dst []byte, blk AdjBlock) (AdjBlock, bool, error) {
 				return SetAdjWeight(dst, blk, t, d, nbr, relID, weight)
 			})

@@ -100,6 +100,26 @@ func (m *listMemory) grow(n int64) error {
 	return m.local.Grow(m.held - m.local.Used())
 }
 
+// tryGrow is grow for memory that the statement can do without: a refusal reports false,
+// charges nothing, and is no refusal of the statement.
+func (m *listMemory) tryGrow(n int64) bool {
+	if m.held+n > listMemoryFree && m.open != nil {
+		if m.done == nil {
+			st, done, err := m.open.OpenMemory(m.ctx)
+			if err != nil {
+				return false
+			}
+			m.done = done
+			m.local.Bind(st)
+		}
+		if !m.local.TryGrow(m.held + n - m.local.Used()) {
+			return false
+		}
+	}
+	m.held += n
+	return true
+}
+
 // reset returns what was charged, for another list.
 func (m *listMemory) reset() {
 	m.held = 0

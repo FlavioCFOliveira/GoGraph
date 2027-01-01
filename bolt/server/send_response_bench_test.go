@@ -26,13 +26,12 @@ import (
 // BenchmarkSendResponse_Record measures the response-encode path for a typical
 // query row (the dominant message type during a PULL).
 func BenchmarkSendResponse_Record(b *testing.B) {
-	cw := proto.NewChunkedWriter(io.Discard)
-	rb := newRespBuf()
+	rb := newRespBuf(io.Discard)
 	rec := &proto.Record{Data: []packstream.Value{int64(42), "alice@example.com", 3.14159, true, "2026-06-22"}}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := sendResponse(cw, rb, rec); err != nil {
+		if err := sendResponse(rb, rec); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -41,8 +40,7 @@ func BenchmarkSendResponse_Record(b *testing.B) {
 // BenchmarkSendResponse_Success measures the response-encode path for a SUCCESS
 // metadata frame (sent after RUN and at PULL completion).
 func BenchmarkSendResponse_Success(b *testing.B) {
-	cw := proto.NewChunkedWriter(io.Discard)
-	rb := newRespBuf()
+	rb := newRespBuf(io.Discard)
 	succ := &proto.Success{Metadata: map[string]packstream.Value{
 		"fields":  []packstream.Value{"id", "email"},
 		"t_first": int64(1),
@@ -50,7 +48,7 @@ func BenchmarkSendResponse_Success(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := sendResponse(cw, rb, succ); err != nil {
+		if err := sendResponse(rb, succ); err != nil {
 			b.Fatal(err)
 		}
 	}

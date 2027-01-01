@@ -28,7 +28,7 @@ func TestCountsFoldCancelledDeltasAcrossRedoPoint(t *testing.T) {
 			testfw.Begin(t)
 			ctx := t.Context()
 			r := newRig(t)
-			k := count.DegreeSumKey(1, 1, count.DirOut) // D(label 1, type 1, OUT), the counter of the reproduction
+			k := count.EdgesKey(1)
 			if tc.base != 0 {
 				r.apply(t, 0, 5, k, tc.base)
 				r.clock.RatchetTo(5)

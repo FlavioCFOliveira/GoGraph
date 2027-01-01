@@ -19,6 +19,7 @@ import (
 	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -63,7 +64,14 @@ type keptProps struct {
 	cells []uint32
 	data  []byte // per value: its kind byte, then its inline bytes
 	n     int    // rows
+	// at and ent are the place in the block of the row that is appended, and the entry there.
+	at  readseam.PropPlace
+	ent record.PropEntry
 }
+
+// findProp is [record.FindProp] into the memory of its caller, from where the last search of the
+// block stopped: the properties of a plan, in the order of their tokens, read a block once.
+var findProp = readseam.Func[func([]byte, *readseam.PropPlace, uint32, *record.PropEntry) (bool, error)](readseam.PropFind)
 
 var keptPropsPool sync.Pool
 
@@ -76,7 +84,7 @@ func newKeptProps() *keptProps {
 
 // reset empties p. The arrays stay: both are bounded.
 func (p *keptProps) reset() {
-	p.plan, p.cells, p.data, p.n = nil, p.cells[:0], p.data[:0], 0
+	p.plan, p.cells, p.data, p.n, p.ent = nil, p.cells[:0], p.data[:0], 0, record.PropEntry{}
 }
 
 // accepts reports whether the cells of row, read by plan, can be appended. They cannot once a
@@ -108,27 +116,24 @@ func (p *keptProps) addBlock(row int, plan *keptPlan, block []byte, whole bool) 
 		return
 	}
 	p.n++
-	it, i := record.NewPropIter(block), 0
-	for whole && i < len(plan.toks) && it.Next() {
-		e := it.Entry()
-		for ; i < len(plan.toks) && plan.toks[i] < e.Key; i++ {
+	p.at = readseam.PropPlace{}
+	for _, tok := range plan.toks {
+		if !whole {
+			p.add(0, nil, KeptUnknown)
+			continue
+		}
+		found, err := findProp(block, &p.at, tok, &p.ent)
+		switch {
+		case err != nil:
+			whole = false // the read of the store reports a malformed block
+			p.add(0, nil, KeptUnknown)
+		case !found:
 			p.add(0, nil, KeptAbsent)
+		case p.ent.OutOfLine:
+			p.add(0, nil, KeptUnknown)
+		default:
+			p.add(byte(p.ent.Kind), p.ent.Data, KeptValue)
 		}
-		if i < len(plan.toks) && plan.toks[i] == e.Key {
-			st := KeptValue
-			if e.OutOfLine {
-				st = KeptUnknown
-			}
-			p.add(byte(e.Kind), e.Data, st)
-			i++
-		}
-	}
-	rest := KeptAbsent
-	if !whole || it.Err() != nil {
-		rest = KeptUnknown // the read of the store reports a malformed block
-	}
-	for ; i < len(plan.toks); i++ {
-		p.add(0, nil, rest)
 	}
 }
 
@@ -199,9 +204,15 @@ func KeepNodeProperties(op Operator, keys ...string) {
 		case *ColumnarFilter:
 			op = o.scanChild
 		case *PagedNodeScan:
+			if len(keys) == 0 {
+				return
+			}
+			if o.keep == nil {
+				o.keep = new([]string)
+			}
 			for _, k := range keys {
-				if len(o.keep) < maxKeptKeys && !slices.Contains(o.keep, k) {
-					o.keep = append(o.keep, k)
+				if len(*o.keep) < maxKeptKeys && !slices.Contains(*o.keep, k) {
+					*o.keep = append(*o.keep, k)
 				}
 			}
 			return

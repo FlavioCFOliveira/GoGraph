@@ -68,19 +68,33 @@ func TestBulkVersusIncremental(t *testing.T) {
 	}
 }
 
-// bulkModel returns the model of gd as Build stores it: node i has id i+1 and
-// relationship j id j+1, in stream order.
-func bulkModel(t testing.TB, gd *randgen.GraphData) (*model.Graph[string, int64], uint64) {
+// bulkModel returns the model of gd as Build stored it in g: relationship j has
+// id j+1, in stream order, and the nodes have the ids that Build chose, which
+// their keys give.
+func bulkModel(ctx context.Context, t testing.TB, gd *randgen.GraphData, g *paged.Graph[string, int64]) (*model.Graph[string, int64], uint64) {
 	t.Helper()
+	ids := make([]uint64, len(gd.Nodes))
+	rtx, err := g.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = rtx.Rollback(ctx) }() // it read only
+	for i, n := range gd.Nodes {
+		id, ok, err := rtx.NodeID(ctx, n.Key)
+		if err != nil || !ok {
+			t.Fatalf("node %d, key %q, is not in the built store: %v", i, n.Key, err)
+		}
+		ids[i] = id
+	}
 	m := model.New[string, int64]()
 	tx := m.Begin()
 	for i, n := range gd.Nodes {
-		if _, _, err := tx.CreateKeyedNode(uint64(i+1), n.Key, n.Labels, n.Props); err != nil {
+		if _, _, err := tx.CreateKeyedNode(ids[i], n.Key, n.Labels, n.Props); err != nil {
 			t.Fatalf("model node %d: %v", i, err)
 		}
 	}
 	for j, r := range gd.Rels {
-		if err := tx.CreateRel(uint64(j+1), uint64(r.Src+1), uint64(r.Dst+1), r.Type, r.Weight, r.Props); err != nil {
+		if err := tx.CreateRel(uint64(j+1), ids[r.Src], ids[r.Dst], r.Type, r.Weight, r.Props); err != nil {
 			t.Fatalf("model relationship %d: %v", j, err)
 		}
 	}
@@ -191,11 +205,11 @@ func bulkSide(ctx context.Context, t *testing.T, env *testfw.Env, gd *randgen.Gr
 	if st.NodeHighWater < st.Nodes || st.RelHighWater < st.Rels {
 		t.Fatalf("BuildStats high-waters node %d rel %d below the records written (%d, %d)", st.NodeHighWater, st.RelHighWater, st.Nodes, st.Rels)
 	}
-	m, v := bulkModel(t, gd)
 	o, err := openSim(ctx, d, dir)
 	if err != nil {
 		t.Fatalf("open the built store: %v", err)
 	}
+	m, v := bulkModel(ctx, t, gd, o.Paged())
 	requireModel(ctx, t, "bulk-built store", m, v, o.Paged())
 	if err := o.CloseCtx(ctx); err != nil {
 		t.Fatalf("close the built store: %v", err)

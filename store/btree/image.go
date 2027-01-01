@@ -11,7 +11,8 @@ import (
 
 // This file is the canonical semantics of every op a B+tree or root-directory
 // page is changed by (docs/storage-format-v1.md §11, §14.4). The live write
-// path applies the same functions to a private image of the page that redo
+// path applies the same functions to a private image of the page, or of the
+// ranges that one change of an entry touches ([pageEdit]), that redo
 // applies through [ApplyOp], so a page rebuilt by redo is byte-identical to
 // the page the writer published, SLOTTED compaction included (§11.3:
 // "Compaction is a deterministic part of the op, so redo reproduces it").
