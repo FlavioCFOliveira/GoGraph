@@ -134,7 +134,7 @@ func TestPowerFailureInCheckpoint(t *testing.T) {
 		for range 3 {
 			c := faultfs.NewController(faultfs.Config{Rand: env.Fork(), CheckPageZero: true})
 			armed, dead, left := false, false, 0
-			c.FailOn(func(op faultfs.Op) error {
+			c.FailOnSerial(func(op faultfs.Op) error {
 				switch {
 				case dead:
 					return errors.New("the machine is off")

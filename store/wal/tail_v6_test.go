@@ -76,7 +76,7 @@ func TestPowerFailureNeverRefusesTheLog(t *testing.T) {
 			left := 1 + r.IntN(12) // fsyncs of a segment before the power fails
 			c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 			dead := false
-			c.FailOn(func(op faultfs.Op) error {
+			c.FailOnSerial(func(op faultfs.Op) error {
 				if dead {
 					return errors.New("the machine is off")
 				}

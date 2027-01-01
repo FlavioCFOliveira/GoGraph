@@ -65,7 +65,7 @@ func lose4050(t *testing.T, r *rand.Rand, n int, kill bool) (d *simdisk.Disk, ac
 	d = tailDisk(t, r.Uint64())
 	c := faultfs.NewController(faultfs.Config{Rand: rand.New(rand.NewPCG(r.Uint64(), 0))}) //nolint:gosec // G404: test data
 	dead := false
-	c.FailOn(func(op faultfs.Op) error {
+	c.FailOnSerial(func(op faultfs.Op) error {
 		if dead {
 			return errors.New("the process died")
 		}
@@ -124,7 +124,7 @@ func TestLogEndAfterFailedFsync(t *testing.T) {
 				}
 				c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 				left, dead := at, false
-				c.FailOn(func(op faultfs.Op) error {
+				c.FailOnSerial(func(op faultfs.Op) error {
 					switch op.Kind {
 					case faultfs.KindOpen, faultfs.KindRead, faultfs.KindStat, faultfs.KindSeek, faultfs.KindClose:
 						return nil
@@ -194,7 +194,7 @@ func TestLogEndEvictedDuringOpen(t *testing.T) {
 		d, acked, _ := lose4050(t, env.Rand(), 4, true)
 		c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 		opens, evicted, wrote := 0, 0, false
-		c.FailOn(func(op faultfs.Op) error {
+		c.FailOnSerial(func(op faultfs.Op) error {
 			if filepath.Ext(op.Path) != ".wal" || wrote {
 				return nil
 			}
@@ -309,7 +309,7 @@ func TestOpenRewritesOnlyWhatIsNotProved(t *testing.T) {
 			}
 			c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 			var syncs int64
-			c.FailOn(func(op faultfs.Op) error {
+			c.FailOnSerial(func(op faultfs.Op) error {
 				if op.Path == wal.SegmentPath(tailDir+"/wal", 1) && op.Kind == faultfs.KindSync {
 					syncs++
 				}

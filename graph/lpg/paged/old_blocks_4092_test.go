@@ -77,7 +77,7 @@ func TestOldBlocksNeverDropACommit(t *testing.T) {
 		}
 		freeCopy4092(t, d, filepath.Join(filepath.Dir(dir), "gone"))
 		left := 1 + r.IntN(4)
-		l.c.FailOn(func(op faultfs.Op) error {
+		l.c.FailOnSerial(func(op faultfs.Op) error {
 			if l.dead.Load() && op.Kind != faultfs.KindClose {
 				return errDied3992
 			}

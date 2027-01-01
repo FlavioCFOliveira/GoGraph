@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"slices"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -375,6 +376,37 @@ func TestFailOn(t *testing.T) {
 			t.Fatalf("injected %v, want one rename", inj)
 		}
 		c.CheckClosed(t)
+	})
+}
+
+// TestFailOnSerial: goroutines that operate at the same time call one fn in
+// turn, so fn may change a plain variable (rmp #4263). With FailOn in its place
+// the race detector fails this test.
+func TestFailOnSerial(t *testing.T) {
+	testfw.Begin(t)
+	eachBackend(t, func(t *testing.T, env *testfw.Env, b backend) {
+		c := faultfs.NewController(cfg(env))
+		calls := 0
+		c.FailOnSerial(func(faultfs.Op) error {
+			calls++
+			return nil
+		})
+		const workers, each = 4, 25
+		p := c.PageFS(b.page)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for range each {
+					if err := p.SyncDir(b.dir); err != nil {
+						t.Errorf("SyncDir: %v", err)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if calls != workers*each {
+			t.Fatalf("fn was called %d times, want %d", calls, workers*each)
+		}
 	})
 }
 

@@ -96,7 +96,7 @@ func TestOpenReadsFromTheRedoPoint(t *testing.T) {
 	} {
 		c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 		reads, below := 0, []int64{}
-		c.FailOn(func(op faultfs.Op) error {
+		c.FailOnSerial(func(op faultfs.Op) error {
 			if op.Kind == faultfs.KindRead && op.Path == fillSegment(1) {
 				reads++
 				// The first frame of the segment gives the position of all others.

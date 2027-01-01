@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -134,8 +135,14 @@ func (s *store4050) life(f fault4050) (syncs []sync4050, all, open int64, gone b
 		inside atomic.Bool // the transaction of f.during runs
 		end    atomic.Int64
 		graph  atomic.Pointer[paged.Graph[int, int64]]
+		mu     sync.Mutex // guards syncs and what while the store runs
 		what   = "nothing"
 	)
+	setWhat := func(w string) {
+		mu.Lock()
+		defer mu.Unlock()
+		what = w
+	}
 	die := func() {
 		if f.power {
 			s.d.CrashHost()
@@ -143,6 +150,7 @@ func (s *store4050) life(f fault4050) (syncs []sync4050, all, open int64, gone b
 			s.d.CrashProcess()
 		}
 	}
+	// Not FailOnSerial: the commit of f.during runs inside the function and calls it again.
 	l.c.FailOn(func(op faultfs.Op) error {
 		switch op.Kind {
 		case faultfs.KindOpen, faultfs.KindRead, faultfs.KindStat, faultfs.KindSeek, faultfs.KindClose:
@@ -157,7 +165,9 @@ func (s *store4050) life(f fault4050) (syncs []sync4050, all, open int64, gone b
 		}
 		isSync := op.Kind == faultfs.KindSync || op.Kind == faultfs.KindSyncDir
 		if isSync && f.at == 0 {
+			mu.Lock()
 			syncs = append(syncs, sync4050{n, op.Path})
+			mu.Unlock()
 		}
 		switch {
 		case f.at == 0 || n < f.at || inside.Load():
@@ -170,14 +180,14 @@ func (s *store4050) life(f fault4050) (syncs []sync4050, all, open int64, gone b
 			if !isSync {
 				return nil
 			}
-			what = op.String()
+			setWhat(op.String())
 			if g := graph.Load(); f.during && g != nil && strings.Contains(op.Path, "pages") {
 				inside.Store(true)
 				if err := s.set(ctx, g, l.dead.Load); err != nil {
 					t.Errorf("a commit during the checkpoint: %v", err)
 				}
 				inside.Store(false)
-				what += " with a commit in it"
+				setWhat(op.String() + " with a commit in it")
 			}
 			if op.Kind == faultfs.KindSync {
 				s.d.ArmSyncFaultForPath(op.Path)
@@ -191,7 +201,7 @@ func (s *store4050) life(f fault4050) (syncs []sync4050, all, open int64, gone b
 			failed.Store(true)
 			return nil
 		default:
-			what = op.String()
+			setWhat(op.String())
 		}
 		if l.dead.CompareAndSwap(false, true) {
 			die()

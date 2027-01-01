@@ -58,7 +58,7 @@ func TestSegmentNameDurableAfterKill(t *testing.T) {
 		path := filepath.Join(dir, "wal")
 		c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 		changes, at := 0, ""
-		c.FailOn(func(op faultfs.Op) error {
+		c.FailOnSerial(func(op faultfs.Op) error {
 			switch op.Kind {
 			case faultfs.KindOpen, faultfs.KindRead, faultfs.KindStat, faultfs.KindSeek, faultfs.KindClose:
 				return nil

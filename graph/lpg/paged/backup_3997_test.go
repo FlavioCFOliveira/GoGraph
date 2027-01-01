@@ -256,7 +256,7 @@ func TestBackupFailures(t *testing.T) {
 		c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 		armed, dead, left := false, false, 1+r.IntN(60)
 		kill := r.IntN(2) == 0
-		c.FailOn(func(op faultfs.Op) error {
+		c.FailOnSerial(func(op faultfs.Op) error {
 			if dead {
 				return errors.New("the process is dead")
 			}

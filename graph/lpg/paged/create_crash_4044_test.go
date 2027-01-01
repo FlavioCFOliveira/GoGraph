@@ -213,7 +213,7 @@ func TestRenameThatFailsAfterItWasMade(t *testing.T) {
 	l := failing4044(env, 0, 0, nil)
 	published := filepath.Join(dir, "wal.control")
 	made := false
-	l.c.FailOn(func(op faultfs.Op) error {
+	l.c.FailOnSerial(func(op faultfs.Op) error {
 		if made || op.Kind != faultfs.KindRename || op.Path != filepath.Join(dir, pagefile.StagingDir, "wal.control") {
 			return nil
 		}
