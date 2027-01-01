@@ -2134,6 +2134,47 @@ estimates the number from a sample:
   too unevenly spread for a sample. The counter `cypher.countstore.lookup.veto` counts the decisions
   without an answer, and `cypher.relsample.drawn` the samples.
 
+**A pattern of one relationship also starts at the end that an index finds.** In
+`MATCH (h:Hub {uid: -1})-[r:KNOWS]->(p:Person {uid: $i}) DELETE r` with an index on `:Person(uid)`, the plan seeks `p` and walks its
+relationships, not those of the hub, in whichever direction the pattern is written.
+
+* The far end needs a label and an equality of an indexed property with a literal or a parameter, a string or a number. The label
+  needs 64 nodes or more, and the value at most a tenth of them.
+* Each execution counts the index entries of its own value, so one statement can start at either end for different
+  values. A node is taken to have the average number of relationships of its label. The pattern is turned round when that
+  costs at most half. A key that names a node with far more relationships than others of its label can make the
+  wrong choice. A planner hint in the statement switches this off, and `USING INDEX` names the node to start from.
+* All conditions apply as written. The pattern keeps its written start when it has no direction, no type or several, or a
+  path name, and when a condition can fail, such as one with arithmetic.
+* The order of the rows is not defined without `ORDER BY`, and it can change. Where a clause depends on it, the pattern keeps its written
+  start: `LIMIT` and `SKIP`, `collect()`, `CREATE`, `MERGE`, `FOREACH`.
+* A statement that writes is turned round when it deletes variables, or sets and removes properties and labels with constant
+  values, each in one place, and returns nothing or `count(*)`.
+* `EngineOptions.DisableAnchorSwap` turns this off too.
+
+### In which order unconnected patterns are read
+
+`MATCH (b:B), (a:A {x: 1})` combines every row of one pattern with every row of the other. The plan reads the second once for each row of the
+first, so the one with fewer rows should come first. The planner exchanges the two when the counts show that it pays and nothing sees the order
+of the rows:
+
+* The number of nodes with a label is exact.
+* The number of rows of a pattern with one condition, an equality or a range with a constant, comes from the statistics of
+  `Engine.RefreshStatistics` or `CALL db.stats.refresh()`. Without fresh statistics the written order stays.
+* A store with up to 1,024 pages of nodes, about 130,000, is read whole. The count of a common value is then exact; a value that is not
+  among the 32 most common of its property keeps the written order.
+* A larger store is sampled. An equality or a range then has an upper and a lower bound, also for a value that the sample did
+  not see, and the order changes only when it pays at the bounds that speak against it. For any one condition, at least 95 of 100
+  samples give bounds that hold. For 1,000,000 nodes with different values the upper bound of an equality is about 70 rows. It is
+  higher where equal values lie together. For an equality this rests on an assumption: no part of the store has the value
+  closer together than the sample met any value of the property. A range assumes nothing, so its bounds are wide: more than
+  10,000 rows in such a store.
+* When only the second pattern has an index for its condition, and the first has a condition too, the written order is compared with
+  the cost of that seek.
+* The bounds are in memory: after a store is opened again there are none until the next refresh.
+
+An index on the property makes the order matter less, because a seek then takes the place of the scan.
+
 The counts of the relationships of a type and of the nodes with a label are always exact.
 `db.schema.visualization` reads every relationship once, and keeps the result in memory: a later call
 reads no relationship until a commit creates or deletes a relationship or changes the labels of a node.

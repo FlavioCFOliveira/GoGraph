@@ -5,6 +5,25 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Performance
+
+- A pattern of one relationship starts at the end that an index seek finds when that costs at most half, in statements that read and
+  in those that delete or that set constant values. `MATCH (h:Hub {uid: -1})-[r:KNOWS]->(p:Person {uid: $i}) DELETE r` no longer
+  walks every relationship of the hub. The order of rows without `ORDER BY` can change
+  ([docs/cypher.md](docs/cypher.md#where-a-pattern-starts)) (rmp #4145).
+- After `Engine.RefreshStatistics` on a store that is too large to be read whole, a Cartesian product with an equality such as
+  `MATCH (b:B), (a:A {x: 1})` starts with the smaller side when bounds from the sample show that it is the smaller one. The
+  written order always stayed before (rmp #4153).
+- A Cartesian product of two patterns with conditions keeps its written order when an index finds the second one and the first
+  has none. The exchange made such a statement about 20 times slower (rmp #4268).
+- A range on the statistics of a sample counts the error of the sample before it changes the order of a Cartesian product
+  (rmp #4269).
+
+### Fixed
+
+- The Bolt server always records why reading from a client ended (`bolt: connection closed by client`, `bolt: read error`). On a
+  busy host the connection could end before the record was written (rmp #4267).
+
 ## [0.20.0] — 2027-01-01
 
 **638 commits**, of which 11 are merges, counted at `256358b6`, the tip of `develop` before the release preparation.

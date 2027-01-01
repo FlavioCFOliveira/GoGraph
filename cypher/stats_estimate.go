@@ -563,6 +563,9 @@ func statsRangeEstimateWith(src statsSource, label, prop string, op stats.Op, bo
 // observability. It is called only after the caller has confirmed a present
 // collector.
 //
+// For statistics of a sample the error is that of the interval of [sampledColumn.rangeBound], and the estimate is
+// estHeuristic when the sample is not known.
+//
 // It returns the estimate, the certified absolute selectivity error, and — when
 // the estimate is estFallback — the reason.
 func statsRangeEstimateInner(src statsSource, label, prop string, op stats.Op, bound expr.Value, pop labelPopulation) (estimate, float64, statsFallbackReason) {
@@ -602,6 +605,7 @@ func statsRangeEstimateInner(src statsSource, label, prop string, op stats.Op, b
 	sHat := h.Selectivity(bound, op, statsCompare) // in [0,1], clamped
 	staleErr := float64(st.Delta()) / n
 	absErr := invB + staleErr
+	source := estStats
 
 	// In-range absolute count = the selectivity over the in-domain rows the
 	// histogram summarises, clamped to the label's live count.
@@ -612,6 +616,16 @@ func statsRangeEstimateInner(src statsSource, label, prop string, op stats.Op, b
 	if rows > n {
 		rows = n
 	}
+	if st.Sampled() {
+		// The histogram is that of a part of the pages (rmp #4269). Without what is known of
+		// the draw there is no interval, and the estimate drives no plan.
+		if col, ok := sampleOf(src, st); ok {
+			low, high := col.rangeBound(sHat, invB, float64(h.Total()))
+			absErr = max(min(high, n)-rows, rows-low, 0)/n + staleErr
+		} else {
+			source = estHeuristic
+		}
+	}
 
 	// Staleness -> veto (design section 3): the firing region closes as the
 	// accumulated-write term grows; demote once it reaches b - 1/B, or once
@@ -621,7 +635,7 @@ func statsRangeEstimateInner(src statsSource, label, prop string, op stats.Op, b
 	if staleErr >= statsRangeBreakEven-invB || st.NeedsRebuildForDeletes(statsDeleteRebuildTol) {
 		return estimate{rows: rows, source: estFallback}, absErr, statsFallbackStale
 	}
-	return estimate{rows: rows, source: estStats}, absErr, statsFallbackNone
+	return estimate{rows: rows, source: source}, absErr, statsFallbackNone
 }
 
 // statsCollectorPresent reports whether the source exposes a live statistics

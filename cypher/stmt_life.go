@@ -56,6 +56,11 @@ type stmtLife struct {
 	// (rmp #4065).
 	ctx context.Context //nolint:containedctx // the statement's, for its lifetime
 
+	// starts says which patterns start at their far end ([Engine.seekStarts]), when startsKnown
+	// says that this was chosen before the build.
+	starts      startChoice
+	startsKnown bool
+
 	// The three fields below are set only for a streamed Result.
 	//
 	// rs is the result set over the operator tree; release closes it, which

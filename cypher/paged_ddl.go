@@ -1009,7 +1009,8 @@ func (e *Engine) refreshPagedStatistics(ctx context.Context, pg *paged.Graph[str
 		return err
 	}
 	src := &pagedStatsSource{Kernel: pg.Kernel(), NodeIDs: pg.Components().NodeIDs, Store: e.pagedStats}
-	if _, err = refreshStatisticsPaged(ctx, src, at, e.statsCollectorOrInit()); err != nil {
+	rep, err := refreshStatisticsPaged(ctx, src, at, e.statsCollectorOrInit())
+	if err != nil {
 		if !errors.Is(err, record.ErrStatsCleanup) {
 			return err
 		}
@@ -1017,6 +1018,7 @@ func (e *Engine) refreshPagedStatistics(ctx context.Context, pg *paged.Graph[str
 			slog.String("error", err.Error()))
 	}
 	e.relStats.Store(rels)
+	e.statsSamples.Store(&rep.samples)
 	e.misestimated.reset()
 	cmetrics.IncCounter(statsMetricRefresh, 1)
 	cmetrics.ObserveLatency(statsMetricRefreshLatency, time.Since(start))

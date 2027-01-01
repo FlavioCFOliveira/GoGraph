@@ -159,6 +159,10 @@ MCV equality hit over its certified error interval rather than at the point
 estimate (`cypher/join_reorder_plan.go`, `reorderFilteredRows` /
 `reorderSwapWins`). The single-edge anchor swap remains exact-count-only.
 
+Since rmp #4153 that reorder also takes an equality on the statistics of a SAMPLE, over an interval derived
+from the draw of whole pages (`cypher/stats_sample_bound.go` has the derivation, its assumption and its sources). The estimate
+itself stays `estHeuristic`.
+
 ## 5. Numerical-stability requirements
 
 1. **HLL harmonic-mean** via register-histogram `Σ_k c_k·2^{−k}` (exact dyadic;

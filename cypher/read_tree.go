@@ -234,7 +234,15 @@ func (e *Engine) treesOff() bool {
 // snapshot is open: a kept one when there is one, else a new one. now is the instant of the
 // statement and mem its memory account, nil for none.
 func (e *Engine) readPhysical(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value, now time.Time, notes *[]Notification, streamed bool, life *stmtLife, mem *memtrack.Stmt) (exec.Operator, []string, error) {
-	if entry.trees != nil && !e.treesOff() {
+	if entry.trees != nil && !e.treesOff() && len(entry.seekStarts) > 0 {
+		// A kept tree is one of the written plan.
+		view := e.g.ReadAt(life.snap)
+		life.starts, life.startsKnown = e.seekStarts(ctx, entry, view, params), true
+		if v, ok := pagedOf(view).(pagedViewErr); ok && v.Err() != nil {
+			return nil, nil, v.Err() // chosen without what could not be read
+		}
+	}
+	if entry.trees != nil && !e.treesOff() && len(life.starts.mirrors) == 0 {
 		if e.checkTrees {
 			if err := e.checkTree(ctx, entry, params, now, streamed, life.snap, mem); err != nil {
 				return nil, nil, err
@@ -286,7 +294,7 @@ func (e *Engine) treeFor(ctx context.Context, entry *planCacheEntry, params map[
 		return nil, nil
 	}
 	if s.kind != treeOfString {
-		wins := pagedNumericSeekWins(ctx, &view, ps, tp.label, &s.pred)
+		wins := life.starts.admits(tp.seek.PredicateExpr) || pagedNumericSeekWins(ctx, &view, ps, tp.label, &s.pred)
 		if v, isErr := ps.(pagedViewErr); isErr && v.Err() != nil {
 			return nil, v.Err() // the gate was answered without what could not be read
 		}

@@ -85,6 +85,9 @@ func (e *Engine) RefreshStatistics(ctx context.Context) error {
 type statsFreqCell struct {
 	value expr.Value
 	count int64
+	// page is the last page on which the value was met, and onPage how often on that one.
+	page   uint64
+	onPage int64
 }
 
 // statsAccum accumulates the raw material for one (label, property)'s estimators
@@ -94,6 +97,9 @@ type statsFreqCell struct {
 type statsAccum struct {
 	ndv  *stats.HLL
 	freq map[uint64][]statsFreqCell
+	// page is the page being read, and fullest the most equal values met on one page.
+	page    uint64
+	fullest int64
 }
 
 func newStatsAccum() *statsAccum {
@@ -112,13 +118,20 @@ func (a *statsAccum) feed(v expr.Value) {
 	}
 	chain := a.freq[h]
 	for i := range chain {
-		if statsEquivalent(chain[i].value, v) {
-			chain[i].count++
-			a.freq[h] = chain
-			return
+		c := &chain[i]
+		if !statsEquivalent(c.value, v) {
+			continue
 		}
+		c.count++
+		if c.page != a.page {
+			c.page, c.onPage = a.page, 0
+		}
+		c.onPage++
+		a.fullest = max(a.fullest, c.onPage)
+		return
 	}
-	a.freq[h] = append(chain, statsFreqCell{value: v, count: 1})
+	a.freq[h] = append(chain, statsFreqCell{value: v, count: 1, page: a.page, onPage: 1})
+	a.fullest = max(a.fullest, 1)
 }
 
 // finalize turns the accumulator into an immutable Stats bundle: the exact top-k

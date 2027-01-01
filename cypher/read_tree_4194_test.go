@@ -1084,7 +1084,7 @@ func TestReadTreeFields_4194(t *testing.T) {
 				pathVarChain vleRelMeta scalarCols pendingBindPlans flushing bindSheet bindPlanSlab bindPlanHint bindPlansMade
 				seekProbe projAliasScalarCols aggKeyScalarCols expandTripletSeq relCols bsiAggSkip`,
 			"nil in every admitted plan": `writeUses inTx profiler estimates relResolver writeFallback writeSchema writeDeferred fresh
-				scanMem reorderSwap anchorSwap hints seekDeclined`,
+				scanMem reorderSwap anchorSwap seekStart hints seekDeclined`,
 		}},
 	} {
 		typ := reflect.TypeOf(tc.of)

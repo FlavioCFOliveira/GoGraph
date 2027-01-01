@@ -172,6 +172,16 @@ type componentCost struct {
 	// certified interval. With rowsErr == 0 the interval is a point and the gate is
 	// identical to the plain comparison.
 	rowsErr float64
+	// farErr is the error on rows when nothing is assumed of where the rows lie in the store. It is larger than
+	// rowsErr for an equality on the statistics of a sample ([statsSampledEquality]) and 0 otherwise, which
+	// stands for rowsErr.
+	farErr float64
+}
+
+// far returns c with the error that rests on no assumption.
+func (c componentCost) far() componentCost {
+	c.rowsErr = max(c.rowsErr, c.farErr)
+	return c
 }
 
 // rowsLo is the component's emitted-row count at the LOW end of its certified
@@ -440,7 +450,13 @@ func (c *reorderCosts) of(ctx context.Context, plan ir.LogicalPlan) (componentCo
 		// The 0 <= rows <= drain invariant is enforced by [clampComponentRows] at
 		// both interval ends rather than here, so a stale statistic reporting more
 		// rows than the label now holds cannot reach the cost rule either way.
-		return componentCost{drain: drain, rows: rows, rowsErr: rowsErr}, true, nil
+		cost := componentCost{drain: drain, rows: rows, rowsErr: rowsErr}
+		if rows.source == estHeuristic {
+			if err := c.boundSampled(ctx, n, scan, &cost); err != nil {
+				return componentCost{}, false, err
+			}
+		}
+		return cost, true, nil
 	case *ir.Apply:
 		if cost, ok := c.composed[n]; ok {
 			return cost, true, nil
@@ -478,6 +494,28 @@ func (c *reorderCosts) of(ctx context.Context, plan ir.LogicalPlan) (componentCo
 	}
 }
 
+// boundSampled gives cost, whose rows are a guess from the statistics of a sample, the interval that the sample
+// supports ([statsSampledEquality]). The rows are then estStats, as those of a histogram are. Where there is no
+// interval, cost stays as it is and the written order with it.
+func (c *reorderCosts) boundSampled(ctx context.Context, sel *ir.Selection, scan *ir.NodeByLabelScan, cost *componentCost) error {
+	src, ok := c.labelSrc.(statsSource)
+	prop, lit, isEq := extractEqFromAST(sel.PredicateExpr, scan.NodeVar, c.params)
+	if !ok || !isEq {
+		return nil
+	}
+	pop, err := reorderPopulation(ctx, src, c.labelSrc, scan.Label, prop, cost.drain)
+	if err != nil {
+		return err
+	}
+	if r, ok := statsSampledEquality(src, scan.Label, prop, lit, pop); ok {
+		mid := (r.low + r.high) / 2
+		cost.rows = estimate{rows: mid, source: estStats}
+		cost.rowsErr = (r.high - r.low) / 2
+		cost.farErr = max(r.highest-mid, mid-r.lowest)
+	}
+	return nil
+}
+
 // weakerSource combines two estimate provenances into the weaker of the pair.
 // [estSource]'s constants are declared in exactly that order — estExact, estStats,
 // estHeuristic, estFallback — so the weaker is the larger, and a pair is
@@ -512,6 +550,9 @@ func weakerSource(a, b estSource) estSource {
 // THIS execution's parameters bound. An unbound or null operand yields
 // estFallback: `n.p = null` and `n.p < null` match nothing under openCypher three-
 // valued logic, which is not a row count a distribution statistic describes.
+//
+// An equality on the statistics of a SAMPLE is a guess here; the caller replaces it by the interval that the
+// sample supports ([reorderCosts.boundSampled]).
 //
 // Every verdict except a FRESH MCV hit or a fresh histogram range is untrustworthy
 // by construction — an equality on a value absent from the MCV list is the 1/NDV
@@ -662,11 +703,12 @@ func reorderStatsFreshness(src statsSource, label, prop string, pop labelPopulat
 
 // reorderSwapWins reports whether exchanging a candidate Apply's arms is a strict
 // improvement. It requires BOTH of two rules to admit, and it evaluates them on
-// the pessimistic end of each certified interval.
+// the pessimistic end of each certified interval. Where an index covers the condition of the
+// inner arm alone, neither rule prices what is built, and [reorderBeatsSeek] is asked too.
 //
-// # Why two rules: the realisation this peephole cannot observe
+// # Why two rules: the realisation this peephole does not know
 //
-// The gate runs without an index manager, so it cannot know which of TWO physical
+// The gate does not ask whether a seek will be built, so it does not know which of TWO physical
 // realisations a filtered component will get:
 //
 //   - scan-and-filter, when no index covers the predicate. drain = N(label),
@@ -686,13 +728,12 @@ func reorderStatsFreshness(src statsSource, label, prop string, pop labelPopulat
 //     indexed the swapped order costs 3 + 3*2 = 9 against the written order's
 //     2 + 2*3 = 8.
 //
-// Requiring both is the minimax choice under that uncertainty: the swap fires only
-// when it wins whichever realisation the build produces. It is not free — it
+// Requiring both is the minimax choice where the two arms are realised alike, or where the outer one is a
+// bare scan or the only one that is sought: the swap then fires only when it wins. It is not free — it
 // declines the shape graph-theory-expert identified as the dominant one this
 // change introduces (a small bare arm against a large, selective filtered arm,
-// where only rule 2 admits). Recovering that case needs the index manager on the
-// gate so the realisation is decided rather than bounded; that is a follow-up, and
-// declining it keeps the no-regression guarantee intact meanwhile.
+// where only rule 2 admits). Recovering that case needs a gate that decides the realisation
+// rather than bounds it.
 //
 // # Rule 1 — the emitted-row rule (what the peephole has always applied)
 //
@@ -735,6 +776,13 @@ func reorderSwapWins(outer, inner componentCost) bool {
 		return false
 	}
 	dOut, dIn := outer.drain.rows, inner.drain.rows
+	// Rule 2 compares what the scans cost, where a wrong count is dear: with an outer arm that emits few rows the swap
+	// reads a whole label for each row that the count missed. So a count from a sample is taken without the
+	// assumption that its interval rests on. Rule 1 speaks of two seeks, or of a seek under a bare outer scan. The two
+	// orders then cost R + R·k and k + k·R, which differ by R - k only, so a count that is wrong costs little,
+	// and the rule takes the narrower interval. A seek of the inner arm under a filtered scan is not of that kind
+	// ([reorderBeatsSeek]).
+	rOut, rIn = outer.far().rowsLo(), inner.far().rowsHi()
 	// Rule 2, as a single difference so the D == R case cancels exactly.
 	if gain := (dOut - dIn) + (rOut*dIn - rIn*dOut); !(gain > 0) {
 		return false
@@ -744,6 +792,55 @@ func reorderSwapWins(outer, inner componentCost) bool {
 		margin = joinReorderStatsMargin
 	}
 	return (dIn+rIn*dOut)*margin <= dOut+rOut*dIn
+}
+
+// reorderBeatsSeek reports whether the exchange still pays when the inner arm is found by a seek and the outer one is
+// scanned and filtered (rmp #4268). The written order scans the outer arm once and then reads k entries for each of its R
+// rows; the exchanged one reads the k entries and scans the outer arm for each of them:
+//
+//	k + k·drain(outer)  <=  drain(outer) + R·k
+//
+// k is taken at its high end and R at its low end, without the assumption of a sample, because each row too many
+// costs a scan. The margin is that of [reorderSwapWins]. A bare outer arm needs no such test: there R = drain(outer),
+// and rule 1 says the same.
+func reorderBeatsSeek(outer, inner componentCost) bool {
+	r, k, scan := outer.far().rowsLo(), inner.far().rowsHi(), outer.drain.rows
+	margin := joinReorderMargin
+	if reorderPathHasStats(outer, inner) {
+		margin = joinReorderStatsMargin
+	}
+	return (k+k*scan)*margin <= scan+r*k
+}
+
+// seekUnderFilter reports whether the outer arm of ap is a filtered scan and an index covers the condition of the inner
+// one, so that [reorderBeatsSeek] has to agree. It asks the catalogue, so it is asked last. The seek may still
+// be declined when the build counts its entries; the written order then stays where the exchange would have paid.
+func (c *reorderCosts) seekUnderFilter(ap *ir.Apply) bool {
+	if sel, ok := ap.Outer.(*ir.Selection); !ok || sel == nil {
+		return false
+	}
+	sel, ok := ap.Inner.(*ir.Selection)
+	if !ok {
+		return false
+	}
+	scan, ok := reorderFilteredScan(sel)
+	src, known := c.labelSrc.(engineSource)
+	if !ok || !known {
+		return false
+	}
+	e := src.engine()
+	if e == nil || e.idxMgr == nil || !e.indexSeekEnabled && !e.rangeSeekEnabled {
+		return false
+	}
+	prop, _, isEq := extractEqFromAST(sel.PredicateExpr, scan.NodeVar, c.params)
+	if !isEq {
+		prop, _, _, _ = extractRangeComparison(sel.PredicateExpr, scan.NodeVar, c.params)
+	}
+	if hasSeekSetIndex(e.idxMgr, scan.Label, prop) {
+		return true
+	}
+	_, sliced := findBoundNumericRange(e.idxMgr, scan.Label, prop)
+	return sliced
 }
 
 // reorderPathHasStats reports whether any estimate on the decision path is
@@ -795,6 +892,9 @@ func computeReorderSwaps(ctx context.Context, candidates []*ir.Apply, labelSrc l
 			continue
 		}
 		if !reorderSwapWins(outer, inner) {
+			continue
+		}
+		if costs.seekUnderFilter(ap) && !reorderBeatsSeek(outer, inner) {
 			continue
 		}
 		if swaps == nil {
