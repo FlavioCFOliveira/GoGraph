@@ -677,6 +677,17 @@ deprecated before.
   - a repeated short read keeps its built operators, filters compare typed values on every row, nodes are handed from
     operator to operator, and streamed results are read in growing batches. Small results that nobody closes are counted in
     groups (rmp #4144, #4146, #4193, #4194, #4195, #4203, #4204).
+- **The causes that an audit of the engine found are corrected** (sprint 388, `docs/benchmarks/engine-causes-2027-01-01.md`):
+  - indexes serve `IN` and `OR` lists, joins by string keys, and a condition beside others in an `AND`; scans compare stored values
+    without a copy; writes that differ only in a literal share one plan (rmp #4212, #4215 to #4218, #4231 to #4233, #4235, #4236,
+    #4248, #4249, #4255, #4256);
+  - commits that share an fsync are published together, and the undo header of a transaction is logged with its first change.
+    A transaction that changed nothing logs nothing (rmp #4219 to #4226, #4230, #4238 to #4243, #4250, #4252);
+  - a label change no longer reads the relationships of the node: the store keeps no counts by the labels of both ends.
+    **The store sets a feature flag for this, and development builds without it refuse the store** (rmp #4247);
+  - scans and expansions read neighbouring pages together when the store is larger than the cache. Each I/O slot holds a buffer
+    of up to 128 KiB, which the memory limit does not count (rmp #4227, #4228);
+  - a statement whose plan is not in the cache takes about 12 % longer than before the sprint (rmp #4258).
 - `bolt/server`: the agent is `Neo4j/5.26.0-GoGraph`; it was `GoGraph/1.0`. A client on Bolt 5.6 receives `statuses` in
   the place of `notifications`, as the protocol says. A write in a transaction of access mode `r` fails with
   `Neo.ClientError.Statement.AccessMode`, Neo4j's code for it, and no longer with `Neo.ClientError.Request.Invalid`

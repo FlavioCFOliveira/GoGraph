@@ -22,6 +22,8 @@ Needless work that profiles have found, with its causes and tasks:
 A second profile, from a clean slate, with its causes:
 [`engine-profile-2026-12-30.md`](engine-profile-2026-12-30.md); what their correction changed:
 [`engine-corrections-2026-12-31.md`](engine-corrections-2026-12-31.md).
+The result of the whole sprint against the commit before it, with what became slower:
+[`engine-causes-2027-01-01.md`](engine-causes-2027-01-01.md).
 
 ## Convention
 
