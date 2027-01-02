@@ -2,6 +2,7 @@ package community_test
 
 import (
 	"context"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -117,6 +118,82 @@ func TestLeiden(t *testing.T) {
 	t.Logf("%d runs, %d with a partition other than one community or the singletons", runs, split)
 	if runs < 1000 || split < 50 {
 		t.Errorf("%d runs, %d with a proper partition: too few", runs, split)
+	}
+}
+
+// weighted returns g with integer weights from 1 to 4, at least one of them 4
+// when g has an arc, and the multigraph that repeats every arc as often as its
+// weight says, in another order. Both have the same weighted modularity.
+func weighted(r *rand.Rand, g *oracle.Graph[float64]) (w, multi *oracle.Graph[float64]) {
+	w = g.MapWeights(func(oracle.Arc[float64]) float64 { return float64(testfw.IntBetween(r, 1, 4)) })
+	if len(w.Arcs) > 0 {
+		w.Arcs[r.IntN(len(w.Arcs))].W = 4
+	}
+	multi = w.Clone()
+	multi.Arcs = nil
+	for _, a := range w.Arcs {
+		for range int(a.W) {
+			multi.Arcs = append(multi.Arcs, oracle.Arc[float64]{From: a.From, To: a.To, W: 1})
+		}
+	}
+	return w, multi.ShuffleArcs(r)
+}
+
+// TestWeightedLeiden compares WeightedLeiden on integer weights with Leiden on
+// the multigraph of repeated arcs, on every domain. The largest weight is 4, so
+// the normalised weights and all their sums are exact, every gain is the one of
+// the multigraph, and the two partitions must be identical.
+func TestWeightedLeiden(t *testing.T) {
+	env := testfw.Begin(t)
+	r := env.Rand()
+	runs, changed, bounded := 0, 0, 0
+	for _, d := range oracle.Domains[float64]() {
+		t.Run(string(d), func(t *testing.T) {
+			for range testfw.AtLeast(r, 6) {
+				g, multi := weighted(r, draw(env, d, 4, testfw.Pick(r, []int{8, 64})))
+				c, m := symmetric(t, g), symmetric(t, multi)
+				// At the largest exponent the sum of two raw weights of 4
+				// overflows; at the smallest the reciprocal of their sum does.
+				scale := math.Ldexp(1, testfw.Pick(r, []int{-1074, testfw.IntBetween(r, -1000, 1000), 1021}))
+				scaled := symmetric(t, g.MapWeights(func(a oracle.Arc[float64]) float64 { return a.W * scale }))
+				for _, opts := range []community.LeidenOptions{
+					community.DefaultLeidenOptions(),
+					{
+						MaxIterations: testfw.IntBetween(r, 0, 3), MaxPasses: testfw.IntBetween(r, 0, 3),
+						Resolution: testfw.Pick(r, []float64{0, 0.25, 0.7, 1.5, 4}),
+					},
+				} {
+					gamma := opts.Resolution
+					if gamma == 0 {
+						gamma = 1
+					}
+					p, err := community.WeightedLeiden(c, opts)
+					must(t, "WeightedLeiden", g, err)
+					must(t, "multigraph", g, oracle.Identical(community.Leiden(m, opts), p))
+					q := checkLeiden(t, string(d), multi, p, gamma)
+					if multi.LiveCount() <= 8 {
+						if best := oracle.BestModularity(multi, gamma); q > best+qTol {
+							t.Fatalf("weighted modularity %v above the optimum %v\n%s", q, best, g)
+						}
+						bounded++
+					}
+					again, err := community.WeightedLeidenCtx(t.Context(), c, opts)
+					must(t, "WeightedLeidenCtx", g, err)
+					must(t, "second run", g, oracle.Identical(p, again))
+					again, err = community.WeightedLeiden(scaled, opts)
+					must(t, "scaled weights", g, err)
+					must(t, "scaled weights", g, oracle.Identical(p, again))
+					if oracle.Identical(p, community.Leiden(c, opts)) != nil {
+						changed++
+					}
+					runs++
+				}
+			}
+		})
+	}
+	t.Logf("%d runs, %d with a partition other than the unweighted one, %d bounded by the optimum", runs, changed, bounded)
+	if runs < 250 || changed < 50 || bounded < 50 {
+		t.Errorf("%d runs, %d changed by the weights, %d bounded: too few", runs, changed, bounded)
 	}
 }
 
@@ -504,7 +581,8 @@ func TestVariants(t *testing.T) {
 }
 
 // TestCancellation counts the polls of the serial algorithms: one per pass of
-// Leiden and one per iteration of label propagation.
+// Leiden, one more before the weights are validated, and one per iteration of
+// label propagation.
 func TestCancellation(t *testing.T) {
 	env := testfw.Begin(t)
 	g, _ := cliques(env.Rand(), 4, 5)
@@ -512,6 +590,13 @@ func TestCancellation(t *testing.T) {
 	// The first pass moves nodes, so a second one must run.
 	oracle.CheckPolls(t, 2/oracle.GranularityOf("leiden").Steps, func(ctx context.Context) error {
 		p, err := community.LeidenCtx(ctx, c, community.DefaultLeidenOptions())
+		if err != nil && p.Community != nil {
+			t.Errorf("a partition is returned with the error %v", err)
+		}
+		return err
+	})
+	oracle.CheckPolls(t, 1+2/oracle.GranularityOf("leiden").Steps, func(ctx context.Context) error {
+		p, err := community.WeightedLeidenCtx(ctx, c, community.DefaultLeidenOptions())
 		if err != nil && p.Community != nil {
 			t.Errorf("a partition is returned with the error %v", err)
 		}

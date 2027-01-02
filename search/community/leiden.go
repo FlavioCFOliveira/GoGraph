@@ -149,6 +149,13 @@ var ErrInvalidWeight = errors.New("community: expected a finite positive weight 
 // Every arc must have a finite, strictly positive weight. Missing weights,
 // invalid values and weights that underflow to zero when divided by the
 // largest weight return [ErrInvalidWeight]. Omit absent edges from the CSR.
+//
+// Equal input and options give an equal partition. Divided weights are
+// rounded, so rounding, and with it the order of the arcs in a row, can decide
+// between moves of equal gain in place of the tie-breaking rule of [Leiden].
+// Such a tie can also keep nodes moving until MaxIterations ends the pass:
+// keep that bound small, because cancellation is seen only between passes.
+//
 // Like [Leiden], this function is safe for concurrent use on a shared CSR.
 func WeightedLeiden(c *csr.CSR[float64], opts LeidenOptions) (Partition, error) {
 	defer metrics.Time("search.community.WeightedLeiden").Stop()
@@ -933,8 +940,8 @@ func releaseAggScratch(sc *aggScratch) {
 // touched-list coalesce are both stable in emission order), so the per
 // (a,b) sum is bit-identical. The resulting adjacency is ordered by
 // first-emission within each source — a fixed deterministic order, unlike
-// the map version's iteration-order-dependent layout. This order also fixes the summation order for
-// non-integer weights in [WeightedLeiden].
+// the map version's iteration-order-dependent layout. This order
+// also fixes the summation order for non-integer weights in [WeightedLeiden].
 //
 // canonical aggregation: dense renumber + counting-sort super-edge coalesce + lifted projection
 func (g *aggGraph) aggregate(parent, refined []int, out *graphBufs) (newG *aggGraph, newComm []int) {

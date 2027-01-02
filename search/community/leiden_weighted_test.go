@@ -10,10 +10,11 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 func TestWeightedLeiden_StrongPairs(t *testing.T) {
-	t.Parallel()
+	testfw.Begin(t).Parallel()
 	// Keep the topology fixed and swap the heavy and light sides.
 	for _, tc := range []struct {
 		weights [8]float64
@@ -36,7 +37,7 @@ func TestWeightedLeiden_StrongPairs(t *testing.T) {
 // The two pairs have internal weights 4 and 2 and total degrees 10 and 6.
 // Contracting them must preserve Q = 6/8 - (10/16)^2 - (6/16)^2.
 func TestWeightedLeiden_Modularity(t *testing.T) {
-	t.Parallel()
+	testfw.Begin(t).Parallel()
 	c := fourCycle([8]float64{4, 1, 4, 1, 1, 2, 2, 1})
 	weights, err := leidenWeights(c)
 	if err != nil {
@@ -55,7 +56,7 @@ func TestWeightedLeiden_Modularity(t *testing.T) {
 }
 
 func TestWeightedLeiden_UniformWeights(t *testing.T) {
-	t.Parallel()
+	testfw.Begin(t).Parallel()
 	for _, w := range []float64{1, math.SmallestNonzeroFloat64, math.MaxFloat64} {
 		// Slot 1 has no incident arcs. Both directions of 0-2 are repeated.
 		c := csr.FromArrays([]uint64{0, 2, 2, 5, 6}, []graph.NodeID{2, 2, 0, 0, 3, 2},
@@ -72,7 +73,7 @@ func TestWeightedLeiden_UniformWeights(t *testing.T) {
 }
 
 func TestWeightedLeiden_InvalidWeights(t *testing.T) {
-	t.Parallel()
+	testfw.Begin(t).Parallel()
 	for _, ws := range [][]float64{nil, {1}, {1, 0}, {1, -1}, {1, math.NaN()},
 		{1, math.Inf(1)}, {1, math.Inf(-1)}, {math.MaxFloat64, math.SmallestNonzeroFloat64}} {
 		c := csr.FromArrays([]uint64{0, 1, 2}, []graph.NodeID{1, 0}, ws, 2, 2)
@@ -84,7 +85,7 @@ func TestWeightedLeiden_InvalidWeights(t *testing.T) {
 }
 
 func TestWeightedLeiden_EmptyAndCancelled(t *testing.T) {
-	t.Parallel()
+	testfw.Begin(t).Parallel()
 	c := csr.FromArrays[float64]([]uint64{0, 0, 0}, nil, nil, 2, 0)
 	p, err := WeightedLeiden(c, LeidenOptions{})
 	if err != nil || p.NumCommunities != 0 || !slices.Equal(p.Community, []int{-1, -1}) {
@@ -99,7 +100,7 @@ func TestWeightedLeiden_EmptyAndCancelled(t *testing.T) {
 }
 
 func TestWeightedLeiden_SharedCSR(t *testing.T) {
-	t.Parallel()
+	testfw.Begin(t).Parallel()
 	ws := [8]float64{0.25, 8, 0.25, 8, 8, 0.25, 0.25, 8}
 	c := fourCycle(ws)
 	want := Partition{Community: []int{0, 1, 1, 0}, NumCommunities: 2}

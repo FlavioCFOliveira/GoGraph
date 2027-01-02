@@ -5,6 +5,12 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `community.WeightedLeiden` and `WeightedLeidenCtx` find communities from the weights of the edges: a larger weight is a stronger
+  connection. Every weight must be finite and positive, or the call returns `community.ErrInvalidWeight`. `Leiden` still ignores the
+  weights. Contributed by @qiankunli ([#38](https://github.com/FlavioCFOliveira/GoGraph/pull/38)).
+
 ### Performance
 
 - A join that comes to the same node again and again, such as the contracts of a buyer for each of its suppliers, reads the
