@@ -240,6 +240,8 @@ return value).
 | `search.community.LabelPropagationCtx`       | Label propagation with context.                        |
 | `search.community.Leiden`                    | Traag-Waltman-van Eck Leiden community detection.      |
 | `search.community.LeidenCtx`                 | Leiden with context.                                   |
+| `search.community.WeightedLeiden`            | Leiden with the weights of the edges.                  |
+| `search.community.WeightedLeidenCtx`         | Weighted Leiden with context.                          |
 
 ### `search/extern`
 

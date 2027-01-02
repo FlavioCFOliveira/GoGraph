@@ -5,39 +5,85 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.21.0] — 2027-01-02
+
+**21 commits**, of which 3 are merges, counted at `10141ae2`, the tip of `develop` before the release preparation: sprint 390,
+*Correct the known problems after v0.20.0*, and pull request [#38](https://github.com/FlavioCFOliveira/GoGraph/pull/38).
+81 files changed, 6,328 insertions, 869 deletions.
+
+**No breaking change.** `apidiff` finds three added identifiers and none removed or changed. The storage format, `go.mod` and
+`go.sum` do not change: a store of v0.20.0 opens as it is. The openCypher TCK baseline stays 3,897 of 3,897 scenarios.
+
+**Values that `datetime.statement()`, `datetime.transaction()` and their kin stored with an earlier version can be wrong**: see
+*Fixed* below.
+
 ### Added
 
 - `community.WeightedLeiden` and `WeightedLeidenCtx` find communities from the weights of the edges: a larger weight is a stronger
-  connection. Every weight must be finite and positive, or the call returns `community.ErrInvalidWeight`. `Leiden` still ignores the
-  weights. Contributed by @qiankunli ([#38](https://github.com/FlavioCFOliveira/GoGraph/pull/38)).
+  connection. They take a symmetric `*csr.CSR[float64]`. A weight that is missing, not finite, not positive, or zero after the
+  division by the largest weight gives `community.ErrInvalidWeight`. `Leiden` still ignores the weights. Contributed by
+  @qiankunli ([#38](https://github.com/FlavioCFOliveira/GoGraph/pull/38)).
+- `EXPLAIN` and `PROFILE` show the operator `KeptRows`, and the counters `cypher.kept_rows.stored` and
+  `cypher.kept_rows.replayed` count its work ([docs/metrics.md](docs/metrics.md)) (rmp #4143).
 
-### Performance
+### Changed
+
+- **The order of rows without `ORDER BY` can differ from that of v0.20.0**, because patterns start at another end and unconnected patterns are
+  read in another order (rmp #4145, #4153, #4268, #4269, #4271). openCypher defines no order there.
+- **Some statements no longer report an error of a condition**, such as the division by zero in `n.s = 'a9' AND 1/n.v > 0`, for a node that
+  the index on the other condition leaves out. v0.20.0 did so for a numeric equality, a range and a prefix, and listed it as a known
+  issue (rmp #4260); now a text equality on a hash index and a key list do so too (rmp #4264). openCypher 9 permits it, and the rows are
+  the same when no condition fails.
+  [docs/cypher.md](docs/cypher.md#where) says how to exclude such a node on every plan.
+
+### Performance of v0.21.0
+
+Hosts, methods and sources: [docs/benchmarks/v0.21.0.md](docs/benchmarks/v0.21.0.md).
 
 - A join that comes to the same node again and again, such as the contracts of a buyer for each of its suppliers, reads the
   relationships and nodes of that node once and keeps them in the memory of the statement. On a synthetic graph of the
   size of the Portal BASE data of 2025, question Q076 takes 32 s instead of 49 s (x86-64), and 53 s instead of 87 s
-  (Raspberry Pi 5). `PROFILE` shows `KeptRows` ([docs/cypher.md](docs/cypher.md#when-the-rows-of-a-join-are-kept)) (rmp #4143).
-- A text equality, a key list or a prefix on an indexed property uses the index also beside a condition that can fail, as in
-  `n.s = 'a9' AND 1/n.v > 0`, or that reads the clock of the statement, as in `n.s = 'a9' AND n.due < date()`. An error of that condition on a node that the index leaves out is then not reported, as for a numeric
-  equality before (rmp #4264).
+  (Raspberry Pi 5) ([docs/cypher.md](docs/cypher.md#when-the-rows-of-a-join-are-kept)) (rmp #4143).
+  - **Memory:** a statement keeps at most 64 MiB, and at most a quarter of `MaxStatementMemory`. The rows are dropped before any statement
+    is refused memory or has to wait for it.
+  - **Cost:** where each node comes once and the form of the statement does not show it, such a join took 6.9 % longer with one inner row
+    for each node, and 4.2 % with five.
+- A text equality on a hash index and a key list use the index also beside a condition that can fail, as in
+  `n.s = 'a9' AND 1/n.v > 0`: 16 ms became 26 us in a label of 20,000 nodes. Beside a clock of the statement, as in
+  `n.s = 'a9' AND n.due < date()`, a numeric equality, a range and a prefix can now use their index too; all kept the scan before.
+  `rand()`, `datetime.realtime()` and host functions not declared pure can still keep the scan (rmp #4264, #4274).
 - A pattern of one relationship starts at the end that an index seek finds when that costs at most half, in statements that read and
-  in those that delete or that set constant values. `MATCH (h:Hub {uid: -1})-[r:KNOWS]->(p:Person {uid: $i}) DELETE r` no longer
-  walks every relationship of the hub. The order of rows without `ORDER BY` can change
-  ([docs/cypher.md](docs/cypher.md#where-a-pattern-starts)) (rmp #4145).
+  in those that delete or that set or remove with constant values. `MATCH (h:Hub {uid: -1})-[r:KNOWS]->(p:Person {uid: $i}) DELETE r`
+  no longer walks every relationship of the hub: 37 ms became 18 us at a hub of 50,000. A pattern with an indexed key at both ends that
+  keeps its start takes 6 % longer, 0.8 us ([docs/cypher.md](docs/cypher.md#where-a-pattern-starts)) (rmp #4145).
 - After `Engine.RefreshStatistics` on a store that is too large to be read whole, a Cartesian product with an equality such as
   `MATCH (b:B), (a:A {x: 1})` starts with the smaller side when bounds from the sample show that it is the smaller one. The
-  written order always stayed before (rmp #4153).
+  written order always stayed before: 172 s became 0.18 s with 1,000,000 `:A` and 1,000 `:B`. After an open the written order stays
+  until the next refresh (rmp #4153).
 - A Cartesian product of two patterns with conditions keeps its written order when an index finds the second one and the first
-  has none. The exchange made such a statement about 20 times slower (rmp #4268).
+  has none. The planner exchanged them, which took 65 ms where the written order takes 8.7 ms (rmp #4268).
 - A range on the statistics of a sample counts the error of the sample before it changes the order of a Cartesian product
   (rmp #4269).
 - A range over texts counts the texts of more than 1,024 bytes, which the statistics do not hold, before it changes the order of
   a Cartesian product (rmp #4271).
 
+### Known issues
+
+- `WeightedLeiden` can move nodes back and forth between moves of equal gain until `MaxIterations` ends the pass. It was seen in 4 of 50,000 random
+  graphs of 4 to 10 nodes. The partition is valid. `WeightedLeidenCtx` sees a cancellation only between passes, so keep `MaxIterations` small; the
+  default is 64 (rmp #4276).
+- Reads that walk every node are slow for some seconds after a large write is rolled back. Their answers are correct. After a write
+  over 600 nodes that a deadline of 2 s cut, `MATCH (n) RETURN count(DISTINCT n)` ran about 20 times in the first second, where it ran about 8,000
+  times before the write; about 1,150 times in each of the last seconds observed, up to the eighth. v0.20.0 does the same. The cause is
+  not known (rmp #4277).
+- A statement whose plan is not in the cache is still 12 % slower than before sprint 388, as in v0.20.0 (rmp #4258).
+
 ### Fixed
 
+Each of these faults is in v0.20.0.
+
 - **`datetime.statement()` and `datetime.transaction()` gave another instant in each row**, and a write stored them so. The same held
-  for `date`, `time`, `localtime` and `localdatetime`, with and without a time zone, in every release that has these forms. Now
+  for `date`, `time`, `localtime` and `localdatetime`, with and without a time zone; v0.19.0 has the fault too. Now
   `.statement()` is the instant of the statement, as the name without a suffix, and `.transaction()` the instant at which the
   transaction began, for all its statements ([docs/cypher.md](docs/cypher.md#temporal-values)) (rmp #4274).
 - The planner took `datetime.realtime()` and its kin for constant, and could evaluate them another number of times than the statement asks
@@ -46,6 +92,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   statement, not at each call (rmp #4274).
 - The Bolt server always records why reading from a client ended (`bolt: connection closed by client`, `bolt: read error`). On a
   busy host the connection could end before the record was written (rmp #4267).
+
+[0.21.0]: https://github.com/FlavioCFOliveira/GoGraph/releases/tag/v0.21.0
 
 ## [0.20.0] — 2027-01-01
 
