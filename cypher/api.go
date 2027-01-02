@@ -2850,6 +2850,16 @@ func (e *Engine) buildReadPhysical(
 	return e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, prof, snap, estimates, nil, nil, false, nil)
 }
 
+// useColumnMemos gives the build of plan what entry knows of its unread relationship columns
+// (rmp #3334) and its lists of ids: only for a build of the cached plan itself that no rewrite
+// re-shapes — a USING hint, a reorder or an anchor swap builds hops the cached plan does not contain.
+func (b *buildOpts) useColumnMemos(entry *planCacheEntry, plan ir.LogicalPlan) {
+	if entry != nil && plan == entry.plan && len(entry.hints) == 0 && len(entry.hintJoins) == 0 && b.asWritten() {
+		b.unreadRelMemo, b.unreadRelRoot = &entry.unreadRels, entry.plan
+		b.idListMemo, b.idListRoot = &entry.idLists, entry.plan
+	}
+}
+
 // buildReadPhysicalNotes is [Engine.buildReadPhysical] that also reports, into
 // notes when it is non-nil, the notifications of the statement's unfulfilled
 // USING hints (rmp #2165). Under EngineOptions.HintsError an unfulfilled hint
@@ -3072,13 +3082,8 @@ func (e *Engine) buildReadPhysicalNotes(
 	bopts.boundExprDisabled = e.disableBoundExprForTest
 	// A rendering has no snapshot and shows what an execution would do.
 	bopts.keepsRows = (bopts.pinnedRead || estimates != nil) && entry != nil && inTx == nil && !e.disableKeptRowsForTest
-	// Unread relationship columns (rmp #3334): only for a build of the cached
-	// plan itself that no rewrite re-shapes — a USING hint, a reorder or an
-	// anchor swap builds hops the cached plan does not contain.
-	if entry != nil && inTx == nil && plan == entry.plan && len(entry.hints) == 0 &&
-		len(entry.hintJoins) == 0 && bopts.asWritten() {
-		bopts.unreadRelMemo, bopts.unreadRelRoot = &entry.unreadRels, entry.plan
-		bopts.idListMemo, bopts.idListRoot = &entry.idLists, entry.plan
+	if inTx == nil {
+		bopts.useColumnMemos(entry, plan)
 	}
 	bopts.streamed = streamed
 	switch {
