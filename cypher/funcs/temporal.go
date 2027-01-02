@@ -60,11 +60,9 @@ func registerTemporal(r *Registry) {
 	// Epoch-based constructors (Temporal1 [11]).
 	r.Register("datetime.fromepoch", fnDateTimeFromEpoch)
 	r.Register("datetime.fromepochmillis", fnDateTimeFromEpochMillis)
-	// Clock-source variants: per openCypher, .transaction / .statement /
-	// .realtime all return the current instant; the distinction matters
-	// in a clustered setting but not in our single-process engine. All
-	// three aliases dispatch to the same 0-arg constructor which uses
-	// StatementNow().
+	// The forms that name their clock. Outside a statement all three read
+	// StatementNow(); the engine gives .statement and .transaction the
+	// instants of its statement and transaction ([bindClock], rmp #4274).
 	for _, kind := range []struct {
 		fn   func([]expr.Value) (expr.Value, error)
 		base string
@@ -88,10 +86,13 @@ func registerTemporal(r *Registry) {
 
 // fnDate constructs a [expr.DateValue] from a string, a component map, or
 // the current date when called with no arguments.
-func fnDate(args []expr.Value) (expr.Value, error) {
+func fnDate(args []expr.Value) (expr.Value, error) { return dateAt(StatementNow, args) }
+
+// dateAt is [fnDate] with the current instant from at.
+func dateAt(at clock, args []expr.Value) (expr.Value, error) {
 	switch len(args) {
 	case 0:
-		return expr.DateFromTime(StatementNow()), nil
+		return expr.DateFromTime(at()), nil
 	case 1:
 		if expr.IsNull(args[0]) {
 			return expr.Null, nil
@@ -105,7 +106,7 @@ func fnDate(args []expr.Value) (expr.Value, error) {
 			return d, nil
 		case expr.MapValue:
 			if len(v) == 1 && v["timezone"] != nil {
-				return currentInZoneOf("date", v)
+				return currentInZoneOf("date", at(), v)
 			}
 			if err := checkTemporalMapKeys("date", "Date", v, keysDate); err != nil {
 				return nil, err
@@ -143,9 +144,14 @@ func dateFromMap(m expr.MapValue) (expr.Value, error) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func fnLocalDateTime(args []expr.Value) (expr.Value, error) {
+	return localDateTimeAt(StatementNow, args)
+}
+
+// localDateTimeAt is [fnLocalDateTime] with the current instant from at.
+func localDateTimeAt(at clock, args []expr.Value) (expr.Value, error) {
 	switch len(args) {
 	case 0:
-		return expr.LocalDateTimeValue{T: StatementNow()}, nil
+		return expr.LocalDateTimeValue{T: at()}, nil
 	case 1:
 		if expr.IsNull(args[0]) {
 			return expr.Null, nil
@@ -159,7 +165,7 @@ func fnLocalDateTime(args []expr.Value) (expr.Value, error) {
 			return d, nil
 		case expr.MapValue:
 			if len(v) == 1 && v["timezone"] != nil {
-				return currentInZoneOf("localdatetime", v)
+				return currentInZoneOf("localdatetime", at(), v)
 			}
 			if err := checkTemporalMapKeys("localdatetime", "LocalDateTime", v, keysDate|keysTime|keysDateTime); err != nil {
 				return nil, err
@@ -185,10 +191,13 @@ func fnLocalDateTime(args []expr.Value) (expr.Value, error) {
 	return nil, &ArityError{Function: "localdatetime", Got: len(args), Want: "0..1"}
 }
 
-func fnDateTime(args []expr.Value) (expr.Value, error) {
+func fnDateTime(args []expr.Value) (expr.Value, error) { return dateTimeAt(StatementNow, args) }
+
+// dateTimeAt is [fnDateTime] with the current instant from at.
+func dateTimeAt(at clock, args []expr.Value) (expr.Value, error) {
 	switch len(args) {
 	case 0:
-		return expr.DateTimeValue{T: StatementNow()}, nil
+		return expr.DateTimeValue{T: at()}, nil
 	case 1:
 		if expr.IsNull(args[0]) {
 			return expr.Null, nil
@@ -202,7 +211,7 @@ func fnDateTime(args []expr.Value) (expr.Value, error) {
 			return d, nil
 		case expr.MapValue:
 			if len(v) == 1 && v["timezone"] != nil {
-				return currentInZoneOf("datetime", v)
+				return currentInZoneOf("datetime", at(), v)
 			}
 			if err := checkTemporalMapKeys("datetime", "DateTime", v, keysDate|keysTime|keysDateTime|keysTimezone|keysEpoch); err != nil {
 				return nil, err
@@ -577,14 +586,14 @@ func CurrentInZone(fn string, now time.Time, arg expr.Value) (expr.Value, bool) 
 	return nil, false
 }
 
-// currentInZoneOf returns the current instant for the constructor fn in the zone of m,
+// currentInZoneOf returns the instant now for the constructor fn in the zone of m,
 // whose only key is "timezone".
-func currentInZoneOf(fn string, m expr.MapValue) (expr.Value, error) {
+func currentInZoneOf(fn string, now time.Time, m expr.MapValue) (expr.Value, error) {
 	loc, _, err := components{fn, m}.zone()
 	if err != nil {
 		return nil, err
 	}
-	return currentIn(fn, StatementNow(), loc), nil
+	return currentIn(fn, now, loc), nil
 }
 
 // currentIn returns the value of the temporal constructor fn for the instant
@@ -612,10 +621,13 @@ func currentIn(fn string, now time.Time, loc *time.Location) expr.Value {
 // localtime() / time()
 // ─────────────────────────────────────────────────────────────────────────────
 
-func fnLocalTime(args []expr.Value) (expr.Value, error) {
+func fnLocalTime(args []expr.Value) (expr.Value, error) { return localTimeAt(StatementNow, args) }
+
+// localTimeAt is [fnLocalTime] with the current instant from at.
+func localTimeAt(at clock, args []expr.Value) (expr.Value, error) {
 	switch len(args) {
 	case 0:
-		t := StatementNow()
+		t := at()
 		return expr.NewLocalTime(t.Hour(), t.Minute(), t.Second(), t.Nanosecond()), nil
 	case 1:
 		if expr.IsNull(args[0]) {
@@ -630,7 +642,7 @@ func fnLocalTime(args []expr.Value) (expr.Value, error) {
 			return d, nil
 		case expr.MapValue:
 			if len(v) == 1 && v["timezone"] != nil {
-				return currentInZoneOf("localtime", v)
+				return currentInZoneOf("localtime", at(), v)
 			}
 			if err := checkTemporalMapKeys("localtime", "LocalTime", v, keysTime); err != nil {
 				return nil, err
@@ -670,7 +682,7 @@ func localTimeFromMap(fn string, m expr.MapValue) (expr.Value, error) {
 // gives the offset of a time that has none, and converts a base that has one, after the
 // other components are applied. A named zone counts with its offset at the current
 // instant, as in Neo4j: a time has no date to tell it.
-func timeFromMap(m expr.MapValue) (expr.Value, error) {
+func timeFromMap(at clock, m expr.MapValue) (expr.Value, error) {
 	c := components{"time", m}
 	loc, given, err := c.zone()
 	if err != nil {
@@ -686,7 +698,7 @@ func timeFromMap(m expr.MapValue) (expr.Value, error) {
 		off = baseTimeOffset(m["time"])
 	}
 	if given {
-		_, newOff := StatementNow().In(loc).Zone()
+		_, newOff := at().In(loc).Zone()
 		if base != nil {
 			const day = 24 * int64(time.Hour)
 			nanos = (nanos + int64(newOff-off)*int64(time.Second) + 2*day) % day
@@ -709,10 +721,13 @@ func baseTimeOffset(v expr.Value) int {
 }
 
 // Sequential type-switch over the documented arg shapes; each branch is one short conversion.
-func fnTime(args []expr.Value) (expr.Value, error) {
+func fnTime(args []expr.Value) (expr.Value, error) { return timeAt(StatementNow, args) }
+
+// timeAt is [fnTime] with the current instant from at.
+func timeAt(at clock, args []expr.Value) (expr.Value, error) {
 	switch len(args) {
 	case 0:
-		t := StatementNow()
+		t := at()
 		return expr.NewTime(t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), 0), nil
 	case 1:
 		if expr.IsNull(args[0]) {
@@ -727,12 +742,12 @@ func fnTime(args []expr.Value) (expr.Value, error) {
 			return d, nil
 		case expr.MapValue:
 			if len(v) == 1 && v["timezone"] != nil {
-				return currentInZoneOf("time", v)
+				return currentInZoneOf("time", at(), v)
 			}
 			if err := checkTemporalMapKeys("time", "Time", v, keysTime|keysTimezone); err != nil {
 				return nil, err
 			}
-			return timeFromMap(v)
+			return timeFromMap(at, v)
 		case expr.TimeValue:
 			return v, nil
 		case expr.LocalTimeValue:

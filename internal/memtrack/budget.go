@@ -256,14 +256,29 @@ func (a *Account) Reserve(n int64) error {
 	if n <= 0 {
 		return nil
 	}
+	if a.reserve(n) {
+		return nil
+	}
+	if p := a.b.pool; p.spares.ever.Load() {
+		done := p.reclaim() // no metadata is refused for what a statement only keeps to save work
+		ok := a.reserve(n)
+		done()
+		if ok {
+			return nil
+		}
+	}
+	a.refused.Add(1)
+	return fmt.Errorf("memtrack: %s: reserve %d bytes: %w", a.name, n, ErrPoolExhausted)
+}
+
+func (a *Account) reserve(n int64) bool {
 	a.b.changes.RLock()
 	defer a.b.changes.RUnlock()
 	if !a.b.pool.tryReserve(n) {
-		a.refused.Add(1)
-		return fmt.Errorf("memtrack: %s: reserve %d bytes: %w", a.name, n, ErrPoolExhausted)
+		return false
 	}
 	a.used.Add(n)
-	return nil
+	return true
 }
 
 // Release returns n bytes previously reserved, which may admit queued

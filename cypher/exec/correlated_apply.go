@@ -55,9 +55,10 @@ type CorrelatedApply struct {
 	arg *Argument
 
 	// current state
-	outerRow Row // current outer row; nil when no outer row has been fetched
-	outBuf   []expr.Value
+	outerRow Row  // the current outer row, a copy in memory that every outer row uses
+	active   bool // outerRow is set, and its inner rows are being read
 	outerEOS bool // true after outer plan is exhausted
+	outBuf   []expr.Value
 
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
@@ -81,7 +82,7 @@ func NewCorrelatedApply(outer, inner Operator, arg *Argument) *CorrelatedApply {
 // The inner plan is initialised lazily on the first outer row.
 func (op *CorrelatedApply) Init(ctx context.Context) error {
 	op.ctx = ctx
-	op.outerRow = nil
+	op.active = false
 	op.outerEOS = false
 	op.outBuf = op.outBuf[:0]
 	return op.outer.Init(ctx)
@@ -98,7 +99,7 @@ func (op *CorrelatedApply) Next(out *Row) (bool, error) {
 		}
 
 		// If we have an active outer row, try to get the next inner row.
-		if op.outerRow != nil {
+		if op.active {
 			innerRow, ok, err := nextRow(op.inner, &op.pull)
 			if err != nil {
 				return false, err
@@ -116,7 +117,7 @@ func (op *CorrelatedApply) Next(out *Row) (bool, error) {
 				return true, nil
 			}
 			// Inner exhausted for this outer row; move to the next.
-			op.outerRow = nil
+			op.active = false
 		}
 
 		if op.outerEOS {
@@ -133,16 +134,16 @@ func (op *CorrelatedApply) Next(out *Row) (bool, error) {
 			return false, nil
 		}
 
-		// Copy the outer row so we own a stable snapshot across inner inits.
-		cp := make(Row, len(outerRow))
-		copy(cp, outerRow)
+		// Copy the outer row, so that it stays as it is while the inner plan runs. The
+		// inner plan has let go of the one before: it is started anew.
+		op.outerRow = append(op.outerRow[:0], outerRow...)
 
 		// Seed the Argument operator and re-initialise the inner plan.
-		op.arg.SetOuterRow(cp)
+		op.arg.SetOuterRow(op.outerRow)
 		if err := op.inner.Init(op.ctx); err != nil {
 			return false, err
 		}
-		op.outerRow = cp
+		op.active = true
 	}
 }
 

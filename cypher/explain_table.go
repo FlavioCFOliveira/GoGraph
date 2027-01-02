@@ -168,6 +168,7 @@ type explainInputs struct {
 	labelSrc     *lpgLabelResolver
 	reorderSwaps map[*ir.Apply]bool
 	anchorSwaps  map[*ir.Expand]string
+	seekStarts   map[*ir.Selection]ir.LogicalPlan
 	seekHints    map[*ir.Selection]bool
 	prefixSeek   bool
 	// release ends the read snapshot graph is bound to on a store-backed engine
@@ -187,7 +188,7 @@ func (in *explainInputs) close() {
 // walk drives the shared logical-plan walk into emit.
 func (in *explainInputs) walk(emit planLineSink, params map[string]expr.Value) {
 	explainWithIndexesNode(emit, in.plan, in.idxMgr, params, in.graph, in.labelSrc,
-		in.reorderSwaps, in.anchorSwaps, in.seekHints, in.prefixSeek, plantree.Node{})
+		in.reorderSwaps, in.anchorSwaps, in.seekStarts, in.seekHints, in.prefixSeek, plantree.Node{})
 }
 
 // ExplainTable returns the LOGICAL plan for query as a Neo4j-style columnar

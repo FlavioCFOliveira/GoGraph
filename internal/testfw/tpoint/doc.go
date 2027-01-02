@@ -58,6 +58,8 @@
 //   - checkpoint.legacy-stub-renamed-pre-dirfsync
 //   - checkpoint.unlink-done-pre-dirfsync
 //   - checkpoint.unlink-partial
+//   - backup.control-renamed-pre-dirfsync
+//   - backup.control-tmp-pre-rename
 //
 // store/checkpoint:
 //
@@ -95,6 +97,7 @@
 //   - migrate.gate
 //   - migrate.identity
 //   - migrate.publish
+//   - migrate.renamed
 //   - migrate.replay
 //   - migrate.sort
 //   - migrate.stream

@@ -5,6 +5,42 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Performance
+
+- A join that comes to the same node again and again, such as the contracts of a buyer for each of its suppliers, reads the
+  relationships and nodes of that node once and keeps them in the memory of the statement. On a synthetic graph of the
+  size of the Portal BASE data of 2025, question Q076 takes 32 s instead of 49 s (x86-64), and 53 s instead of 87 s
+  (Raspberry Pi 5). `PROFILE` shows `KeptRows` ([docs/cypher.md](docs/cypher.md#when-the-rows-of-a-join-are-kept)) (rmp #4143).
+- A text equality, a key list or a prefix on an indexed property uses the index also beside a condition that can fail, as in
+  `n.s = 'a9' AND 1/n.v > 0`, or that reads the clock of the statement, as in `n.s = 'a9' AND n.due < date()`. An error of that condition on a node that the index leaves out is then not reported, as for a numeric
+  equality before (rmp #4264).
+- A pattern of one relationship starts at the end that an index seek finds when that costs at most half, in statements that read and
+  in those that delete or that set constant values. `MATCH (h:Hub {uid: -1})-[r:KNOWS]->(p:Person {uid: $i}) DELETE r` no longer
+  walks every relationship of the hub. The order of rows without `ORDER BY` can change
+  ([docs/cypher.md](docs/cypher.md#where-a-pattern-starts)) (rmp #4145).
+- After `Engine.RefreshStatistics` on a store that is too large to be read whole, a Cartesian product with an equality such as
+  `MATCH (b:B), (a:A {x: 1})` starts with the smaller side when bounds from the sample show that it is the smaller one. The
+  written order always stayed before (rmp #4153).
+- A Cartesian product of two patterns with conditions keeps its written order when an index finds the second one and the first
+  has none. The exchange made such a statement about 20 times slower (rmp #4268).
+- A range on the statistics of a sample counts the error of the sample before it changes the order of a Cartesian product
+  (rmp #4269).
+- A range over texts counts the texts of more than 1,024 bytes, which the statistics do not hold, before it changes the order of
+  a Cartesian product (rmp #4271).
+
+### Fixed
+
+- **`datetime.statement()` and `datetime.transaction()` gave another instant in each row**, and a write stored them so. The same held
+  for `date`, `time`, `localtime` and `localdatetime`, with and without a time zone, in every release that has these forms. Now
+  `.statement()` is the instant of the statement, as the name without a suffix, and `.transaction()` the instant at which the
+  transaction began, for all its statements ([docs/cypher.md](docs/cypher.md#temporal-values)) (rmp #4274).
+- The planner took `datetime.realtime()` and its kin for constant, and could evaluate them another number of times than the statement asks
+  (rmp #4274).
+- `time({hour: 12, timezone: 'Europe/Lisbon'})` and `time.truncate()` take the offset of a named zone at the instant of the
+  statement, not at each call (rmp #4274).
+- The Bolt server always records why reading from a client ended (`bolt: connection closed by client`, `bolt: read error`). On a
+  busy host the connection could end before the record was written (rmp #4267).
+
 ## [0.20.0] — 2027-01-01
 
 **638 commits**, of which 11 are merges, counted at `256358b6`, the tip of `develop` before the release preparation.

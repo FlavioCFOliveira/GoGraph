@@ -43,11 +43,14 @@ func fnElementID(args []expr.Value) (expr.Value, error) {
 // [StatementNow], so every call within one statement observes the same value;
 // the engine additionally overrides it per query via its now-aware registry so
 // concurrent queries each see their own instant. Zero-argument only.
-func fnTimestamp(args []expr.Value) (expr.Value, error) {
+func fnTimestamp(args []expr.Value) (expr.Value, error) { return timestampAt(StatementNow, args) }
+
+// timestampAt is [fnTimestamp] with the current instant from at.
+func timestampAt(at clock, args []expr.Value) (expr.Value, error) {
 	if err := requireArity("timestamp", args, 0); err != nil {
 		return nil, err
 	}
-	return expr.IntegerValue(StatementNow().UnixMilli()), nil
+	return expr.IntegerValue(at().UnixMilli()), nil
 }
 
 // fnRandomUUID returns a randomly generated RFC 4122 version-4 UUID string.

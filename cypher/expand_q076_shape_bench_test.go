@@ -13,11 +13,13 @@ package cypher_test
 // Layer: short (benchmarks run only on request).
 
 import (
+	"context"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
@@ -48,6 +50,14 @@ LIMIT 100`
 func q076Graph(tb testing.TB, buyers, suppliers, contracts int) *lpg.Graph[string, float64] {
 	tb.Helper()
 	g := lpgtest.StringFloat64(tb)
+	q076Fill(tb, g, buyers, suppliers, contracts, time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC), 3650)
+	return g
+}
+
+// q076Fill gives g the nodes and relationships of [q076Graph], with the dates of the contracts
+// spread over days from day0.
+func q076Fill(tb testing.TB, g *lpg.Graph[string, float64], buyers, suppliers, contracts int, day0 time.Time, days int) {
+	tb.Helper()
 	node := func(k, label string) {
 		if err := g.AddNode(k); err != nil {
 			tb.Fatalf("AddNode %s: %v", k, err)
@@ -72,11 +82,10 @@ func q076Graph(tb testing.TB, buyers, suppliers, contracts int) *lpg.Graph[strin
 		node(k, "Entity")
 		prop(k, "key", lpg.StringValue(k))
 	}
-	day0 := time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < contracts; i++ {
 		c := "c" + strconv.Itoa(i)
 		node(c, "Contract")
-		prop(c, "signingDate", lpg.DateValue(day0.AddDate(0, 0, (37*i)%3650)))
+		prop(c, "signingDate", lpg.DateValue(day0.AddDate(0, 0, (37*i)%days)))
 		prop(c, "price", lpg.Float64Value(float64(100+i%50)))
 		edge(c, "e"+strconv.Itoa(i%buyers), "AWARDED_BY")
 		edge(c, "e"+strconv.Itoa(buyers+(7*i+i/3)%suppliers), "AWARDED_TO")
@@ -84,10 +93,11 @@ func q076Graph(tb testing.TB, buyers, suppliers, contracts int) *lpg.Graph[strin
 			edge(c, "e"+strconv.Itoa((11*i+97*j+1)%buyers), "HAD_BIDDER")
 		}
 	}
-	return g
 }
 
-// BenchmarkQ076BuyerHub measures Q076 on one warm engine.
+// BenchmarkQ076BuyerHub measures Q076 on one warm engine. Every supplier of its graph has a contract
+// before the date that the first WITH asks for, so nothing reaches the joins: it measures the first
+// MATCH, from the small page cache of a test graph. [BenchmarkQ076HubJoin] measures the join.
 func BenchmarkQ076BuyerHub(b *testing.B) {
 	g := q076Graph(b, 40, 2000, 24000)
 	eng := cypher.NewEngine(g)
@@ -100,4 +110,64 @@ func BenchmarkQ076BuyerHub(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkQ076HubJoin measures Q076 on a graph whose suppliers all reach the join with the hubs: 1,200
+// pairs of supplier and buyer over 40 buyers of 200 contracts each (rmp #4143). "cached" has the whole
+// graph in the page cache, "small cache" the 4 MiB of a test graph.
+func BenchmarkQ076HubJoin(b *testing.B) {
+	for _, c := range []struct {
+		name string
+		page int64
+	}{{"cached", 256 << 20}, {"small cache", 0}} {
+		b.Run(c.name, func(b *testing.B) {
+			g := lpgtest.New[string, float64](b, lpg.Config{PageCacheBytes: c.page}, codec.String(), codec.Float64Weight())
+			q076Fill(b, g, 40, 800, 8000, time.Date(2013, 1, 1, 0, 0, 0, 0, time.UTC), 730)
+			eng := cypher.NewEngine(g)
+			want := runCount(b, eng, q076Query)
+			b.ReportAllocs()
+			for b.Loop() {
+				if n := runCount(b, eng, q076Query); n != want {
+					b.Fatalf("%d rows, want %d", n, want)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkJoinHubOnce measures a join in which each hub comes once, which the plan does not show,
+// so that the rows of each are kept for nothing (rmp #4143). "inner=n" is the number of rows of a hub.
+// "one row" is a lookup: one outer row.
+func BenchmarkJoinHubOnce(b *testing.B) {
+	const hubs = 4000
+	for _, fan := range []int{1, 5, 50} {
+		b.Run("inner="+strconv.Itoa(fan), func(b *testing.B) {
+			g := lpgtest.New[string, float64](b, lpg.Config{PageCacheBytes: 256 << 20}, codec.String(), codec.Float64Weight())
+			eng := cypher.NewEngine(g)
+			n := min(hubs, 40000/fan)
+			for _, q := range []string{
+				"UNWIND range(1, " + strconv.Itoa(n) + ") AS i CREATE (:A {i: i})-[:R]->(:B {i: i})",
+				"MATCH (b:B) UNWIND range(1, " + strconv.Itoa(fan) + ") AS j CREATE (b)-[:S]->(:C {v: j})",
+				"CREATE INDEX FOR (a:A) ON (a.i)",
+			} {
+				res, err := eng.RunInTx(context.Background(), q, nil)
+				if err == nil {
+					err = res.Close() // a statement that writes has run
+				}
+				if err != nil {
+					b.Fatalf("%s: %v", q, err)
+				}
+			}
+			for _, c := range []struct{ name, where string }{{"all", ""}, {"one row", "WHERE a.i = 7 "}} {
+				q := "MATCH (a:A)-[:R]->(b) " + c.where + "WITH a, b MATCH (b)-[:S]->(c) WHERE c.v >= a.i - a.i RETURN count(c.v) AS n"
+				b.Run(c.name, func(b *testing.B) {
+					runCount(b, eng, q)
+					b.ReportAllocs()
+					for b.Loop() {
+						runCount(b, eng, q)
+					}
+				})
+			}
+		})
+	}
 }

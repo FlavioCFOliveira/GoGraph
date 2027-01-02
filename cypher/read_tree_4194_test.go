@@ -204,10 +204,20 @@ func idle4194(entry *planCacheEntry) *readTree {
 	return nil
 }
 
+// needKeptTrees skips a test that needs a statement to keep its operators. The invariant build wraps
+// every operator to check its rows, and readTree.judge keeps no wrapped one: every statement is built.
+func needKeptTrees(t *testing.T) {
+	t.Helper()
+	if invariantsOn {
+		t.Skip("the invariant build keeps no operator tree")
+	}
+}
+
 // TestTreesOfShapes_4194: a tree of each admitted statement is kept and used again, with the rows of
 // a new build, and none of any other. The engine checks itself as well.
 func TestTreesOfShapes_4194(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	e.checkTrees = true
 	for _, streamed := range []bool{false, true} {
@@ -288,6 +298,7 @@ func TestKindsOfTheSeek_4194(t *testing.T) {
 // indexes, now and at older snapshots, and compares them with new builds at the same snapshot.
 func TestTreeHistories_4194(t *testing.T) {
 	env := testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	rnd := env.Rand()
 	var olds []*ExplicitTx
@@ -363,6 +374,7 @@ func TestTreeHistories_4194(t *testing.T) {
 // indexes. It must not use a tree of that entry.
 func TestTreeOfAnOldCatalogue_4194(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	const q = "MATCH (p:Person {name: $n}) RETURN p.age AS a"
 	entry := entry4194(t, e, q)
@@ -381,7 +393,7 @@ func TestTreeOfAnOldCatalogue_4194(t *testing.T) {
 	life := stmtLife{g: e.g}
 	life.own(e.g.BeginReadRevocable())
 	defer life.release()
-	tree, err := e.treeFor(t.Context(), entry, params4194(7), time.Now(), false, &life, nil)
+	tree, err := e.treeFor(t.Context(), entry, params4194(7), startOf(), false, &life, nil)
 	if err != nil || tree != nil {
 		t.Errorf("the entry without its index gives the tree %p (%v), want none", tree, err)
 	}
@@ -391,6 +403,7 @@ func TestTreeOfAnOldCatalogue_4194(t *testing.T) {
 // count is refused with the error of a new build. The next execution is right again.
 func TestCountsOfATree_4212(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	e.checkTrees = true
 	const people = "MATCH (p:Person {name: 'n3'})-[:KNOWS]-(x)-[:KNOWS]-(y)-[:KNOWS]-(f) RETURN f.name AS n "
@@ -453,6 +466,7 @@ func TestLastRowBelowALimit_4212(t *testing.T) {
 // that charge none, so a statement with one does not use it.
 func TestAccountedTreesApart_4212(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	pool := memtrack.NewPool(64 << 20)
 	const q = "MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN collect(f.big) AS l"
@@ -471,7 +485,7 @@ func TestAccountedTreesApart_4212(t *testing.T) {
 			}
 			defer func() { _, _ = mem.Finish() }()
 		}
-		tree, err := e.treeFor(ctx, entry, params4194(7), time.Now(), false, life, mem)
+		tree, err := e.treeFor(ctx, entry, params4194(7), startOf(), false, life, mem)
 		if err != nil || tree == nil {
 			t.Fatalf("no tree (%v)", err)
 		}
@@ -498,6 +512,7 @@ func (panicSource4194) PagedSnapshot() mvcc.Snapshot { panic("a read that panics
 // empty; one that is not still holds its source.
 func TestOnlyACleanEndKeepsATree_4194(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	broken := errors.New("a read that fails")
 	const q = "MATCH (p:Person {id: $i})-[:KNOWS]->(f) RETURN f.id AS i, f.name AS n"
@@ -605,7 +620,8 @@ func TestWhatLeavesATree_4194(t *testing.T) {
 		if got := fmt.Sprintf("%#v", res.ValueAt(1)); got != row {
 			t.Errorf("the last row became %s after another statement, it was %s", got, row)
 		}
-		if i%2 == 0 && held.c.reads != nil {
+		// Without a kept tree (see needKeptTrees) the nodes are of this execution alone.
+		if i%2 == 0 && !invariantsOn && held.c.reads != nil {
 			t.Error("the entity still reads through the nodes that the tree keeps")
 		}
 		if i%2 == 0 && held.ID() != id {
@@ -619,6 +635,7 @@ func TestWhatLeavesATree_4194(t *testing.T) {
 // kept. Weak pointers see through closures.
 func TestIdleTreeHoldsNothing_4194(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	type key struct{}
 	pool := memtrack.NewPool(64 << 20)
@@ -647,7 +664,7 @@ func TestIdleTreeHoldsNothing_4194(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer func() { _, _ = mem.Finish() }()
-				tree, err = e.treeFor(ctx, entry, p, time.Now(), streamed, life, mem)
+				tree, err = e.treeFor(ctx, entry, p, startOf(), streamed, life, mem)
 				if err != nil || tree == nil {
 					t.Fatalf("%s: tree %p (%v)", q, tree, err)
 				}
@@ -820,6 +837,7 @@ func TestKeptTreesAllocateLess_4194(t *testing.T) {
 	if raceOn {
 		t.Skip("the race detector drops trees from the pool and allocates")
 	}
+	needKeptTrees(t)
 	e := seed4194(t)
 	for _, q := range []string{
 		"RETURN 1 AS x",
@@ -868,7 +886,7 @@ var notKeptOperators4194 = map[string]string{
 		DeleteNode DeleteRelationship DetachDelete DropConstraintOp DropIndexOp Foreach Merge MergeActions
 		MergePattern MergeRelationship RemoveLabels RemoveProperty SetAllProperties SetLabels SetProperty WriteList`,
 	"retains rows or groups": `Distinct Eager HashJoin ColumnarHashJoin
-		RollUpApply Union NodeIndexAggregation`,
+		RollUpApply Union NodeIndexAggregation keptRows`,
 	"runs workers": "ParallelAggregateScan ParallelCountScan ParallelScanProject",
 	"runs a plan for each row": `AntiSemiApply Apply CallSubquery CorrelatedApply IndexNestedLoopJoin
 		SemiApply subqueryApply singleRow UnionAll`,
@@ -1023,7 +1041,7 @@ func TestReadTreeFields_4194(t *testing.T) {
 		{lpgNodeWalker{}, map[string]string{"of the tree": "g", "constant": "morsel stream"}},
 		{lpgLabelResolver{}, map[string]string{"of the tree": "g ctx", "constant": "eng"}},
 		{nowAwareRegistry{}, map[string]string{
-			"bound and emptied": "delegate foldsBuiltins sites nSites", "bound, an instant": "now",
+			"bound and emptied": "delegate foldsBuiltins sites nSites", "bound, two instants": "now tx",
 		}},
 		{rowBindPlan{}, map[string]string{
 			"of the tree": "bopts g", "constant": "rs scalarUse key prog mu nextPending site gated fresh",
@@ -1060,13 +1078,13 @@ func TestReadTreeFields_4194(t *testing.T) {
 				expandLabelPushEnabled cyclicIntersectEnabled parallelScanEnabled labelCountPushdownDisabled
 				relTypeIndexDisabled lazyNodeListsDisabled keptNodesDisabled boundExprDisabled`,
 			"facts and memos of the plan": `streamed lazyRoot lazyEntities comparesRows pinnedRead nodeIDCarriers carryNodeIDProj
-				scalarUseMemo countVarMemo layoutMemo accessMemo minLabelMemo unreadRelMemo unreadRelRoot idListMemo idListRoot
+				keepsRows scalarUseMemo countVarMemo layoutMemo accessMemo minLabelMemo unreadRelMemo unreadRelRoot idListMemo idListRoot
 				idElementLists deleteNodeVars seekHint pruneVLE`,
 			"read while building only": `writesOf writes built widthHanded planIndex width widthOf edgeVarMeta pathVarMeta
 				pathVarChain vleRelMeta scalarCols pendingBindPlans flushing bindSheet bindPlanSlab bindPlanHint bindPlansMade
-				seekProbe projAliasScalarCols aggKeyScalarCols expandTripletSeq relCols bsiAggSkip`,
+				seekProbe projAliasScalarCols aggKeyScalarCols expandTripletSeq relCols bsiAggSkip kept`,
 			"nil in every admitted plan": `writeUses inTx profiler estimates relResolver writeFallback writeSchema writeDeferred fresh
-				scanMem reorderSwap anchorSwap hints seekDeclined`,
+				scanMem keptMem reorderSwap anchorSwap seekStart hints seekDeclined`,
 		}},
 	} {
 		typ := reflect.TypeOf(tc.of)

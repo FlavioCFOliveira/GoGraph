@@ -211,7 +211,7 @@ func buildRangeSeekIfEnabled(
 		return nil, false
 	}
 	op, ok := tryBuildRangeSeekChild(bopts.context(), sel, idxMgr, g, params,
-		bopts.prefixSeekEnabled, bopts.bitmapIntersectEnabled, bopts.hints)
+		bopts.prefixSeekEnabled, bopts.bitmapIntersectEnabled, bopts.hints, bopts.seekStart.admits(sel.PredicateExpr))
 	if !ok {
 		return nil, false
 	}
@@ -253,6 +253,8 @@ func labelBitmapOf(g *lpg.ReadView[string, float64], label string) func() *roari
 	return func() *roaring64.Bitmap { return src.ResolveLabelBitmap(label) }
 }
 
+// counted says that the predicate is an equality whose entries were counted and are few enough, so the gate of a
+// numeric seek need not count them.
 func tryBuildRangeSeekChild(
 	ctx context.Context,
 	sel *ir.Selection,
@@ -262,6 +264,7 @@ func tryBuildRangeSeekChild(
 	prefixSeek bool,
 	intersectSeek bool,
 	hints *hintState,
+	counted bool,
 ) (exec.Operator, bool) {
 	if idxMgr == nil || g == nil || sel.PredicateExpr == nil {
 		// No index, or no AST predicate to build the residual Filter from:
@@ -307,7 +310,7 @@ func tryBuildRangeSeekChild(
 		hints.claim(hintIdx)
 		return op, true
 	}
-	op, ok := tryNumericRangeSeek(ctx, sel, idxMgr, g, lblScan, nodeVar, params, hint)
+	op, ok := tryNumericRangeSeek(ctx, sel, idxMgr, g, lblScan, nodeVar, params, hint, counted)
 	if !ok {
 		if op, ok = tryConjunctSeek(ctx, sel, idxMgr, g, lblScan.Label, nodeVar, params, prefixSeek, hint); !ok {
 			return nil, false
@@ -927,6 +930,7 @@ func tryNumericRangeSeek(
 	nodeVar string,
 	params map[string]expr.Value,
 	hint *planHint,
+	counted bool,
 ) (exec.Operator, bool) {
 	pred, ok := extractNumericRangePred(sel.PredicateExpr, nodeVar, params)
 	if !ok || (hint != nil && hint.prop != pred.propKey) {
@@ -939,7 +943,7 @@ func tryNumericRangeSeek(
 	}
 
 	if ps := pagedOf(g); ps != nil {
-		if hint == nil && !pagedNumericSeekWins(ctx, g, ps, lblScan.Label, &pred) {
+		if hint == nil && !counted && !pagedNumericSeekWins(ctx, g, ps, lblScan.Label, &pred) {
 			return nil, false
 		}
 	} else if lo, hi := rangeBoundFloats(pred); hint == nil && !rangeCountWins(ctx, g, lblScan.Label, sub.RangeCount, lo, hi) {

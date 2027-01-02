@@ -1763,6 +1763,17 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// and how many RESETs the loop has counted that are still in the buffer.
 	loggedOff, early := false, 0
 
+	// readFailed records why reading ended. Whoever read does it, and not the loop, which
+	// can see the end of connCtx before the error and return (rmp #4267). The teardown joins
+	// the reader, so the record comes before that of the connection.
+	readFailed := func(err error) {
+		if errors.Is(err, io.EOF) {
+			s.log.Debug("bolt: connection closed by client", slog.String("remote", remote))
+		} else if !isConnClosed(err) && !isTimeout(err) {
+			s.events.write(recordRead, slog.LevelWarn, "bolt: read error", err, slog.String("remote", remote))
+		}
+	}
+
 	// read reads one message, for whoever holds the turn, and puts it into msgCh. It
 	// reports whether there can be another, and what was delivered.
 	read := func(byReader bool) (res readResultT, more bool) {
@@ -1789,6 +1800,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 		if err := mr.startMessage(s.opts.ConnTimeout); err != nil {
 			peer.note(mr.closeReasonOf(err))
 			cancelConn()
+			readFailed(err)
 			sendRead(connCtx, msgCh, readResultT{err: err})
 			return res, false
 		}
@@ -1820,12 +1832,14 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				// its context must live. Only behind a LOGOFF can a statement
 				// still run.
 				sess.interrupt.stop()
+				readFailed(errUnauthenticatedTooLarge)
 				sendRead(connCtx, msgCh, readResultT{err: errUnauthenticatedTooLarge})
 				return res, false
 			}
 			// Cancel the connection context so an in-flight statement in the
 			// message loop stops promptly, then report the error.
 			cancelConn()
+			readFailed(err)
 			sendRead(connCtx, msgCh, readResultT{err: err})
 			return res, false
 		}
@@ -2152,11 +2166,6 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 						Code:    "Neo.ClientError.Request.Invalid",
 						Message: fmt.Sprintf("message exceeds the limit of %d bytes before authentication", s.opts.MaxUnauthenticatedMessageBytes),
 					}, remote)
-				}
-				if errors.Is(res.err, io.EOF) {
-					s.log.Debug("bolt: connection closed by client", slog.String("remote", remote))
-				} else if !isConnClosed(res.err) && !isTimeout(res.err) {
-					s.events.write(recordRead, slog.LevelWarn, "bolt: read error", res.err, slog.String("remote", remote))
 				}
 				return
 			}
