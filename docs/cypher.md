@@ -1123,7 +1123,9 @@ gate of a range seek. The other conditions can be of any form, also of one that 
 `1/n.v > 0`: they are evaluated for the nodes of the seek only, so an error of such a condition can
 depend on the plan (see [WHERE](#where)). A condition that can answer differently each time keeps the label scan for a text
 equality, a key set and a prefix: `rand()`, `randomUUID()`, `datetime.realtime()` and its kin, a function of the host that
-is not declared pure, and a subquery that calls a procedure. `date()` and the other clocks of the statement do not, as in `n.s = $x AND n.due < date()`. A single numeric equality or range is sought beside these too.
+is not declared pure, and a subquery that calls a procedure. `date()` and the other clocks of the statement do not, as in `n.s = $x AND n.due < date()`. A single
+numeric equality or range is sought beside some of these, as in `n.k = $x AND rand() < 0.5`, but not beside one that compares
+a property with them, such as `n.due < date.realtime()`.
 
 **Conjunctions of indexed properties compose.** `WHERE n.a > 1 AND n.b < 9` uses
 **both** indexes: each conjunct's index yields a bitmap and the planner intersects

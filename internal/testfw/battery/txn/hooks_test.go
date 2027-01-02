@@ -67,6 +67,13 @@ func (h *hookProbe) afterDurable(txid, commitTS uint64) {
 	}
 }
 
+// count returns the number of recorded calls.
+func (h *hookProbe) count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.calls)
+}
+
 // take returns and clears the recorded calls.
 func (h *hookProbe) take() []hookCall {
 	h.mu.Lock()
@@ -182,7 +189,8 @@ func TestCommitHooks(t *testing.T) {
 	if err := later.SetNodeProperty(ctx, ids[1], "w", value.Int64Value(-2)); err != nil {
 		t.Fatal(errors.Join(err, later.Rollback(ctx)))
 	}
-	// Its context ends while it waits, which is no failure of a commit.
+	// Its context ends while it waits, which is no failure of a commit. A checkpoint can wait for the held
+	// commit too, so a waiter alone does not say that the later commit is durable: its AfterDurable does.
 	commitCtx, cancelCommit := context.WithCancel(ctx)
 	defer cancelCommit()
 	clock := g.Components().Clock
@@ -191,7 +199,7 @@ func TestCommitHooks(t *testing.T) {
 		_, err := later.CommitTS(commitCtx)
 		acked <- err
 	}()
-	for clock.AwaitingVisible() == 0 && len(acked) == 0 {
+	for (h.count() < 2 || clock.AwaitingVisible() == 0) && len(acked) == 0 {
 		runtime.Gosched()
 	}
 	cancelCommit()

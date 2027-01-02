@@ -108,6 +108,7 @@ get 0.
 | Algorithm                  | File                                       |
 |----------------------------|--------------------------------------------|
 | Leiden                     | `search/community/leiden.go`               |
+| Weighted Leiden            | `search/community/leiden.go`               |
 | Label propagation          | `search/community/label_propagation.go`    |
 
 ## Tier 2 algorithms
