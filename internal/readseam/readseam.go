@@ -37,6 +37,9 @@ const (
 	// PropFound (store/kernel) finds a property of the version that a cursor holds, and returns
 	// the entry in the memory of the cursor, valid until its next call, or nil.
 	PropFound
+	// PropBlock (store/kernel) returns the property block of the node that a cursor holds, in the
+	// memory of the cursor, valid until its next positioning, and false when it holds none.
+	PropBlock
 	slots
 )
 

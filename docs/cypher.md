@@ -1119,11 +1119,11 @@ equality remains a filter.
 its nodes through the index on `k`, and the whole condition stays as the filter above the
 seek, whatever the order in which it is written. The condition for the index can be an equality, a key set or a
 range; of several, the one with the fewest index entries is taken, and it must clear the cost
-gate of a range seek. The other conditions must be of forms that cannot fail: comparisons,
-string tests, `IN` and `IS NULL` over properties of the node and constants, and `NOT`, `AND`,
-`OR`, `XOR` of these. With arithmetic, a function call or `=~` among them only a numeric equality or range
-is sought, and the other kinds of condition are answered by a label scan. An error of such a condition can
-therefore depend on the plan (see [WHERE](#where)).
+gate of a range seek. The other conditions can be of any form, also of one that can fail, such as
+`1/n.v > 0`: they are evaluated for the nodes of the seek only, so an error of such a condition can
+depend on the plan (see [WHERE](#where)). A condition that can answer differently each time keeps the label scan for a text
+equality, a key set and a prefix: `rand()`, `randomUUID()`, `datetime.realtime()` and its kin, a function of the host that
+is not declared pure, and a subquery that calls a procedure. `date()` and the other clocks of the statement do not, as in `n.s = $x AND n.due < date()`. A single numeric equality or range is sought beside these too.
 
 **Conjunctions of indexed properties compose.** `WHERE n.a > 1 AND n.b < 9` uses
 **both** indexes: each conjunct's index yields a bitmap and the planner intersects
@@ -2151,6 +2151,32 @@ relationships, not those of the hub, in whichever direction the pattern is writt
 * A statement that writes is turned round when it deletes variables, or sets and removes properties and labels with constant
   values, each in one place, and returns nothing or `count(*)`.
 * `EngineOptions.DisableAnchorSwap` turns this off too.
+
+### When the rows of a join are kept
+
+**A node that comes again in a join is walked once.** In
+
+```cypher
+MATCH (s:Supplier)<-[:TO]-(:Contract)-[:BY]->(b:Buyer)
+WITH DISTINCT s, b
+MATCH (b)<-[:BY]-(other)
+RETURN s.name, sum(other.price)
+```
+
+the second `MATCH` runs for each pair of `s` and `b`, and each buyer comes with many suppliers. The plan shows `KeptRows [for each b]` over the
+hops and filters that depend on `b` alone. They run once for each `b`; for the next pair the rows come from memory, in the same order, with the
+nodes whose properties the statement has read. `PROFILE` gives the rows that `KeptRows` passed on and, below it, those that were read.
+
+* Only a statement that reads, and only patterns of single hops. The kept part ends below the first condition of the pattern that reads
+  another variable of the rows before it or can answer differently each time, such as one with `rand()`; that condition applies to each row as before.
+* Nothing is kept when each node comes once by the form of the statement (`WITH b, min(c.date) AS first`, `WITH DISTINCT b`, a scan of `b`), when
+  the pattern ends at another bound node, when a second pattern of the clause must differ from relationships of the first, in an
+  `OPTIONAL MATCH`, and in the body of `EXISTS`, `COUNT` and `COLLECT`. Where the form does not show that each node comes once, keeping
+  the rows for nothing costs a few percent at most.
+* All joins of a statement keep at most 64 MiB together, and at most a quarter of `MaxStatementMemory`, charged to the statement. Rows that do not
+  fit are read again. They cost no statement its memory: before the limit of the statement or the pool refuses memory, or lets a statement wait to
+  start, the kept rows are dropped, in a shortage of the pool those of every statement. The rows of the node that a join is giving at that moment leave
+  the memory when it goes on to the next one; they are at most what the join kept.
 
 ### In which order unconnected patterns are read
 

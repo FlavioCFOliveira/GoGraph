@@ -886,7 +886,7 @@ var notKeptOperators4194 = map[string]string{
 		DeleteNode DeleteRelationship DetachDelete DropConstraintOp DropIndexOp Foreach Merge MergeActions
 		MergePattern MergeRelationship RemoveLabels RemoveProperty SetAllProperties SetLabels SetProperty WriteList`,
 	"retains rows or groups": `Distinct Eager HashJoin ColumnarHashJoin
-		RollUpApply Union NodeIndexAggregation`,
+		RollUpApply Union NodeIndexAggregation keptRows`,
 	"runs workers": "ParallelAggregateScan ParallelCountScan ParallelScanProject",
 	"runs a plan for each row": `AntiSemiApply Apply CallSubquery CorrelatedApply IndexNestedLoopJoin
 		SemiApply subqueryApply singleRow UnionAll`,
@@ -1078,13 +1078,13 @@ func TestReadTreeFields_4194(t *testing.T) {
 				expandLabelPushEnabled cyclicIntersectEnabled parallelScanEnabled labelCountPushdownDisabled
 				relTypeIndexDisabled lazyNodeListsDisabled keptNodesDisabled boundExprDisabled`,
 			"facts and memos of the plan": `streamed lazyRoot lazyEntities comparesRows pinnedRead nodeIDCarriers carryNodeIDProj
-				scalarUseMemo countVarMemo layoutMemo accessMemo minLabelMemo unreadRelMemo unreadRelRoot idListMemo idListRoot
+				keepsRows scalarUseMemo countVarMemo layoutMemo accessMemo minLabelMemo unreadRelMemo unreadRelRoot idListMemo idListRoot
 				idElementLists deleteNodeVars seekHint pruneVLE`,
 			"read while building only": `writesOf writes built widthHanded planIndex width widthOf edgeVarMeta pathVarMeta
 				pathVarChain vleRelMeta scalarCols pendingBindPlans flushing bindSheet bindPlanSlab bindPlanHint bindPlansMade
-				seekProbe projAliasScalarCols aggKeyScalarCols expandTripletSeq relCols bsiAggSkip`,
+				seekProbe projAliasScalarCols aggKeyScalarCols expandTripletSeq relCols bsiAggSkip kept`,
 			"nil in every admitted plan": `writeUses inTx profiler estimates relResolver writeFallback writeSchema writeDeferred fresh
-				scanMem reorderSwap anchorSwap seekStart hints seekDeclined`,
+				scanMem keptMem reorderSwap anchorSwap seekStart hints seekDeclined`,
 		}},
 	} {
 		typ := reflect.TypeOf(tc.of)

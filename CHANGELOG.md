@@ -7,6 +7,13 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Performance
 
+- A join that comes to the same node again and again, such as the contracts of a buyer for each of its suppliers, reads the
+  relationships and nodes of that node once and keeps them in the memory of the statement. On a synthetic graph of the
+  size of the Portal BASE data of 2025, question Q076 takes 32 s instead of 49 s (x86-64), and 53 s instead of 87 s
+  (Raspberry Pi 5). `PROFILE` shows `KeptRows` ([docs/cypher.md](docs/cypher.md#when-the-rows-of-a-join-are-kept)) (rmp #4143).
+- A text equality, a key list or a prefix on an indexed property uses the index also beside a condition that can fail, as in
+  `n.s = 'a9' AND 1/n.v > 0`, or that reads the clock of the statement, as in `n.s = 'a9' AND n.due < date()`. An error of that condition on a node that the index leaves out is then not reported, as for a numeric
+  equality before (rmp #4264).
 - A pattern of one relationship starts at the end that an index seek finds when that costs at most half, in statements that read and
   in those that delete or that set constant values. `MATCH (h:Hub {uid: -1})-[r:KNOWS]->(p:Person {uid: $i}) DELETE r` no longer
   walks every relationship of the hub. The order of rows without `ORDER BY` can change

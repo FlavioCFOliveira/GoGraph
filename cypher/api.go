@@ -736,6 +736,13 @@ type buildOpts struct {
 	// the filter over its scan ([testInScan]). It is set only from
 	// [Engine.disableKeptNodesForTest].
 	keptNodesDisabled bool
+	// keepsRows lets the joins of the build keep the inner rows of each hub (kept_rows.go). It is
+	// set for a cached statement that reads at a pinned snapshot, and for no body of a subquery.
+	// kept is the part of the join whose inner plan is being built, nil for none, and keptMem the
+	// memory of all joins of the build, made by the first.
+	keepsRows bool
+	kept      *keptPart
+	keptMem   *memtrack.Spare
 	// writeUses are the uses of the nodes of a cached statement that writes, which then keeps
 	// nodes too (node_reads.go); nil for every other build, the body of a subquery included.
 	writeUses *nodeUses
@@ -1673,6 +1680,9 @@ type Engine struct {
 	// disableKeptNodesForTest makes a read statement keep no node it has read, so a
 	// differential test can obtain the answer of the store for the same statement.
 	disableKeptNodesForTest bool
+	// disableKeptRowsForTest makes every join read its inner rows again for each outer row
+	// (rmp #4143). Written only by in-package tests, before the engine is shared.
+	disableKeptRowsForTest bool
 	// disableBoundExprForTest makes every row plan read its variables by name
 	// (rmp #3348). Written only by the in-package differential tests, before
 	// the engine is shared.
@@ -3060,6 +3070,8 @@ func (e *Engine) buildReadPhysicalNotes(
 	bopts.lazyNodeListsDisabled = e.disableLazyNodeListsForTest
 	bopts.keptNodesDisabled = e.disableKeptNodesForTest
 	bopts.boundExprDisabled = e.disableBoundExprForTest
+	// A rendering has no snapshot and shows what an execution would do.
+	bopts.keepsRows = (bopts.pinnedRead || estimates != nil) && entry != nil && inTx == nil && !e.disableKeptRowsForTest
 	// Unread relationship columns (rmp #3334): only for a build of the cached
 	// plan itself that no rewrite re-shapes — a USING hint, a reorder or an
 	// anchor swap builds hops the cached plan does not contain.
@@ -10436,6 +10448,9 @@ func buildOperatorRec(
 				return nil, err
 			}
 			bopts.keepWidth(p) // a Filter adds no column
+			if bopts != nil && bopts.kept != nil {
+				child = bopts.keepRows(p.Child, child, walker, schema)
+			}
 			// Far-endpoint label push, row mode (rmp #3333): a Selection that is
 			// exactly a bare label test on the ToVar of the Expand below it
 			// becomes that Expand's destination gate and is not built. See
@@ -10773,10 +10788,15 @@ func buildOperatorRec(
 		if argByTag != nil {
 			argByTag[p.ArgTag] = arg
 		}
+		kept := bopts.keptPartFor(p, arg, schema)
 		bopts.handWidth()
 		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
 			return nil, err
+		}
+		if kept != nil {
+			inner = bopts.keepRows(p.Inner, inner, walker, schema)
+			bopts.kept = nil
 		}
 		if argByTag != nil {
 			delete(argByTag, p.ArgTag)
@@ -12212,6 +12232,7 @@ func (b *buildOpts) forWorker() *buildOpts {
 	cp.relResolver = nil
 	cp.labelMemos = nil
 	cp.tree = nil
+	cp.keepsRows, cp.kept, cp.keptMem = false, nil, nil
 	// Build-written maps: nil so each worker allocates its own (no shared-map race).
 	cp.scalarCols = nil
 	cp.projAliasScalarCols = nil

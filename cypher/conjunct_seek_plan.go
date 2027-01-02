@@ -12,9 +12,11 @@ package cypher
 //
 // A conjunction is TRUE only where each of its conjuncts is, and a filter keeps a row only on TRUE. So
 // the nodes that satisfy one conjunct hold every node that satisfies all, and the filter, which is
-// that of the scan, decides on them. The nodes that the seek leaves out are never given to the filter: where it would
-// have failed on one of them, the scan fails and the seek would not. So the predicate must be of a
-// form that cannot fail on any node ([isTotalPredicate]); any other keeps the scan.
+// that of the scan, decides on them. The nodes that the seek leaves out are never given to the filter. Where
+// it would have failed on one of them, the scan fails and the seek does not: openCypher lets a plan evaluate a
+// condition only for the nodes it reads, and the seeks of one numeric condition always did (rmp #4260). But a
+// condition that is not the same each time it is evaluated, or that calls a procedure or a function of
+// the host not declared pure, is evaluated for every node, as the scan does ([leavesNodesOut], rmp #4264).
 
 import (
 	"context"
@@ -86,7 +88,7 @@ func tryConjunctSeek(ctx context.Context, sel *ir.Selection, idxMgr *index.Manag
 			sets = append(sets, s)
 		}
 	}
-	if len(ranges)+len(sets) == 0 || !isTotalPredicate(and, nodeVar, params) {
+	if len(ranges)+len(sets) == 0 || !leavesNodesOut(and) {
 		return nil, false
 	}
 
@@ -117,6 +119,22 @@ func appendConjuncts(dst []ast.Expression, e ast.Expression) []ast.Expression {
 		dst = append(dst, e)
 	}
 	return dst
+}
+
+// leavesNodesOut reports whether e need not be evaluated for a node that another condition beside it
+// excludes: no call in it can answer differently the next time or have an effect.
+func leavesNodesOut(e ast.Expression) bool {
+	for n := range ast.Walk(e) {
+		switch x := n.(type) {
+		case *ast.FunctionInvocation:
+			if changesInStatement(x) {
+				return false
+			}
+		case *ast.Call:
+			return false
+		}
+	}
+	return true
 }
 
 // isTotalPredicate reports whether e is of a form that gives TRUE, FALSE or NULL for every node that

@@ -35,7 +35,9 @@ func TestPassesKnowTheClocks_4274(t *testing.T) {
 		for _, text := range c.calls {
 			e := parseExpr(t, text)
 			for pass, takes := range map[string]bool{
-				"the search of paths": elemExprOK(e, any) || !c.moving && refusedElse4274(e),
+				"the seek beside it":     leavesNodesOut(e),
+				"the search of paths":    elemExprOK(e, any) || !c.moving && refusedElse4274(e),
+				"the kept part of joins": repeatable4274(e, any),
 			} {
 				if takes == c.moving {
 					t.Errorf("%s: %s takes it for constant: %v", text, pass, takes)
@@ -55,6 +57,11 @@ func TestPassesKnowTheClocks_4274(t *testing.T) {
 			}
 		}
 	}
+}
+
+func repeatable4274(e ast.Expression, reads func(string) bool) bool {
+	_, ok := repeatableOver(e, reads, "h")
+	return ok
 }
 
 // refusedElse4274 reports whether the search of paths refuses e for another reason: it takes no map and
