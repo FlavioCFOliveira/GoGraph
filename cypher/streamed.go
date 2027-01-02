@@ -25,7 +25,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -158,7 +157,7 @@ func (s *Session) RunAnyReadStreamed(ctx context.Context, query string, params m
 // streamed Result that owns the snapshot, the operator tree and the quota unit
 // the caller acquired. On any failure before the Result exists, every one of
 // them is released here.
-func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value, now time.Time, memSt *memtrack.Stmt) (*Result, error) {
+func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value, now instants, memSt *memtrack.Stmt) (*Result, error) {
 	// The statement's memory account (rmp #3378) belongs to the lifecycle, which
 	// returns it after the operator tree closes.
 	life := &stmtLife{g: e.g, quota: &e.deferred, mem: memSt, memEntry: entry}

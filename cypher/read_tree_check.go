@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -24,7 +23,7 @@ var errTreeDiffers = errors.New("cypher: a kept operator tree gives other rows t
 // parameters, and through a new build, and returns errTreeDiffers when their rows, the order of
 // the rows or their errors are not the same. It does nothing when no kept tree serves the
 // statement.
-func (e *Engine) checkTree(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value, now time.Time, streamed bool, snap *lpg.Snapshot, mem *memtrack.Stmt) error {
+func (e *Engine) checkTree(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value, now instants, streamed bool, snap *lpg.Snapshot, mem *memtrack.Stmt) error {
 	run := func(kept bool, params map[string]expr.Value) (rows []string, used bool, err error) {
 		life := stmtLife{g: e.g}
 		life.borrow(snap)
@@ -38,7 +37,7 @@ func (e *Engine) checkTree(ctx context.Context, entry *planCacheEntry, params ma
 			}
 			op, cols = t.op, t.cols
 		} else {
-			op, cols, err = e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, newNowAwareRegistry(e.reg, now), nil, snap, nil, nil, nil, streamed, &life)
+			op, cols, err = e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, newClockRegistry(e.reg, now), nil, snap, nil, nil, nil, streamed, &life)
 			if err != nil {
 				return nil, true, err
 			}

@@ -102,6 +102,9 @@ type Pool struct {
 	// admission or during execution); touched only on the refusal path.
 	refused atomic.Uint64
 
+	// spares are the spares of every statement that hold memory of the pool (spare.go).
+	spares spareRegistry
+
 	waiting atomic.Int64 // len(queue), read without mu on the release path
 	mu      sync.Mutex
 	queue   []*waiter // FIFO admission queue, guarded by mu
@@ -195,6 +198,15 @@ func (p *Pool) dispatchLocked() {
 func (p *Pool) admit(ctx context.Context, n int64, wait time.Duration) error {
 	if p.waiting.Load() == 0 && p.tryReserve(n) {
 		return nil
+	}
+	if p.spares.ever.Load() {
+		// No statement waits, or is refused, for memory that another only keeps to save work. No
+		// spare takes any before this statement has its bytes or its place in the queue, nor
+		// while one waits.
+		defer p.reclaim()()
+		if p.waiting.Load() == 0 && p.tryReserve(n) {
+			return nil
+		}
 	}
 	if wait < 0 {
 		return ErrPoolExhausted
@@ -336,7 +348,9 @@ type Stmt struct {
 	used     int64 // sum of the grants held by this statement's Locals
 	reserved int64 // bytes reserved from the Pool; >= max(used, floor)
 	floor    int64 // the admission reservation, kept until Close
-	peak     int64 // highest used
+	peak     int64 // highest used, without the spare memory
+	spare    int64 // the part of used that is held by spares
+	spares   []*Spare
 	refused  error // first refusal, for the caller's metrics
 	closed   bool
 }
@@ -346,7 +360,7 @@ type Stmt struct {
 func (s *Stmt) grab(need, chunk int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	got, err := s.grabLocked(need, chunk)
+	got, err := s.grabOrReclaim(need, chunk)
 	if err != nil {
 		if errors.Is(err, ErrPoolExhausted) {
 			s.pool.refused.Add(1)
@@ -363,8 +377,32 @@ func (s *Stmt) grab(need, chunk int64) (int64, error) {
 func (s *Stmt) tryGrab(need int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.grabLocked(need, need)
+	_, err := s.grabOrReclaim(need, need)
 	return err == nil
+}
+
+// grabOrReclaim is grabLocked that takes back spare memory before it refuses: that of the statement
+// when its own limit is in the way, that of every statement when the pool is short. The caller holds
+// s.mu, which is let go meanwhile.
+func (s *Stmt) grabOrReclaim(need, chunk int64) (int64, error) {
+	got, err := s.grabLocked(need, chunk)
+	if err == nil || !s.pool.spares.ever.Load() {
+		return got, err
+	}
+	if errors.Is(err, ErrStatementExceeded) {
+		s.mu.Unlock()
+		s.reclaimOwn()
+		s.mu.Lock()
+		got, err = s.grabLocked(need, chunk)
+	}
+	if errors.Is(err, ErrPoolExhausted) {
+		s.mu.Unlock()
+		done := s.pool.reclaim()
+		s.mu.Lock()
+		got, err = s.grabLocked(need, chunk)
+		done()
+	}
+	return got, err
 }
 
 // grabLocked is grab without the record of a refusal. The caller holds s.mu.
@@ -395,7 +433,7 @@ func (s *Stmt) grabLocked(need, chunk int64) (int64, error) {
 			s.reserved = nu
 		}
 		s.used = nu
-		s.peak = max(s.peak, nu)
+		s.peak = max(s.peak, nu-s.spare)
 		return amt, nil
 	}
 	if poolShort && (s.limit <= 0 || s.used+need <= s.limit) {
@@ -428,9 +466,18 @@ func (s *Stmt) Close() {
 	if s.closed {
 		return
 	}
+	s.closeLocked()
+}
+
+// closeLocked returns every byte of s and forgets its spares. The caller holds s.mu.
+func (s *Stmt) closeLocked() {
 	s.closed = true
 	s.pool.release(s.reserved)
-	s.reserved, s.used = 0, 0
+	s.reserved, s.used, s.spare = 0, 0, 0
+	if len(s.spares) > 0 {
+		s.pool.spares.remove(s.spares)
+		s.spares = nil
+	}
 }
 
 // Finish closes the statement, like [Stmt.Close], and returns its peak and first
@@ -439,9 +486,7 @@ func (s *Stmt) Finish() (peak int64, refused error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.closed {
-		s.closed = true
-		s.pool.release(s.reserved)
-		s.reserved, s.used = 0, 0
+		s.closeLocked()
 	}
 	return s.peak, s.refused
 }

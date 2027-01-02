@@ -135,9 +135,10 @@ func TestUsingHints_ChangeThePlan(t *testing.T) {
 			"MATCH (a:A) WHERE a.p > 5 RETURN a.p",
 			"MATCH (a:A) USING INDEX a:A(p) WHERE a.p > 5 RETURN a.p",
 			"NodeByIndexRangeScan", ""},
+		// Without the arithmetic, which can fail, the planner starts at b by itself (rmp #4145).
 		{"index seek on an interior node re-roots the edge",
-			"MATCH (a:A)-[:R]->(b:B) WHERE b.p = 5 RETURN a.p",
-			"MATCH (a:A)-[:R]->(b:B) USING INDEX SEEK b:B(p) WHERE b.p = 5 RETURN a.p",
+			"MATCH (a:A)-[:R]->(b:B) WHERE b.p = 5 AND a.p + 0 >= 0 RETURN a.p",
+			"MATCH (a:A)-[:R]->(b:B) USING INDEX SEEK b:B(p) WHERE b.p = 5 AND a.p + 0 >= 0 RETURN a.p",
 			"NodeByIndexRangeScan", ""},
 		{"index on the leaf moves its predicate down",
 			"MATCH (a:A)-[:R]->(b:B) WHERE a.s = 'x5' RETURN b.p",

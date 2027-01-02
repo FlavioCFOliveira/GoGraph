@@ -153,11 +153,13 @@ func TestBoundEnd_RowsOfWrittenOrder(t *testing.T) {
 	rows, fired := make([]int, len(statements)), make([]int, len(statements))
 	for range 4 {
 		// Few nodes V hold few relationships; most relationships and nodes C are elsewhere.
-		stmts := make([]string, 0, 27)
+		stmts := make([]string, 0, 28)
 		stmts = append(stmts,
 			`UNWIND range(1, 60) AS i CREATE (:C {i: i, k: i % 3})-[:R {i: 1000 + i}]->(:C {i: 100 + i, k: i % 2})`,
 			`UNWIND range(1, 60) AS i CREATE (:C {i: 200 + i, k: i % 3})<-[:R {i: 2000 + i}]-(:W {i: i})`,
 			`UNWIND range(0, 5) AS i CREATE (:V {i: i, k: i % 2})`,
+			// The statement that names v by its id reads this one, whatever is drawn (rmp #4273).
+			`MATCH (a:C {i: 1}), (b:V {i: 3}) CREATE (a)-[:R {i: 24}]->(b)`,
 		)
 		for i := range 24 {
 			from, to := fmt.Sprintf(`(a:C {i: %d})`, 1+rnd.IntN(8)), fmt.Sprintf(`(b:V {i: %d})`, rnd.IntN(6))

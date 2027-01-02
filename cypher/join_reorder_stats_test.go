@@ -235,9 +235,9 @@ func containsSubstr(hay, needle string) bool {
 // Layer: soak (rmp #3152). Every assertion here — the reorder fires, the
 // filtered component drives the rendered plan, the default plan drives with :B,
 // the exact row bag — is also made by TestJoinReorderStats_FilteredComponentDrives
-// on the same shape at 2 000 :A, and the statistics it reads are exact (no
-// sampling path depends on the label's size). What only this test adds is the
-// literal #2766 scale, which cost 45 s under -race in the short layer.
+// on the same shape at 2 000 :A, whose statistics are exact. At this size the
+// refresh reads a sample of the pages, and the filter drives because the upper bound of
+// its rows is below 1000 (rmp #4153). Loading the graph cost 45 s under -race in the short layer.
 func TestJoinReorderStats_AcceptanceScale(t *testing.T) {
 	testlayers.RequireSoak(t)
 	g := buildSkewGraph(t, 1000000, 1000, 3)

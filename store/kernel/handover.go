@@ -15,6 +15,7 @@ import (
 func init() {
 	nodeseam.RegisterKernel(nodeVersion, scanVersion, seekVersion, adoptVersion, labelCandidates)
 	readseam.Register(readseam.PropFound, propFound)
+	readseam.Register(readseam.PropBlock, propBlock)
 }
 
 // nodeVersion gives the version of the current node of a node cursor.
@@ -61,4 +62,14 @@ func propFound(c *PropertyCursor, key uint32) (*record.PropEntry, error) {
 		return nil, err
 	}
 	return &c.ent, nil
+}
+
+// propBlock returns the property block of the node that c was positioned on by InitNode or by a
+// hand-over, in the memory of c.
+func propBlock(c *PropertyCursor) ([]byte, bool) {
+	if c.propertyCursor == nil || !c.ready || !c.hasLabels || c.err != nil {
+		return nil, false
+	}
+	c.inv.live("PropertyCursor.Entry")
+	return c.block, true
 }

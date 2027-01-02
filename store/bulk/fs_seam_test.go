@@ -199,7 +199,9 @@ func TestBuildDiskFull(t *testing.T) {
 	if _, err := bulk.Build(t.Context(), refDir, in.input(), seamBuildOptions(c0.PageFS(ref.PageFS()), c0.WALFS(ref.WALFS()))); err != nil {
 		t.Fatalf("reference Build: %v", err)
 	}
-	peak := c0.PeakBytes()
+	// The log writes up to 64 KiB of zeros ahead of its last frame and does without them on a full
+	// disk (store/wal/fill.go), so a quota that only they exceed fails nothing.
+	peak := c0.PeakBytes() - 64<<10
 	quota := 1 + env.Rand().Int64N(peak-1)
 	env.AddNote("quota=" + strconv.FormatInt(quota, 10) + "/" + strconv.FormatInt(peak, 10))
 	c := faultfs.NewController(faultfs.Config{Rand: env.Fork(), DiskQuota: quota})

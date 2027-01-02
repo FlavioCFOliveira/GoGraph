@@ -18,7 +18,6 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sort"
-	"sync"
 	"testing"
 	"time"
 
@@ -40,11 +39,6 @@ type bsiBenchFixture struct {
 	engines map[string]*cypher.Engine // "btree", "bsi", "scan"; bsi is nil on base
 	sorted  map[string][]int64        // integer values of each distribution, sorted
 }
-
-var (
-	bsiBenchOnce sync.Once
-	bsiBenchFix  *bsiBenchFixture
-)
 
 // bsiBenchValue returns the deterministic value of node i for dist; ok is false
 // for a mixed-type node, which holds a float.
@@ -125,40 +119,39 @@ func bsiBenchDDL(b *testing.B, eng *cypher.Engine, q string) error {
 	return rerr
 }
 
-func bsiBenchFixtureGet(b *testing.B) *bsiBenchFixture {
-	bsiBenchOnce.Do(func() {
-		start := time.Now()
-		vals := bsiBenchValues()
-		f := &bsiBenchFixture{engines: map[string]*cypher.Engine{}, sorted: map[string][]int64{}}
-		for _, d := range bsiBenchDists {
-			var s []int64
-			for i := 0; i < bsiBenchNodes; i += 2 {
-				if v, ok := vals[d][i].(int64); ok {
-					s = append(s, v)
-				}
+// newBSIBenchFixture builds the fixture of b, which ends with it.
+func newBSIBenchFixture(b *testing.B) *bsiBenchFixture {
+	b.Helper()
+	start := time.Now()
+	vals := bsiBenchValues()
+	f := &bsiBenchFixture{engines: map[string]*cypher.Engine{}, sorted: map[string][]int64{}}
+	for _, d := range bsiBenchDists {
+		var s []int64
+		for i := 0; i < bsiBenchNodes; i += 2 {
+			if v, ok := vals[d][i].(int64); ok {
+				s = append(s, v)
 			}
-			slices.Sort(s)
-			f.sorted[d] = s
 		}
-		gBT := bsiBenchGraph(b, vals)
-		bt := cypher.NewEngine(gBT)
-		for _, d := range bsiBenchDists {
-			bsiMust(b, bsiBenchDDL(b, bt, fmt.Sprintf("CREATE INDEX FOR (n:L) ON (n.%s) OPTIONS {indexType: 'btree'}", d)))
+		slices.Sort(s)
+		f.sorted[d] = s
+	}
+	gBT := bsiBenchGraph(b, vals)
+	bt := cypher.NewEngine(gBT)
+	for _, d := range bsiBenchDists {
+		bsiMust(b, bsiBenchDDL(b, bt, fmt.Sprintf("CREATE INDEX FOR (n:L) ON (n.%s) OPTIONS {indexType: 'btree'}", d)))
+	}
+	f.engines["btree"] = bt
+	f.engines["scan"] = cypher.NewEngineWithOptions(gBT, cypher.EngineOptions{DisableRangeIndexSeek: true})
+	gBSI := bsiBenchGraph(b, vals)
+	bs := cypher.NewEngine(gBSI)
+	if err := bsiBenchDDL(b, bs, "CREATE INDEX FOR (n:L) ON (n.uniform) OPTIONS {indexType: 'bsi'}"); err == nil {
+		for _, d := range bsiBenchDists[1:] {
+			bsiMust(b, bsiBenchDDL(b, bs, fmt.Sprintf("CREATE INDEX FOR (n:L) ON (n.%s) OPTIONS {indexType: 'bsi'}", d)))
 		}
-		f.engines["btree"] = bt
-		f.engines["scan"] = cypher.NewEngineWithOptions(gBT, cypher.EngineOptions{DisableRangeIndexSeek: true})
-		gBSI := bsiBenchGraph(b, vals)
-		bs := cypher.NewEngine(gBSI)
-		if err := bsiBenchDDL(b, bs, "CREATE INDEX FOR (n:L) ON (n.uniform) OPTIONS {indexType: 'bsi'}"); err == nil {
-			for _, d := range bsiBenchDists[1:] {
-				bsiMust(b, bsiBenchDDL(b, bs, fmt.Sprintf("CREATE INDEX FOR (n:L) ON (n.%s) OPTIONS {indexType: 'bsi'}", d)))
-			}
-			f.engines["bsi"] = bs
-		}
-		b.Logf("fixture built in %v", time.Since(start))
-		bsiBenchFix = f
-	})
-	return bsiBenchFix
+		f.engines["bsi"] = bs
+	}
+	b.Logf("fixture built in %v", time.Since(start))
+	return f
 }
 
 // bsiBenchBounds returns [lo, hi) bounds over sorted selecting about frac of it.
@@ -177,7 +170,7 @@ func bsiBenchBounds(sorted []int64, frac float64) (lo, hi int64) {
 // BenchmarkBSIRead runs the read operations of §5.4 over every distribution
 // and arm.
 func BenchmarkBSIRead(b *testing.B) {
-	f := bsiBenchFixtureGet(b)
+	f := newBSIBenchFixture(b)
 	for _, d := range bsiBenchDists {
 		type op struct {
 			name   string

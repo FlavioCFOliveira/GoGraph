@@ -285,6 +285,14 @@ pattern of `=~` is an error. A null operand gives null, and so do `=~`, `CONTAIN
 `ENDS WITH` with a left operand that is no string. An error does not hide a result that another operand
 decides: `error OR true` is true, and `error AND false` is false.
 
+**A condition is evaluated only for the nodes that the plan reads.** An index that serves one condition of an `AND`
+gives fewer nodes than a label scan, and the other conditions never see the rest. With an index on `k`,
+`n.k > 5 AND 1/n.v > 2` does not fail for a node that has no `k` and a `v` of 0; without the index it does, because
+`null AND error` is an error. The rows are the same in both plans when no error occurs. openCypher 9 permits this
+(*MATCH*: conditions "can be evaluated before pattern matching, during pattern matching, or after finding matches"),
+and Neo4j does the same. To exclude such a node on every plan, state a condition that is false for it:
+`n.v <> 0 AND 1/n.v > 2`.
+
 A slice `list[from..to]` needs a list and Integer bounds. `'abc'[0..1]` and `[1, 2][0.5..2]` raise
 `InvalidArgumentType`, before the statement runs when the text shows the type. A null list and a null bound give null.
 
@@ -1111,10 +1119,13 @@ equality remains a filter.
 its nodes through the index on `k`, and the whole condition stays as the filter above the
 seek, whatever the order in which it is written. The condition for the index can be an equality, a key set or a
 range; of several, the one with the fewest index entries is taken, and it must clear the cost
-gate of a range seek. The other conditions must be of forms that cannot fail: comparisons,
-string tests, `IN` and `IS NULL` over properties of the node and constants, and `NOT`, `AND`,
-`OR`, `XOR` of these. With arithmetic, a function call or `=~` among them the plan is a label
-scan, because the scan reports their errors on every node.
+gate of a range seek. The other conditions can be of any form, also of one that can fail, such as
+`1/n.v > 0`: they are evaluated for the nodes of the seek only, so an error of such a condition can
+depend on the plan (see [WHERE](#where)). A condition that can answer differently each time keeps the label scan for a text
+equality, a key set and a prefix: `rand()`, `randomUUID()`, `datetime.realtime()` and its kin, a function of the host that
+is not declared pure, and a subquery that calls a procedure. `date()` and the other clocks of the statement do not, as in `n.s = $x AND n.due < date()`. A single
+numeric equality or range is sought beside some of these, as in `n.k = $x AND rand() < 0.5`, but not beside one that compares
+a property with them, such as `n.due < date.realtime()`.
 
 **Conjunctions of indexed properties compose.** `WHERE n.a > 1 AND n.b < 9` uses
 **both** indexes: each conjunct's index yields a bitmap and the planner intersects
@@ -2125,6 +2136,75 @@ estimates the number from a sample:
   too unevenly spread for a sample. The counter `cypher.countstore.lookup.veto` counts the decisions
   without an answer, and `cypher.relsample.drawn` the samples.
 
+**A pattern of one relationship also starts at the end that an index finds.** In
+`MATCH (h:Hub {uid: -1})-[r:KNOWS]->(p:Person {uid: $i}) DELETE r` with an index on `:Person(uid)`, the plan seeks `p` and walks its
+relationships, not those of the hub, in whichever direction the pattern is written.
+
+* The far end needs a label and an equality of an indexed property with a literal or a parameter, a string or a number. The label
+  needs 64 nodes or more, and the value at most a tenth of them.
+* Each execution counts the index entries of its own value, so one statement can start at either end for different
+  values. A node is taken to have the average number of relationships of its label. The pattern is turned round when that
+  costs at most half. A key that names a node with far more relationships than others of its label can make the
+  wrong choice. A planner hint in the statement switches this off, and `USING INDEX` names the node to start from.
+* All conditions apply as written. The pattern keeps its written start when it has no direction, no type or several, or a
+  path name, and when a condition can fail, such as one with arithmetic.
+* The order of the rows is not defined without `ORDER BY`, and it can change. Where a clause depends on it, the pattern keeps its written
+  start: `LIMIT` and `SKIP`, `collect()`, `CREATE`, `MERGE`, `FOREACH`.
+* A statement that writes is turned round when it deletes variables, or sets and removes properties and labels with constant
+  values, each in one place, and returns nothing or `count(*)`.
+* `EngineOptions.DisableAnchorSwap` turns this off too.
+
+### When the rows of a join are kept
+
+**A node that comes again in a join is walked once.** In
+
+```cypher
+MATCH (s:Supplier)<-[:TO]-(:Contract)-[:BY]->(b:Buyer)
+WITH DISTINCT s, b
+MATCH (b)<-[:BY]-(other)
+RETURN s.name, sum(other.price)
+```
+
+the second `MATCH` runs for each pair of `s` and `b`, and each buyer comes with many suppliers. The plan shows `KeptRows [for each b]` over the
+hops and filters that depend on `b` alone. They run once for each `b`; for the next pair the rows come from memory, in the same order, with the
+nodes whose properties the statement has read. `PROFILE` gives the rows that `KeptRows` passed on and, below it, those that were read.
+
+* Only a statement that reads, and only patterns of single hops. The kept part ends below the first condition of the pattern that reads
+  another variable of the rows before it or can answer differently each time, such as one with `rand()`; that condition applies to each row as before.
+* Nothing is kept when each node comes once by the form of the statement (`WITH b, min(c.date) AS first`, `WITH DISTINCT b`, a scan of `b`), when
+  the pattern ends at another bound node, when a second pattern of the clause must differ from relationships of the first, in an
+  `OPTIONAL MATCH`, and in the body of `EXISTS`, `COUNT` and `COLLECT`. Where the form does not show that each node comes once, keeping
+  the rows for nothing costs a few percent at most.
+* All joins of a statement keep at most 64 MiB together, and at most a quarter of `MaxStatementMemory`, charged to the statement. Rows that do not
+  fit are read again. They cost no statement its memory: before the limit of the statement or the pool refuses memory, or lets a statement wait to
+  start, the kept rows are dropped, in a shortage of the pool those of every statement. The rows of the node that a join is giving at that moment leave
+  the memory when it goes on to the next one; they are at most what the join kept.
+
+### In which order unconnected patterns are read
+
+`MATCH (b:B), (a:A {x: 1})` combines every row of one pattern with every row of the other. The plan reads the second once for each row of the
+first, so the one with fewer rows should come first. The planner exchanges the two when the counts show that it pays and nothing sees the order
+of the rows:
+
+* The number of nodes with a label is exact.
+* The number of rows of a pattern with one condition, an equality or a range with a constant, comes from the statistics of
+  `Engine.RefreshStatistics` or `CALL db.stats.refresh()`. Without fresh statistics the written order stays.
+* A store with up to 1,024 pages of nodes, about 130,000, is read whole. The count of a common value is then exact; a value that is not
+  among the 32 most common of its property keeps the written order.
+* A larger store is sampled. An equality or a range then has an upper and a lower bound, also for a value that the sample did
+  not see, and the order changes only when it pays at the bounds that speak against it. For any one condition, at least 95 of 100
+  samples give bounds that hold. For 1,000,000 nodes with different values the upper bound of an equality is about 70 rows. It is
+  higher where equal values lie together. For an equality this rests on an assumption: no part of the store has the value
+  closer together than the sample met any value of the property. A range assumes nothing, so its bounds are wide: more than
+  10,000 rows in such a store.
+* A refresh does not read a text of more than 1,024 bytes. The bounds of a range over texts count each of them as a possible match.
+  After a store is opened again, a node without a text in that property counts as one too, until the next refresh.
+* When only the second pattern has an index for its condition, and the first has a condition too, the written order is compared with
+  the cost of that seek.
+* The bounds are in memory: after a store is opened again there are none until the next refresh.
+
+An index on the property makes the order matter less, because a seek then takes the place of the scan.
+
 The counts of the relationships of a type and of the nodes with a label are always exact.
 `db.schema.visualization` reads every relationship once, and keeps the result in memory: a later call
 reads no relationship until a commit creates or deletes a relationship or changes the labels of a node.
@@ -2699,6 +2779,18 @@ string, a component map or another temporal value, and return null for a null ar
 TCK is silent they follow Neo4j 5. An argument that names no value raises an `ArgumentError`; it is never
 moved to a neighbouring value nor turned into null.
 
+**The current instant.** Without an argument, or with a map that holds only a `timezone`, `date`, `time`, `localtime`,
+`localdatetime` and `datetime` give the current instant. A suffix names the clock.
+
+| Form | Instant |
+|---|---|
+| `datetime()`, `datetime.statement()` and `timestamp()` | when the statement started: the same in all its rows and values |
+| `datetime.transaction()` | when the transaction began: the same in all statements of an explicit transaction. Each batch of `CALL { … } IN TRANSACTIONS` is a transaction; a statement outside an explicit one is its own |
+| `datetime.realtime()` | the clock of the host at each call: two rows can differ |
+
+A statement that is repeated after a conflict keeps its instants. In Neo4j the first statement of an explicit
+transaction has the instant of the transaction; here it has its own.
+
 **Ranges.** They hold for strings and for maps.
 
 | Field | Range |
@@ -2740,7 +2832,7 @@ a shorter month: `date({date: date('2020-01-31'), month: 2})` is 2020-02-29.
   and an offset that the named zone does not have at that time (`+05:00[Europe/Lisbon]`).
 - A time that a clock change skips moves forward by the length of the gap, and a time that it repeats is the
   first of the two, unless an offset selects the second.
-- A time without a date takes the offset that a named zone has at the current instant.
+- A time without a date takes the offset that a named zone has at the instant of the statement, or of the transaction in `time.transaction()`.
 - The rules of a zone come from the file that the environment variable `ZONEINFO` names, else from the
   database of the host, else from a copy in the program, so a known zone resolves on every host. Dates before
   1970 can differ by host: some systems, Debian among them, keep the old times of zones that others have

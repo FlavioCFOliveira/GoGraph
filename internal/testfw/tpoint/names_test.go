@@ -48,8 +48,9 @@ var excludedDirs = []string{"cmd", "internal/crashinject", "internal/crashpoint"
 // files of the module, outside excludedDirs, nested modules, testdata and
 // hidden directories. An argument is resolved when it is a string literal, a
 // package-level string constant of the same package, or a parameter of the
-// enclosing function whose every call in the package passes a literal or
-// such a constant (empty strings are skipped: Breakpoint ignores them). Any
+// enclosing function whose every call in the package passes one of the three
+// in its turn, through any number of functions (empty strings are skipped:
+// Breakpoint ignores them). Any
 // other argument is returned in problems, so a new call-site shape cannot
 // escape the list silently.
 func scanTestPoints(t *testing.T, root string) (names map[string]bool, problems []string) {
@@ -114,6 +115,45 @@ func scanTestPoints(t *testing.T, root string) (names map[string]bool, problems 
 				names[s] = true
 			}
 		}
+		// follow collects the names that arg, in the body of fd (nil outside a function),
+		// can hold: its own value, or what the callers of fd pass for the parameter it
+		// is. seen holds the parameters on the way, so that functions that call each
+		// other end. It reports whether an argument was judged, resolved or not.
+		type param struct {
+			fd  *ast.FuncDecl
+			idx int
+		}
+		var follow func(fd *ast.FuncDecl, arg ast.Expr, what string, seen map[param]bool) bool
+		follow = func(fd *ast.FuncDecl, arg ast.Expr, what string, seen map[param]bool) bool {
+			if s, ok := resolve(arg); ok {
+				add(s)
+				return true
+			}
+			p := param{fd, paramIndex(fd, arg)}
+			if p.idx < 0 {
+				problems = append(problems, fmt.Sprintf("%s: unresolvable %s", fset.Position(arg.Pos()), what))
+				return true
+			}
+			if seen[p] {
+				return false
+			}
+			seen[p] = true
+			judged := false
+			for _, f := range files {
+				for _, decl := range f.Decls {
+					caller, _ := decl.(*ast.FuncDecl)
+					ast.Inspect(decl, func(n ast.Node) bool {
+						call, ok := n.(*ast.CallExpr)
+						if ok && calls(call, fd.Name.Name) && p.idx < len(call.Args) &&
+							follow(caller, call.Args[p.idx], "test-point argument forwarded to "+fd.Name.Name, seen) {
+							judged = true
+						}
+						return true
+					})
+				}
+			}
+			return judged
+		}
 		for _, f := range files {
 			for _, decl := range f.Decls {
 				fd, ok := decl.(*ast.FuncDecl)
@@ -122,36 +162,8 @@ func scanTestPoints(t *testing.T, root string) (names map[string]bool, problems 
 				}
 				ast.Inspect(fd.Body, func(n ast.Node) bool {
 					arg, ok := breakpointArg(n)
-					if !ok {
-						return true
-					}
-					if s, ok := resolve(arg); ok {
-						add(s)
-						return true
-					}
-					idx := paramIndex(fd, arg)
-					if idx < 0 {
-						problems = append(problems, fmt.Sprintf("%s: unresolvable Breakpoint argument", fset.Position(arg.Pos())))
-						return true
-					}
-					callers := 0
-					for _, g := range files {
-						ast.Inspect(g, func(m ast.Node) bool {
-							call, ok := m.(*ast.CallExpr)
-							if !ok || !calls(call, fd.Name.Name) || idx >= len(call.Args) {
-								return true
-							}
-							callers++
-							if s, ok := resolve(call.Args[idx]); ok {
-								add(s)
-							} else {
-								problems = append(problems, fmt.Sprintf("%s: unresolvable test-point argument forwarded to %s", fset.Position(call.Args[idx].Pos()), fd.Name.Name))
-							}
-							return true
-						})
-					}
-					if callers == 0 {
-						problems = append(problems, fmt.Sprintf("%s: Breakpoint parameter of %s has no caller in its package", fset.Position(arg.Pos()), fd.Name.Name))
+					if ok && !follow(fd, arg, "Breakpoint argument", map[param]bool{}) {
+						problems = append(problems, fmt.Sprintf("%s: Breakpoint parameter of %s has no caller in its package that names a test point", fset.Position(arg.Pos()), fd.Name.Name))
 					}
 					return true
 				})
@@ -208,10 +220,10 @@ func breakpointArg(n ast.Node) (ast.Expr, bool) {
 }
 
 // paramIndex returns the position of identifier e among fd's parameters, or
-// -1.
+// -1, also for a nil fd.
 func paramIndex(fd *ast.FuncDecl, e ast.Expr) int {
 	id, ok := e.(*ast.Ident)
-	if !ok {
+	if !ok || fd == nil {
 		return -1
 	}
 	i := 0
@@ -309,8 +321,9 @@ func TestDocumentedNamesMatchCallSites(t *testing.T) {
 }
 
 // TestScanTestPoints_Fixture runs the scanner over testdata/scan, a parse-only
-// fixture with one call site of every resolvable shape, one unresolvable
-// argument, and call sites in every excluded location.
+// fixture with one call site of every resolvable shape, three unresolvable
+// arguments (one behind two functions, one that only a cycle passes on), and
+// call sites in every excluded location.
 func TestScanTestPoints_Fixture(t *testing.T) {
 	testfw.Begin(t)
 
@@ -320,11 +333,21 @@ func TestScanTestPoints_Fixture(t *testing.T) {
 		got = append(got, n)
 	}
 	slices.Sort(got)
-	want := []string{"fx.const", "fx.fwd", "fx.lit"}
+	want := []string{"fx.const", "fx.cycle", "fx.far", "fx.fwd", "fx.lit"}
 	if !slices.Equal(got, want) {
 		t.Errorf("scanned names %q, want %q", got, want)
 	}
-	if len(problems) != 1 || !strings.Contains(problems[0], "unresolvable Breakpoint argument") {
-		t.Errorf("problems %q, want exactly the unresolvable local-variable argument", problems)
+	wantProblems := []string{
+		"unresolvable test-point argument forwarded to through",
+		"unresolvable Breakpoint argument",
+		"Breakpoint parameter of orphan has no caller",
+	}
+	if len(problems) != len(wantProblems) {
+		t.Fatalf("problems %q, want %d", problems, len(wantProblems))
+	}
+	for i, want := range wantProblems {
+		if !strings.Contains(problems[i], want) {
+			t.Errorf("problem %q, want %q", problems[i], want)
+		}
 	}
 }

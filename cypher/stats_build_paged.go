@@ -99,6 +99,9 @@ type pagedStatsReport struct {
 	// bundle of such a refresh is marked stats.Stats.Sampled (bundleFlags
 	// SAMPLED, §12.8).
 	Scaled bool
+	// samples has what the bounds of an estimate need and the bundles do not hold
+	// (stats_sample_bound.go).
+	samples sampledColumns
 }
 
 // refreshStatisticsPaged rebuilds the planner statistics of the paged store at
@@ -172,6 +175,7 @@ func buildPagedStats(ctx context.Context, src *pagedStatsSource, s mvcc.Snapshot
 
 	byKey := make(map[stats.Key]*statsAccum)
 	rows := make(map[uint32]int64) // sampled nodes per label
+	skipped := make(map[stats.Key]int64)
 
 	nc := src.Kernel.NodeCursor()
 	defer nc.Close()
@@ -212,6 +216,9 @@ func buildPagedStats(ctx context.Context, src *pagedStatsSource, s mvcc.Snapshot
 			for pc.Next() {
 				if pc.OutOfLine() {
 					rep.OutOfLineSkipped++
+					for _, l := range labels {
+						skipped[stats.Key{Label: l, Prop: pc.Key()}]++
+					}
 					continue
 				}
 				pv, err := pc.Value()
@@ -230,6 +237,7 @@ func buildPagedStats(ctx context.Context, src *pagedStatsSource, s mvcc.Snapshot
 						acc = newStatsAccum()
 						byKey[k] = acc
 					}
+					acc.page = p
 					acc.feed(v)
 				}
 			}
@@ -263,19 +271,39 @@ func buildPagedStats(ctx context.Context, src *pagedStatsSource, s mvcc.Snapshot
 	}
 
 	out := make(map[stats.Key]*stats.Stats[expr.Value], len(byKey))
+	rep.samples = make(sampledColumns, len(byKey))
 	for k, acc := range byKey {
+		factor := 1.0
 		if rep.Scaled {
 			if r := rows[k.Label]; r > 0 {
-				acc.scale(float64(labelN[k.Label]) / float64(r))
+				factor = max(factor, float64(labelN[k.Label])/float64(r))
+				acc.scale(factor)
 			}
 		}
 		st := acc.finalize(s.StartTS, labelN[k.Label])
 		if rep.Scaled {
 			st = st.AsSampled()
 		}
+		rep.samples[st] = sampledColumn{
+			pages: rep.PagesRead, total: rep.TotalPages, factor: factor,
+			fullest: acc.fullest, outside: acc.mostOutside(st.MCV, factor), skipped: skipped[k],
+		}
 		out[k] = st
 	}
 	return out, rep, nil
+}
+
+// mostOutside returns the largest number of nodes of the sample that a value outside mcv can have, where the counts of
+// mcv are those of the sample times factor: that of its last entry, or 0 when it holds every value.
+func (a *statsAccum) mostOutside(mcv *stats.MCVList[expr.Value], factor float64) int64 {
+	distinct := 0
+	for _, chain := range a.freq {
+		distinct += len(chain)
+	}
+	if es := mcv.Entries(); len(es) < distinct && len(es) > 0 {
+		return int64(math.Round(float64(es[len(es)-1].Count) / factor))
+	}
+	return 0
 }
 
 // scale multiplies every frequency of the accumulator by f, the ratio of a

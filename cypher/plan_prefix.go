@@ -48,7 +48,6 @@ package cypher
 import (
 	"context"
 	"fmt"
-	"time"
 	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -156,7 +155,7 @@ func (e *Engine) runExplainPrefixed(
 		return newPlanResult(planColumns(entry.plan), &node, parser.PlanModeExplain), nil
 	}
 
-	queryReg := newNowAwareRegistry(e.reg, time.Now())
+	queryReg := newClockRegistry(e.reg, startOf().in(at.start()))
 	// A SNAPSHOT, and no lock — the same choice
 	// [Engine.explainPhysical] makes (rmp #2304): EXPLAIN reads the same label
 	// cardinalities and index metadata Run reads to choose a plan, and Run takes

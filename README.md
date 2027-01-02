@@ -12,28 +12,26 @@ csrfile export.
 
 ## Status
 
-**Current release: `v0.20.0`.** This is the project's **twenty-seventh
+**Current release: `v0.21.0`.** This is the project's **twenty-eighth
 release**, published at a pre-1.0 baseline: under Semantic Versioning a
 `0.y.z` version signals that the public API is **not yet stable** and may
 change without a major bump while the module matures toward `1.0.0`.
-`v0.20.0` is a pre-1.0 **MINOR** release of **638 commits** from **five
-sprints**: 382 (*Disk-primary storage architecture with RAM as cache*), 383
-(*Performance optimization 261216*), 384 (*Testing framework*), 386
-(*Prepare for production*) and 388 (*Performance hunting*).
+`v0.21.0` is a pre-1.0 **MINOR** release of **21 commits**: sprint 390
+(*Correct the known problems after v0.20.0*) and weighted Leiden community
+detection (pull request #38).
 
-**It replaces the storage engine, and it breaks the API and the format on
-disk.** A store of `v0.19.0` needs an offline conversion with
-`cmd/gograph-migrate`, and a program needs changes: see
-[docs/migration-v1.md](docs/migration-v1.md) and the changelog. **`v0.19.0`
-can have damaged data without an error**, for example with `DETACH DELETE`
-of a relationship; the release notes say what to look for.
+**It breaks neither the API nor the format on disk of `v0.20.0`.** It
+corrects `datetime.statement()`, `datetime.transaction()` and their kin,
+which gave another instant in each row; values that an earlier version
+stored from them can be wrong. It makes joins and patterns through nodes
+with many relationships faster. Rows without `ORDER BY` can come in another
+order.
 
-**What it brings:** graphs larger than memory, an open of a large store in
-milliseconds, backup of a store in use, a check and repair tool, limits on
-the memory and time of a statement, and a Bolt server that the official
-Neo4j drivers accept. **What it costs:** a larger store on disk, and most
-reads were slower than in `v0.19.0` when the two were last compared
-([Performance](#performance)).
+**From `v0.19.0` or earlier:** `v0.20.0` replaced the storage engine, so a
+store needs an offline conversion with `cmd/gograph-migrate`, and a program
+needs changes: see [docs/migration-v1.md](docs/migration-v1.md) and the
+[release notes of `v0.20.0`](release-notes/v0.20.0.md). `v0.19.0` can have
+damaged data without an error; those notes say what to look for.
 
 The two compliance invariants remain in force: the module is **100 %
 openCypher TCK-compliant at the execution level** (**3 897/3 897
@@ -42,9 +40,9 @@ ACID-compliant**.
 
 The module uses the conventional Go path
 `github.com/FlavioCFOliveira/GoGraph` and is fetchable with
-`go get github.com/FlavioCFOliveira/GoGraph@v0.20.0`. See
+`go get github.com/FlavioCFOliveira/GoGraph@v0.21.0`. See
 [CHANGELOG.md](CHANGELOG.md) and
-[release-notes/v0.20.0.md](release-notes/v0.20.0.md) for the full release
+[release-notes/v0.21.0.md](release-notes/v0.21.0.md) for the full release
 narrative, the behaviour changes a caller must know about, and what the
 release does **not** establish.
 
@@ -103,7 +101,7 @@ release does **not** establish.
 - `github.com/FlavioCFOliveira/GoGraph/search/centrality` — Brandes betweenness, PageRank
   (parallel pull-formulation over a reverse-CSR on large graphs,
   bit-identical to the serial path), personalised PageRank.
-- `github.com/FlavioCFOliveira/GoGraph/search/community` — Leiden, label propagation.
+- `github.com/FlavioCFOliveira/GoGraph/search/community` — Leiden, weighted Leiden, label propagation.
 - `github.com/FlavioCFOliveira/GoGraph/search/flow` — Dinic, Edmonds-Karp, push-relabel,
   Stoer-Wagner, min-cost max-flow.
 - `github.com/FlavioCFOliveira/GoGraph/search/extern` — semi-external BFS and PageRank over
@@ -269,11 +267,15 @@ correctness, never on a quality metric.
 
 ## Performance
 
-The record of this release is [docs/benchmarks/v0.20.0.md](docs/benchmarks/v0.20.0.md), with the commits, hosts and sources of
+The record of this release is [docs/benchmarks/v0.21.0.md](docs/benchmarks/v0.21.0.md), with the hosts and sources of
 every figure. No benchmark campaign was run for the tag.
 
-**Against `v0.19.0`**, measured before the last performance sprint and not repeated (new divided by old, for stores of 10,000 and of
-1,000,000 nodes and relationships, on a Raspberry Pi):
+**`v0.21.0` changes single query shapes.** A join that comes to the same node many times took 32 s instead of 49 s (question Q076 of
+Portal BASE over synthetic data, x86-64). The delete of one relationship at a node with 50,000, by an indexed key of the other end, took 18 us
+instead of 37 ms (Apple M4).
+
+**The engine of `v0.20.0` against `v0.19.0`** ([record](docs/benchmarks/v0.20.0.md)), measured before sprint 388 and not repeated
+(new divided by old, for stores of 10,000 and of 1,000,000 nodes and relationships, on a Raspberry Pi):
 
 | | Factor |
 |---|---|
@@ -284,7 +286,7 @@ every figure. No benchmark campaign was run for the tag.
 | Open of the larger store | 5.84 s to 21 ms |
 | Peak memory of reads, larger store | 0.50 |
 
-**The last performance sprint** then cut the time of 14 LDBC reads to 0.21 to 0.36, and that of 93 Portal BASE questions to 0.59 on
+**Sprint 388**, also in `v0.20.0`, then cut the time of 14 LDBC reads to 0.21 to 0.36, and that of 93 Portal BASE questions to 0.59 on
 average, against the commit before it (Apple M4, data on a RAM drive). A statement whose plan is not in the cache became 12 %
 slower: use parameters.
 
@@ -321,7 +323,7 @@ graph/io/jsonl            — JSON Lines reader and writer
 search/                   — traversal and path-finding over CSR (BFS, DFS, Dijkstra,
                             Bellman-Ford, A*, BiBFS, Yen, APSP, BCC, Eulerian, ...)
 search/centrality         — Brandes betweenness, PageRank, personalised PageRank
-search/community          — Leiden, label propagation
+search/community          — Leiden, weighted Leiden, label propagation
 search/extern             — semi-external BFS/PageRank over a Tier 2 reader
 search/flow               — Dinic, Edmonds-Karp, push-relabel, Stoer-Wagner, MCMF
 

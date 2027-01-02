@@ -1,8 +1,8 @@
 // Package community is the community-detection battery of GoGraph's test
 // framework (rmp #3689). It judges Leiden (search/community: Leiden, LeidenCtx,
-// LeidenStore) and label propagation in its asynchronous and synchronous modes
-// (LabelPropagation, LabelPropagationCtx, LabelPropagationStore,
-// LabelPropagationLabelsCtx).
+// LeidenStore), its weighted form (WeightedLeiden, WeightedLeidenCtx) and label
+// propagation in its asynchronous and synchronous modes (LabelPropagation,
+// LabelPropagationCtx, LabelPropagationStore, LabelPropagationLabelsCtx).
 //
 // # Responsibility and boundaries
 //
@@ -19,8 +19,10 @@
 // modularity must lie between that of the singletons it starts from and the
 // exact optimum, and planted cliques must be recovered. networkx 3.2.1 has no
 // Leiden; the modularity of its Louvain partition is logged next to Leiden's,
-// and compared with nothing. Synchronous label propagation has one right answer
-// and is compared exactly.
+// and compared with nothing. WeightedLeiden on integer weights must return the
+// partition of Leiden on the multigraph that repeats each arc as often as its
+// weight says, and is judged by that multigraph. Synchronous label propagation
+// has one right answer and is compared exactly.
 //
 // # Concurrency contract
 //

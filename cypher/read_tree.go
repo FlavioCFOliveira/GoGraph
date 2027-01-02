@@ -27,7 +27,6 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -231,10 +230,18 @@ func (e *Engine) treesOff() bool {
 }
 
 // readPhysical returns the operator tree of a read statement for the execution of life, whose
-// snapshot is open: a kept one when there is one, else a new one. now is the instant of the
+// snapshot is open: a kept one when there is one, else a new one. now has the instants of the
 // statement and mem its memory account, nil for none.
-func (e *Engine) readPhysical(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value, now time.Time, notes *[]Notification, streamed bool, life *stmtLife, mem *memtrack.Stmt) (exec.Operator, []string, error) {
-	if entry.trees != nil && !e.treesOff() {
+func (e *Engine) readPhysical(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value, now instants, notes *[]Notification, streamed bool, life *stmtLife, mem *memtrack.Stmt) (exec.Operator, []string, error) {
+	if entry.trees != nil && !e.treesOff() && len(entry.seekStarts) > 0 {
+		// A kept tree is one of the written plan.
+		view := e.g.ReadAt(life.snap)
+		life.starts, life.startsKnown = e.seekStarts(ctx, entry, view, params), true
+		if v, ok := pagedOf(view).(pagedViewErr); ok && v.Err() != nil {
+			return nil, nil, v.Err() // chosen without what could not be read
+		}
+	}
+	if entry.trees != nil && !e.treesOff() && len(life.starts.mirrors) == 0 {
 		if e.checkTrees {
 			if err := e.checkTree(ctx, entry, params, now, streamed, life.snap, mem); err != nil {
 				return nil, nil, err
@@ -248,12 +255,12 @@ func (e *Engine) readPhysical(ctx context.Context, entry *planCacheEntry, params
 			return t.op, t.cols, nil
 		}
 	}
-	return e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, newNowAwareRegistry(e.reg, now), nil, life.snap, nil, notes, nil, streamed, life)
+	return e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, newClockRegistry(e.reg, now), nil, life.snap, nil, notes, nil, streamed, life)
 }
 
 // treeFor returns a tree bound to the execution of life and records it there, or nil when the
 // statement is to be built as always.
-func (e *Engine) treeFor(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value, now time.Time, streamed bool, life *stmtLife, mem *memtrack.Stmt) (*readTree, error) {
+func (e *Engine) treeFor(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value, now instants, streamed bool, life *stmtLife, mem *memtrack.Stmt) (*readTree, error) {
 	tp := entry.trees
 	s, ok := tp.seekFor(params)
 	if !ok {
@@ -286,7 +293,7 @@ func (e *Engine) treeFor(ctx context.Context, entry *planCacheEntry, params map[
 		return nil, nil
 	}
 	if s.kind != treeOfString {
-		wins := pagedNumericSeekWins(ctx, &view, ps, tp.label, &s.pred)
+		wins := life.starts.admits(tp.seek.PredicateExpr) || pagedNumericSeekWins(ctx, &view, ps, tp.label, &s.pred)
 		if v, isErr := ps.(pagedViewErr); isErr && v.Err() != nil {
 			return nil, v.Err() // the gate was answered without what could not be read
 		}
@@ -340,7 +347,7 @@ func (e *Engine) treeFor(ctx context.Context, entry *planCacheEntry, params map[
 
 // bind makes t read for one execution, and returns the context of its operators. It returns the
 // same context, by address, for every use of t: the operators and the label tests keep it.
-func (t *readTree) bind(ctx context.Context, e *Engine, view *lpg.ReadView[string, float64], snap *lpg.Snapshot, params map[string]expr.Value, now time.Time, mem *memtrack.Stmt) context.Context {
+func (t *readTree) bind(ctx context.Context, e *Engine, view *lpg.ReadView[string, float64], snap *lpg.Snapshot, params map[string]expr.Value, now instants, mem *memtrack.Stmt) context.Context {
 	t.view = *view
 	t.src.PagedSource = pagedOf(view)
 	t.src.uses.Add(1)

@@ -630,6 +630,9 @@ type buildOpts struct {
 	// identical result multiset — see anchor_swap_plan.go. The value is the name
 	// the mirror binds the from-endpoint under, never empty (rmp #2604).
 	anchorSwap map[*ir.Expand]string
+	// seekStart are the patterns that this execution starts at an index seek of their far end, by
+	// their highest condition, each with the plan that stands in its place (rmp #4145).
+	seekStart startChoice
 	// pruneVLE is the set of variable-length expands the read-path build plans
 	// with the endpoint-pruning traversal (rmp #2164): entry.pruneVLE when the
 	// Engine permits it, nil on every other build path, which therefore keeps the
@@ -733,6 +736,13 @@ type buildOpts struct {
 	// the filter over its scan ([testInScan]). It is set only from
 	// [Engine.disableKeptNodesForTest].
 	keptNodesDisabled bool
+	// keepsRows lets the joins of the build keep the inner rows of each hub (kept_rows.go). It is
+	// set for a cached statement that reads at a pinned snapshot, and for no body of a subquery.
+	// kept is the part of the join whose inner plan is being built, nil for none, and keptMem the
+	// memory of all joins of the build, made by the first.
+	keepsRows bool
+	kept      *keptPart
+	keptMem   *memtrack.Spare
 	// writeUses are the uses of the nodes of a cached statement that writes, which then keeps
 	// nodes too (node_reads.go); nil for every other build, the body of a subquery included.
 	writeUses *nodeUses
@@ -1277,7 +1287,9 @@ type EngineOptions struct {
 	//
 	// The same switch covers a hop that ends at a node an earlier clause has bound,
 	// `MATCH (v:V {k: 1}) MATCH (c:C)-[:R]->(v)`, which is walked from v when the
-	// counts say that reads less (rmp #3897; see bound_end_plan.go).
+	// counts say that reads less (rmp #3897; see bound_end_plan.go), and a hop that
+	// starts at an index seek of its far end, in statements that write too (rmp #4145;
+	// see seek_start_plan.go).
 	DisableAnchorSwap bool
 
 	// DisableVarLengthPruning turns OFF the endpoint-pruning variable-length
@@ -1668,6 +1680,9 @@ type Engine struct {
 	// disableKeptNodesForTest makes a read statement keep no node it has read, so a
 	// differential test can obtain the answer of the store for the same statement.
 	disableKeptNodesForTest bool
+	// disableKeptRowsForTest makes every join read its inner rows again for each outer row
+	// (rmp #4143). Written only by in-package tests, before the engine is shared.
+	disableKeptRowsForTest bool
 	// disableBoundExprForTest makes every row plan read its variables by name
 	// (rmp #3348). Written only by the in-package differential tests, before
 	// the engine is shared.
@@ -1821,6 +1836,9 @@ type Engine struct {
 	// ([relStatistics]), in memory only: nil until [Engine.RefreshStatistics] publishes them
 	// after the set of statsCollector.
 	relStats atomic.Pointer[relStatistics]
+	// statsSamples has the samples behind the statistics of the last refresh of this engine
+	// (stats_sample_bound.go); nil before the first.
+	statsSamples atomic.Pointer[sampledColumns]
 	// relSamples are the small samples that plannings take of single types while relStats does
 	// not serve them (rel_sample.go).
 	relSamples relSampler
@@ -2491,7 +2509,19 @@ func checkContext(ctx context.Context) error {
 // The wrapper exists because the snapshot itself cannot carry that distinction:
 // [lpg.Graph.BeginRead] legitimately returns nil when versioning is disarmed,
 // so a nil *lpg.Snapshot cannot be told apart from "no view supplied".
-type pinnedView struct{ snap *lpg.Snapshot }
+type pinnedView struct {
+	snap  *lpg.Snapshot
+	began time.Time // when the transaction that owns the snapshot began
+}
+
+// start returns when the transaction of the statement began, the zero time for a nil v, the
+// statement of no explicit transaction.
+func (v *pinnedView) start() time.Time {
+	if v == nil {
+		return time.Time{}
+	}
+	return v.began
+}
 
 // Run parses, analyses, plans, and executes query, returning a materialised
 // [Result]. The query is built and drained at ONE read instant — a snapshot
@@ -2663,7 +2693,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	// delegated unchanged. Using a per-query registry avoids touching the
 	// process-global statementNow in funcs, so concurrent Engine.Run calls
 	// never race on it.
-	now := time.Now() // the registry over it is made with the operators ([Engine.readPhysical])
+	now := startOf().in(at.start()) // the registry over it is made with the operators ([Engine.readPhysical])
 	// ── 1c. Open the read view (rmp #2289, MVCC P4b) ─────────────────────────
 	// One start timestamp for the whole query, registered with the reclamation
 	// horizon so no version this read can still reach is freed while it runs.
@@ -2818,6 +2848,16 @@ func (e *Engine) buildReadPhysical(
 	estimates *planEstimateSink,
 ) (exec.Operator, []string, error) {
 	return e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, prof, snap, estimates, nil, nil, false, nil)
+}
+
+// useColumnMemos gives the build of plan what entry knows of its unread relationship columns
+// (rmp #3334) and its lists of ids: only for a build of the cached plan itself that no rewrite
+// re-shapes — a USING hint, a reorder or an anchor swap builds hops the cached plan does not contain.
+func (b *buildOpts) useColumnMemos(entry *planCacheEntry, plan ir.LogicalPlan) {
+	if entry != nil && plan == entry.plan && len(entry.hints) == 0 && len(entry.hintJoins) == 0 && b.asWritten() {
+		b.unreadRelMemo, b.unreadRelRoot = &entry.unreadRels, entry.plan
+		b.idListMemo, b.idListRoot = &entry.idLists, entry.plan
+	}
 }
 
 // buildReadPhysicalNotes is [Engine.buildReadPhysical] that also reports, into
@@ -3007,6 +3047,9 @@ func (e *Engine) buildReadPhysicalNotes(
 	if e.anchorSwapEnabled && len(entry.anchorSwapCandidates) > 0 {
 		bopts.anchorSwap = computeAnchorSwaps(entry.anchorSwapCandidates, labelSrc)
 	}
+	if inTx == nil {
+		bopts.seekStart = life.seekStarts(ctx, e, entry, rv, params)
+	}
 	if e.vlePruneEnabled {
 		bopts.pruneVLE = entry.pruneVLE
 	}
@@ -3029,7 +3072,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	// rendering or profiled build — and only when no swap gate fired, so the
 	// executions sharing the memo share their layouts. Content equality inside
 	// the memo keeps it exact regardless (see [layoutMemo]).
-	if entry != nil && inTx == nil && prof == nil && estimates == nil && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
+	if entry != nil && inTx == nil && prof == nil && estimates == nil && bopts.asWritten() {
 		bopts.layoutMemo = &entry.layouts
 		bopts.bindPlanHint = int(entry.layouts.bindPlanHint.Load())
 	}
@@ -3037,13 +3080,10 @@ func (e *Engine) buildReadPhysicalNotes(
 	bopts.lazyNodeListsDisabled = e.disableLazyNodeListsForTest
 	bopts.keptNodesDisabled = e.disableKeptNodesForTest
 	bopts.boundExprDisabled = e.disableBoundExprForTest
-	// Unread relationship columns (rmp #3334): only for a build of the cached
-	// plan itself that no rewrite re-shapes — a USING hint, a reorder or an
-	// anchor swap builds hops the cached plan does not contain.
-	if entry != nil && inTx == nil && plan == entry.plan && len(entry.hints) == 0 &&
-		len(entry.hintJoins) == 0 && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
-		bopts.unreadRelMemo, bopts.unreadRelRoot = &entry.unreadRels, entry.plan
-		bopts.idListMemo, bopts.idListRoot = &entry.idLists, entry.plan
+	// A rendering has no snapshot and shows what an execution would do.
+	bopts.keepsRows = (bopts.pinnedRead || estimates != nil) && entry != nil && inTx == nil && !e.disableKeptRowsForTest
+	if inTx == nil {
+		bopts.useColumnMemos(entry, plan)
 	}
 	bopts.streamed = streamed
 	switch {
@@ -3347,7 +3387,7 @@ func (e *Engine) profileMaterialised(
 	at *pinnedView,
 ) (res *Result, tree exec.PlanNode, err error) {
 	var buildErr error
-	queryReg := newNowAwareRegistry(e.reg, time.Now())
+	queryReg := newClockRegistry(e.reg, startOf().in(at.start()))
 	// PROFILE executes, so it is accounted and admitted exactly as Run is
 	// (rmp #3378).
 	ctx, memSt, err := e.beginStmtMemory(ctx, entry)
@@ -3492,7 +3532,7 @@ func (in *explainInputs) readErr() error {
 // render renders the logical plan the inputs describe as a tree.
 func (in *explainInputs) render(params map[string]expr.Value) string {
 	return explainWithIndexes(in.plan, in.idxMgr, params, in.graph, in.labelSrc,
-		in.reorderSwaps, in.anchorSwaps, in.seekHints, in.prefixSeek)
+		in.reorderSwaps, in.anchorSwaps, in.seekStarts, in.seekHints, in.prefixSeek)
 }
 
 // explainInputsFor gathers the live planner state the logical-plan walk reads:
@@ -3557,6 +3597,7 @@ func (e *Engine) explainInputsForCtx(ctx context.Context, entry *planCacheEntry,
 		labelSrc:     labelSrc,
 		reorderSwaps: reorderSwaps,
 		anchorSwaps:  anchorSwaps,
+		seekStarts:   e.seekStarts(ctx, entry, view, params).mirrors,
 		seekHints:    entry.pushedSeekHints,
 		prefixSeek:   e.prefixSeekEnabled,
 		release:      release,
@@ -3601,7 +3642,7 @@ func liveNodeTotal(ctx context.Context, v *lpg.ReadView[string, float64]) int64 
 // prefixSeek carries the Engine's STARTS WITH prefix-rewrite gate (#2127) so a
 // prefix-DISABLED engine does not render a range seek its physical plan would
 // not build.
-func explainWithIndexes(plan ir.LogicalPlan, idxMgr *index.Manager, params map[string]expr.Value, g *lpg.ReadView[string, float64], labelSrc *lpgLabelResolver, reorderSwaps map[*ir.Apply]bool, anchorSwaps map[*ir.Expand]string, seekHints map[*ir.Selection]bool, prefixSeek bool) string {
+func explainWithIndexes(plan ir.LogicalPlan, idxMgr *index.Manager, params map[string]expr.Value, g *lpg.ReadView[string, float64], labelSrc *lpgLabelResolver, reorderSwaps map[*ir.Apply]bool, anchorSwaps map[*ir.Expand]string, seekStarts map[*ir.Selection]ir.LogicalPlan, seekHints map[*ir.Selection]bool, prefixSeek bool) string {
 	var b strings.Builder
 	in := explainInputs{
 		plan:         plan,
@@ -3610,6 +3651,7 @@ func explainWithIndexes(plan ir.LogicalPlan, idxMgr *index.Manager, params map[s
 		labelSrc:     labelSrc,
 		reorderSwaps: reorderSwaps,
 		anchorSwaps:  anchorSwaps,
+		seekStarts:   seekStarts,
 		seekHints:    seekHints,
 		prefixSeek:   prefixSeek,
 	}
@@ -3663,6 +3705,7 @@ func explainWithIndexesNode(
 	labelSrc *lpgLabelResolver,
 	reorderSwaps map[*ir.Apply]bool,
 	anchorSwaps map[*ir.Expand]string,
+	seekStarts map[*ir.Selection]ir.LogicalPlan,
 	seekHints map[*ir.Selection]bool,
 	prefixSeek bool,
 	at plantree.Node,
@@ -3676,7 +3719,12 @@ func explainWithIndexesNode(
 	// is left to the seek-name substitution below, which renders it as the seek.
 	if sel, ok := plan.(*ir.Selection); ok && seekHints[sel] && !seekClaimsHint(sel, params, idxMgr, explainGraph) {
 		explainWithIndexesNode(emit, sel.Child, idxMgr, params, explainGraph,
-			labelSrc, reorderSwaps, anchorSwaps, seekHints, prefixSeek, at)
+			labelSrc, reorderSwaps, anchorSwaps, seekStarts, seekHints, prefixSeek, at)
+		return
+	}
+	if sel, ok := plan.(*ir.Selection); ok && seekStarts[sel] != nil {
+		explainWithIndexesNode(emit, seekStarts[sel], idxMgr, params, explainGraph,
+			labelSrc, reorderSwaps, anchorSwaps, seekStarts, seekHints, prefixSeek, at)
 		return
 	}
 	// Single-edge anchor swap (#2090): when this Selection tops a matched single-
@@ -3688,7 +3736,7 @@ func explainWithIndexesNode(
 		if site, ok := matchAnchorSite(sel); ok && anchorSwaps[site.exp] != "" {
 			site.mirrorFrom = anchorSwaps[site.exp]
 			explainWithIndexesNode(emit, mirrorAnchorSite(&site), idxMgr, params, explainGraph,
-				labelSrc, reorderSwaps, anchorSwaps, seekHints, prefixSeek, at)
+				labelSrc, reorderSwaps, anchorSwaps, seekStarts, seekHints, prefixSeek, at)
 			return
 		}
 	}
@@ -3721,7 +3769,7 @@ func explainWithIndexesNode(
 			// seek does — both replace the Selection and its scan child — so it
 			// renders in the Selection's place (#2183).
 			opName = "NodeByIndexSeekSet"
-		} else if _, fired := tryBuildRangeSeekChild(context.Background(), sel, idxMgr, explainGraph, params, prefixSeek, true, nil); fired {
+		} else if _, fired := tryBuildRangeSeekChild(context.Background(), sel, idxMgr, explainGraph, params, prefixSeek, true, nil, false); fired {
 			// A range seek REPLACES the scan child but the original Selection
 			// Filter is retained on top, so the node renders as Selection over
 			// NodeByIndexRangeScan (not subsumed like the equality seek).
@@ -3851,7 +3899,7 @@ func explainWithIndexesNode(
 		children = []ir.LogicalPlan{children[1], children[0]}
 	}
 	for i, child := range children {
-		explainWithIndexesNode(emit, child, idxMgr, params, explainGraph, labelSrc, reorderSwaps, anchorSwaps, seekHints, prefixSeek, at.Child(i == len(children)-1))
+		explainWithIndexesNode(emit, child, idxMgr, params, explainGraph, labelSrc, reorderSwaps, anchorSwaps, seekStarts, seekHints, prefixSeek, at.Child(i == len(children)-1))
 	}
 }
 
@@ -4898,6 +4946,9 @@ type planCacheEntry struct {
 	// query with no single-edge pattern pays nothing at build time. nil when the
 	// query has no candidate.
 	anchorSwapCandidates []anchorSite
+	// seekStarts are the patterns that may start at an index seek of their far end (rmp #4145).
+	// Each execution chooses ([Engine.seekStarts]).
+	seekStarts []*seekStart
 	// pruneVLE memoises the variable-length expands that may use the
 	// endpoint-pruning traversal (rmp #2164) — a pure function of the immutable
 	// plan, computed once at entry creation. nil when none qualifies.
@@ -5476,6 +5527,11 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 			anchorSwapCandidates = collectAnchorSwapCandidates(plan)
 		}
 	}
+	// After the filters have moved: it takes the conditions as they stand.
+	var seekStarts []*seekStart
+	if hints == nil {
+		seekStarts = collectSeekStarts(plan, anchorSwapCandidates)
+	}
 	// The passes above are linear in the plan; a context done during them refuses
 	// the statement before its entry is published.
 	if err := ctx.Err(); err != nil {
@@ -5487,6 +5543,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		planMode:             planMode,
 		reorderCandidates:    reorderCandidates,
 		anchorSwapCandidates: anchorSwapCandidates, paramTypes: paramTypes,
+		seekStarts:       seekStarts,
 		pruneVLE:         pruneVLE,
 		pushedSeekHints:  pushedSeekHints,
 		containsWrite:    ir.ContainsWrite(plan),
@@ -7319,6 +7376,8 @@ type planGates struct {
 	keptNodesDisabled bool
 	// noIndexNestedLoop carries [Engine.disableIndexNestedLoopForTest].
 	noIndexNestedLoop bool
+	// seekStart is copied onto buildOpts.seekStart; nil for no choice.
+	seekStart *startChoice
 }
 
 // buildPlanWithMutatorFull is the engine-internal variant of
@@ -7401,6 +7460,9 @@ func buildPlanWithMutatorFull(
 	bopts.indexSeekEnabled = gates.indexSeek
 	bopts.deleteNodeVars = gates.deleteNodeVars
 	bopts.writeUses, bopts.keptNodesDisabled = gates.nodeUses, gates.keptNodesDisabled
+	if gates.seekStart != nil {
+		bopts.seekStart = *gates.seekStart
+	}
 	bopts.hints = gates.hints
 	if gates.inTx != nil {
 		// One hint state spans the statement's builds; its outcome is judged once,
@@ -10227,6 +10289,10 @@ func buildOperatorRec(
 		// the original Expand pointer and the mirror allocates a fresh one, so the
 		// recursive build never re-fires. Tried first because it fully rewrites the
 		// subtree; inert (map nil) on every non-read build path.
+		if mirror := bopts.seekStartOf(p); mirror != nil {
+			seekStartBuildCount.Add(1)
+			return buildOperator(mirror, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
+		}
 		if op, ok, err := tryBuildAnchorSwap(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); err != nil {
 			return nil, err
 		} else if ok {
@@ -10387,6 +10453,9 @@ func buildOperatorRec(
 				return nil, err
 			}
 			bopts.keepWidth(p) // a Filter adds no column
+			if bopts != nil && bopts.kept != nil {
+				child = bopts.keepRows(p.Child, child, walker, schema)
+			}
 			// Far-endpoint label push, row mode (rmp #3333): a Selection that is
 			// exactly a bare label test on the ToVar of the Expand below it
 			// becomes that Expand's destination gate and is not built. See
@@ -10724,10 +10793,15 @@ func buildOperatorRec(
 		if argByTag != nil {
 			argByTag[p.ArgTag] = arg
 		}
+		kept := bopts.keptPartFor(p, arg, schema)
 		bopts.handWidth()
 		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
 			return nil, err
+		}
+		if kept != nil {
+			inner = bopts.keepRows(p.Inner, inner, walker, schema)
+			bopts.kept = nil
 		}
 		if argByTag != nil {
 			delete(argByTag, p.ArgTag)
@@ -12163,6 +12237,7 @@ func (b *buildOpts) forWorker() *buildOpts {
 	cp.relResolver = nil
 	cp.labelMemos = nil
 	cp.tree = nil
+	cp.keepsRows, cp.kept, cp.keptMem = false, nil, nil
 	// Build-written maps: nil so each worker allocates its own (no shared-map race).
 	cp.scalarCols = nil
 	cp.projAliasScalarCols = nil
@@ -17737,6 +17812,9 @@ func tryBuildColumnarExpandFilterChain(
 		// CARDINALITY. Columnar execution only removes a constant factor, so it must
 		// never pre-empt the swap (see [tryBuildAnchorSwap], which buildOperator would
 		// reach first were this recogniser not sitting above it).
+		if bopts.seekStartOf(cur) != nil {
+			return nil, false, nil
+		}
 		if len(bopts.anchorSwap) > 0 {
 			if site, isSite := matchAnchorSite(cur); isSite && bopts.anchorSwap[site.exp] != "" {
 				return nil, false, nil
@@ -17963,6 +18041,9 @@ func tryBuildColumnarAggSource(
 		// The anchor swap re-roots the traversal on the cheaper endpoint, which reduces
 		// CARDINALITY (#2090). Columnar execution only removes a constant factor, so it
 		// must never pre-empt the swap.
+		if bopts.seekStartOf(cur) != nil {
+			return nil, false, nil
+		}
 		if len(bopts.anchorSwap) > 0 {
 			if site, isSite := matchAnchorSite(cur); isSite && bopts.anchorSwap[site.exp] != "" {
 				return nil, false, nil

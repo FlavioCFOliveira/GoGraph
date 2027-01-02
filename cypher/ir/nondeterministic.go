@@ -18,62 +18,87 @@ package ir
 // to reach.
 
 import (
+	"strings"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
 )
 
-// nonDeterministicFuncs is the deny-set. Two evaluations of the same call can
-// yield different values.
+// callKind says how the value of a call can change.
+type callKind uint8
+
+const (
+	// callPure is a call whose value depends on its arguments and the graph alone.
+	callPure callKind = iota
+	// callClock is a clock that the engine stops for the statement: without an argument it gives the
+	// same instant in every row, and another one in the next statement.
+	callClock
+	// callChanging is a call that can give another value in the next row.
+	callChanging
+)
+
+// changingFuncs is the one list of the functions that are not pure, by their full name in lower case.
 //
-// Two groups (cypher-expert sign-off):
+//   - rand / randomUUID give another value each time;
+//   - the clocks. The engine gives a statement one instant for the bare names and .statement, and one
+//     for .transaction (nowAwareRegistry in package cypher, rmp #4274). X.realtime reads the clock of
+//     the host at each call.
 //
-//   - rand / randomUUID: non-deterministic per call;
-//   - the zero-argument "clock" temporal constructors: even though GoGraph freezes
-//     one per-query "now" in the shared registry (newNowAwareRegistry) so two
-//     evaluations would in fact observe the same instant, they are rejected as
-//     cheap, unambiguous insurance — these queries are rare and the safety margin
-//     is worth more than the optimisation. Argument-bearing temporal forms
-//     (date('2020-01-01'), datetime(n.ts)) are pure and are NOT in this set.
-//
-// Names are matched case-insensitively against the call's bare function name; the
-// no-namespace assumption matches the built-in registry's flat namespace.
-var nonDeterministicFuncs = map[string]struct{}{
-	"rand":          {},
-	"randomuuid":    {},
-	"timestamp":     {},
-	"date":          {},
-	"datetime":      {},
-	"localdatetime": {},
-	"time":          {},
-	"localtime":     {},
+// Two users ask for less than the kind: [IsNonDeterministicCall] takes every clock without an argument
+// for non-deterministic, and changesInStatement only what differs between two rows.
+var changingFuncs = func() map[string]callKind {
+	m := map[string]callKind{"rand": callChanging, "randomuuid": callChanging, "timestamp": callClock}
+	for _, clock := range []string{"date", "datetime", "localdatetime", "time", "localtime"} {
+		m[clock], m[clock+".statement"], m[clock+".transaction"] = callClock, callClock, callClock
+		m[clock+".realtime"] = callChanging
+	}
+	return m
+}()
+
+// kindOfCall returns the kind of fn. A function of the host is changing unless it is declared pure
+// ([ast.FunctionInvocation.Volatile], rmp #3864).
+func kindOfCall(fn *ast.FunctionInvocation) callKind {
+	switch {
+	case fn.Volatile:
+		return callChanging
+	case fn.Host:
+		return callPure
+	case len(fn.Namespace) == 0:
+		return changingFuncs[strings.ToLower(fn.Name)]
+	case len(fn.Namespace) == 1:
+		return changingFuncs[strings.ToLower(fn.Namespace[0]+"."+fn.Name)]
+	}
+	return callPure
 }
 
 // IsNonDeterministicCall reports whether fn is a call the engine must not
 // evaluate more than once and expect the same answer: a function of the host not
 // declared pure ([ast.FunctionInvocation.Volatile]), rand / randomUUID (always
-// non-deterministic), or a ZERO-ARGUMENT temporal clock constructor (date(),
-// datetime(), localdatetime(), time(), localtime(), timestamp()). The temporal
-// names are only non-deterministic in their no-argument clock form; an
-// argument-bearing call (date('2020-01-01'), datetime(n.ts)) is pure and is not
-// rejected. rand / randomUUID are rejected regardless of arguments.
+// non-deterministic), the clock of the host such as datetime.realtime(), or a
+// ZERO-ARGUMENT clock of the statement or the transaction (date(), datetime(),
+// localdatetime(), time(), localtime(), timestamp(), datetime.transaction()). The last are constant within a statement; they
+// count as non-deterministic as cheap insurance for the passes that ask here.
+// An argument-bearing call of one of them (date('2020-01-01'), datetime(n.ts)) is
+// pure and is not rejected.
 func IsNonDeterministicCall(fn *ast.FunctionInvocation) bool {
 	if fn == nil {
 		return false
 	}
-	if fn.Volatile {
-		return true // a function of the host (rmp #3864)
-	}
-	name := fn.Builtin() // "" for apoc.* and for a pure function of the host
-	if _, ok := nonDeterministicFuncs[name]; !ok {
-		return false
-	}
-	switch name {
-	case "rand", "randomuuid":
-		return true // non-deterministic for any argument shape
-	default:
-		// Temporal constructor: only the zero-argument clock form is rejected.
+	switch kindOfCall(fn) {
+	case callChanging:
+		return true
+	case callClock:
 		return len(fn.Args) == 0
 	}
+	return false
 }
+
+// changesInStatement reports whether fn can give another value in the next row of a statement, for a
+// pass that only changes how often, or for which rows, a condition is evaluated. Package cypher asks it
+// through [planseam.ChangesInStatement].
+func changesInStatement(fn *ast.FunctionInvocation) bool { return kindOfCall(fn) == callChanging }
+
+func init() { planseam.RegisterChangesInStatement(changesInStatement) }
 
 // ExprIsDeterministic reports whether e is safe to evaluate twice, or in another place of
 // the plan where its variables have a value too. It is the gate [applyProjectionTail] applies

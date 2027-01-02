@@ -260,12 +260,15 @@ func fnLocalDateTimeTruncate(args []expr.Value) (expr.Value, error) {
 
 // fnTimeTruncate implements time.truncate(unit, source [, fields]). A named zone counts
 // with its offset at the instant of the source or, given in the fields, at the current one.
-func fnTimeTruncate(args []expr.Value) (expr.Value, error) {
+func fnTimeTruncate(args []expr.Value) (expr.Value, error) { return timeTruncateAt(StatementNow, args) }
+
+// timeTruncateAt is [fnTimeTruncate] with the current instant from now.
+func timeTruncateAt(now clock, args []expr.Value) (expr.Value, error) {
 	t, ok, err := truncate("time.truncate", "Time", keysTime|keysTimezone, args)
 	if err != nil || !ok {
 		return nullOnNil(err)
 	}
-	at := StatementNow()
+	at := now()
 	if source, ok := args[1].(expr.DateTimeValue); ok && t.loc == source.T.Location() {
 		at = source.T
 	}

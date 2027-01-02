@@ -240,6 +240,8 @@ return value).
 | `search.community.LabelPropagationCtx`       | Label propagation with context.                        |
 | `search.community.Leiden`                    | Traag-Waltman-van Eck Leiden community detection.      |
 | `search.community.LeidenCtx`                 | Leiden with context.                                   |
+| `search.community.WeightedLeiden`            | Leiden with the weights of the edges.                  |
+| `search.community.WeightedLeidenCtx`         | Weighted Leiden with context.                          |
 
 ### `search/extern`
 
@@ -891,6 +893,7 @@ under the name of that variant:
 | `cypher.ExplicitTx.serializationConflicts` / `cypher.RunInTx.serializationConflicts` | Counter: commits of an explicit transaction, and attempts of an autocommit statement, refused with `ErrSerializationConflict`. |
 | `cypher.RunInTx.mergeUniqueRaceRetries` | Counter: autocommit statements run again because a `MERGE` lost the creation of a UNIQUE value to another transaction. |
 | `cypher.plan_tree.builds` / `cypher.plan_tree.dropped` | Counter: operator trees built to be used again by later executions of a cached read statement, and such trees given up: after an end that was not clean, or because the indexes changed. An execution that uses a kept tree writes neither. |
+| `cypher.kept_rows.stored` / `cypher.kept_rows.replayed` | Counter: nodes whose inner rows a join kept, and outer rows that were answered from them ([when](cypher.md#when-the-rows-of-a-join-are-kept)). Written when the statement ends. |
 | `cypher.snapshotTooOld` | Counter: statements that failed because their snapshot was withdrawn. |
 | `cypher.Run.panics` / `cypher.RunInTx.panics` / `cypher.Explain.panics` / `cypher.ExplainLogical.panics` / `cypher.ExplainTable.panics` / `cypher.Profile.panics` / `cypher.ProfileTable.panics` / `cypher.ExplicitTx.Exec.panics` / `cypher.ExplicitTx.finish.panics` | Counter: panics turned into an error of the call. `finish` is the commit of an explicit transaction. |
 | `cypher.memory.admission.wait` | Latency: time a statement waited for memory before it ran. |

@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -309,13 +308,13 @@ func TestSnapshotOfEachUse_4249(t *testing.T) {
 	defer e.g.EndRead(snap)
 	view := *e.g.ReadAt(snap)
 	tree := &readTree{}
-	tree.bind(t.Context(), e, &view, snap, nil, time.Now(), nil)
+	tree.bind(t.Context(), e, &view, snap, nil, startOf(), nil)
 	n := newNodeReads(&tree.src, 1)
 	n.reader(&tree.src).snapshot(true)
 	if _, known := n.current(); !known {
 		t.Error("the snapshot of this use is asked for again")
 	}
-	tree.bind(t.Context(), e, &view, snap, nil, time.Now(), nil)
+	tree.bind(t.Context(), e, &view, snap, nil, startOf(), nil)
 	if s, known := n.current(); known {
 		t.Errorf("the next use reads at the snapshot %+v of the one before", s)
 	}
