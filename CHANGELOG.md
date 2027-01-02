@@ -23,6 +23,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`datetime.statement()` and `datetime.transaction()` gave another instant in each row**, and a write stored them so. The same held
+  for `date`, `time`, `localtime` and `localdatetime`, with and without a time zone, in every release that has these forms. Now
+  `.statement()` is the instant of the statement, as the name without a suffix, and `.transaction()` the instant at which the
+  transaction began, for all its statements ([docs/cypher.md](docs/cypher.md#temporal-values)) (rmp #4274).
+- The planner took `datetime.realtime()` and its kin for constant, and could evaluate them another number of times than the statement asks
+  (rmp #4274).
+- `time({hour: 12, timezone: 'Europe/Lisbon'})` and `time.truncate()` take the offset of a named zone at the instant of the
+  statement, not at each call (rmp #4274).
 - The Bolt server always records why reading from a client ended (`bolt: connection closed by client`, `bolt: read error`). On a
   busy host the connection could end before the record was written (rmp #4267).
 

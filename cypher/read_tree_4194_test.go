@@ -393,7 +393,7 @@ func TestTreeOfAnOldCatalogue_4194(t *testing.T) {
 	life := stmtLife{g: e.g}
 	life.own(e.g.BeginReadRevocable())
 	defer life.release()
-	tree, err := e.treeFor(t.Context(), entry, params4194(7), time.Now(), false, &life, nil)
+	tree, err := e.treeFor(t.Context(), entry, params4194(7), startOf(), false, &life, nil)
 	if err != nil || tree != nil {
 		t.Errorf("the entry without its index gives the tree %p (%v), want none", tree, err)
 	}
@@ -485,7 +485,7 @@ func TestAccountedTreesApart_4212(t *testing.T) {
 			}
 			defer func() { _, _ = mem.Finish() }()
 		}
-		tree, err := e.treeFor(ctx, entry, params4194(7), time.Now(), false, life, mem)
+		tree, err := e.treeFor(ctx, entry, params4194(7), startOf(), false, life, mem)
 		if err != nil || tree == nil {
 			t.Fatalf("no tree (%v)", err)
 		}
@@ -664,7 +664,7 @@ func TestIdleTreeHoldsNothing_4194(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer func() { _, _ = mem.Finish() }()
-				tree, err = e.treeFor(ctx, entry, p, time.Now(), streamed, life, mem)
+				tree, err = e.treeFor(ctx, entry, p, startOf(), streamed, life, mem)
 				if err != nil || tree == nil {
 					t.Fatalf("%s: tree %p (%v)", q, tree, err)
 				}
@@ -1041,7 +1041,7 @@ func TestReadTreeFields_4194(t *testing.T) {
 		{lpgNodeWalker{}, map[string]string{"of the tree": "g", "constant": "morsel stream"}},
 		{lpgLabelResolver{}, map[string]string{"of the tree": "g ctx", "constant": "eng"}},
 		{nowAwareRegistry{}, map[string]string{
-			"bound and emptied": "delegate foldsBuiltins sites nSites", "bound, an instant": "now",
+			"bound and emptied": "delegate foldsBuiltins sites nSites", "bound, two instants": "now tx",
 		}},
 		{rowBindPlan{}, map[string]string{
 			"of the tree": "bopts g", "constant": "rs scalarUse key prog mu nextPending site gated fresh",

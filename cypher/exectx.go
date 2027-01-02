@@ -267,6 +267,10 @@ type ExplicitTx struct {
 	// and no statement runs unbounded.
 	ctx context.Context //nolint:containedctx // the connection context bounding every statement on this handle, as the four lines of comment above specify; it is supplied to BeginTx and never outlives the handle
 
+	// began is when a transaction that writes was opened, for X.transaction() (rmp #4274). That of a
+	// read-only one is in view.
+	began time.Time
+
 	// finished is set by Commit/Rollback (and by a panic during Exec) so a second
 	// finishing call, or any later Exec, is rejected with [ErrTxFinished] and the
 	// storage transaction is never ended twice.
@@ -470,7 +474,7 @@ func (e *Engine) openReadTx(ctx context.Context, sess *lpg.Session[string, float
 		// reclamation horizon here and released exactly once in release()
 		// (rmp #2307). Taken LAST, after every failure return above, so a
 		// BeginReadTx that returns an error never leaves a slot pinned.
-		view: &pinnedView{snap: beginReadFor(ctx, e, sess)},
+		view: &pinnedView{began: time.Now(), snap: beginReadFor(ctx, e, sess)},
 		// paged stays nil: a read-only handle opens no storage transaction.
 	}, nil
 }
@@ -574,7 +578,7 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 		return nil, fmt.Errorf("cypher: DDL statement %q is not allowed inside an explicit transaction", query)
 	}
 
-	queryReg := newNowAwareRegistry(tx.eng.reg, time.Now())
+	queryReg := newClockRegistry(tx.eng.reg, startOf().in(tx.began))
 
 	entry, autoParams, err := tx.eng.parseAndAnalyseContext(tx.ctx, query)
 	params = mergeAutoParams(params, autoParams)

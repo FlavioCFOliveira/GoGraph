@@ -283,7 +283,7 @@ func (e *Engine) runPagedAttempts(
 	ctx context.Context,
 	pg *paged.Graph[string, float64],
 	sess *lpg.Session[string, float64],
-	stmtNow time.Time,
+	now instants,
 	entrypoint string,
 	run func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error),
 	before func() error,
@@ -334,7 +334,7 @@ func (e *Engine) runPagedAttempts(
 		}
 		defer e.schemaGate.WeakUnlock(schemaTok)
 		a := newPagedMutator(ctx, e, pg, tx, nil)
-		queryReg := a.nowReg.bind(e.reg, stmtNow)
+		queryReg := a.nowReg.bind(e.reg, now)
 		r, notes, berr := run(a, queryReg)
 		if berr != nil {
 			at.buildErr = berr
@@ -375,7 +375,7 @@ func (e *Engine) runPagedAttempts(
 // the error.
 // sess is the caller's session, or nil.
 func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float64], sess *lpg.Session[string, float64], entry *planCacheEntry, params map[string]expr.Value, prof *exec.Profiler, stmtNow time.Time) (*Result, error) {
-	at, err := e.runPagedAttempts(ctx, pg, sess, stmtNow, "cypher.RunInTx",
+	at, err := e.runPagedAttempts(ctx, pg, sess, instants{stmtNow, stmtNow}, "cypher.RunInTx",
 		func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error) {
 			return e.execPagedStatement(ctx, a, entry.plan, queryReg, params, prof,
 				newHintState(entry.hints, entry.hintJoins), entry.deleteNodeVars, entry.scalarUse.nodeUses(entry.plan), nil, entry, e.maxResultRows, e.maxResultBytes)
@@ -422,7 +422,7 @@ func (e *Engine) runInTxBatchPaged(ctx context.Context, pg *paged.Graph[string, 
 	if h := e.inTxBatchOpensHookForTest; h != nil {
 		h()
 	}
-	at, err := e.runPagedAttempts(ctx, pg, lsess, stmtNow, "cypher.RunInTx",
+	at, err := e.runPagedAttempts(ctx, pg, lsess, instants{stmtNow, time.Now()}, "cypher.RunInTx",
 		func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error) {
 			return e.execPagedStatement(ctx, a, cs, queryReg, params, nil, nil, deleteVars, nil, st, nil, st.maxRows, st.maxBytes)
 		}, dry)
@@ -461,7 +461,7 @@ func (e *Engine) beginPagedTx(ctx context.Context, pg *paged.Graph[string, float
 		cmetrics.IncCounter("cypher.BeginTx.errors", 1)
 		return nil, err
 	}
-	tx := &ExplicitTx{eng: e, ctx: ctx, sess: sess}
+	tx := &ExplicitTx{eng: e, ctx: ctx, sess: sess, began: time.Now()}
 	tx.paged = &pagedExplicit{pg: pg, tx: ptx}
 	return tx, nil
 }

@@ -7,6 +7,7 @@ package cypher
 
 import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
 )
 
 // elemPredicateSplit is the WHERE of a shortest-path binding split by
@@ -196,18 +197,16 @@ func elemExprOK(e ast.Expression, varOK func(string) bool) bool {
 // element-local φ. The pruned search evaluates φ once per element and input
 // row, whereas the whole-path search evaluates it once per element per
 // candidate path; the two agree only for a function whose result depends on
-// its arguments alone. Aggregates are rejected by the caller's flags and are
+// its arguments alone, or on the instant of the statement. Aggregates are rejected by the caller's flags and are
 // invalid in WHERE anyway.
 func elemDeterministicFunc(fn *ast.FunctionInvocation) bool {
-	if fn.Volatile {
-		return false
-	}
-	switch fn.Builtin() {
-	case "rand", "randomuuid":
-		return false
-	}
-	return true
+	return !changesInStatement(fn)
 }
+
+// changesInStatement asks the list of package ir whether a call can give another value in the next
+// row of the statement. A pass asks it when it changes only how often, or for which rows, an
+// expression is evaluated.
+var changesInStatement = planseam.ChangesInStatement[func(*ast.FunctionInvocation) bool]()
 
 // andExpr returns acc AND c, or c when acc is nil.
 func andExpr(acc, c ast.Expression) ast.Expression {

@@ -8,23 +8,41 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
 )
 
-// nowAwareRegistry wraps an [expr.FunctionRegistry] and overrides the
-// "current instant" forms of the five temporal constructors so that each
-// query observes its own frozen statement timestamp rather than the
-// process-global statementNow in [funcs].
+// instants are the two clocks of a statement that stand still (rmp #4274).
+type instants struct {
+	stmt time.Time // when the statement started
+	// tx is when its transaction began: an explicit one at BEGIN, a batch of CALL { … } IN
+	// TRANSACTIONS when the batch started, and an autocommit statement with the statement.
+	tx time.Time
+}
+
+// startOf returns the instants of an autocommit statement that starts now.
+func startOf() instants {
+	now := time.Now()
+	return instants{now, now}
+}
+
+// in returns the instants of a statement of a transaction that began at tx, the zero time for a
+// statement that is its own transaction.
+func (i instants) in(tx time.Time) instants {
+	if !tx.IsZero() {
+		i.tx = tx
+	}
+	return i
+}
+
+// nowAwareRegistry wraps an [expr.FunctionRegistry] and gives the functions that read the clock
+// the instants of one statement, so that all its rows see the same ones, and not the
+// process-global statementNow in [funcs]: date(), time(), localtime(), datetime(),
+// localdatetime() and timestamp(), with their .statement and .transaction forms, with and
+// without a time zone. X.realtime() is left to the underlying registry, as is every function
+// that reads no clock.
 //
-// The five functions affected are date(), time(), localtime(), datetime(), and
-// localdatetime(). For a zero-argument call, and for a call whose only argument
-// is a map with the sole key "timezone" (the current instant in that zone,
-// [funcs.CurrentInZone]; rmp #3290), the wrapper returns a value derived from
-// r.now directly, bypassing the process-global entirely. Every other call is
-// delegated unchanged to the underlying registry.
-//
-// A nowAwareRegistry is constructed once per Engine.Run / Engine.RunInTx call
-// via [newNowAwareRegistry] and is never shared across queries, so r.now is
-// effectively immutable after construction.
+// A nowAwareRegistry is constructed once for each execution of a statement and never shared
+// between two, so its instants do not change.
 //
 // Because it has exactly one statement's lifetime, it also hosts that
 // statement's call-site table (rmp #2891): the evaluator memoises, per
@@ -40,7 +58,8 @@ import (
 // plan is built, and the call-site table is a [sync.Map] with an atomic bound.
 type nowAwareRegistry struct {
 	delegate expr.FunctionRegistry
-	now      time.Time
+	now      time.Time // of the statement, in UTC
+	tx       time.Time // of its transaction, in UTC
 	// foldsBuiltins reports that delegate resolves the openCypher built-ins
 	// ([funcs.DefaultRegistry], optionally behind the engine's graph-aware
 	// overlay), the precondition for folding a call's value.
@@ -89,14 +108,17 @@ func resolvesBuiltins(reg expr.FunctionRegistry) bool {
 	return ok && fr == funcs.DefaultRegistry
 }
 
-// newNowAwareRegistry wraps delegate, pinning t as the statement-frozen "now"
-// for the five temporal constructors. t should be time.Now() captured at the
-// start of the query.
+// newNowAwareRegistry wraps delegate for an autocommit statement that started at t.
 func newNowAwareRegistry(delegate expr.FunctionRegistry, t time.Time) expr.FunctionRegistry {
-	return &nowAwareRegistry{delegate: delegate, now: t.UTC(), foldsBuiltins: resolvesBuiltins(delegate)}
+	return newClockRegistry(delegate, instants{t, t})
 }
 
-// bind is [newNowAwareRegistry] for a wrapper that already has storage — the one
+// newClockRegistry wraps delegate for the statement of at.
+func newClockRegistry(delegate expr.FunctionRegistry, at instants) expr.FunctionRegistry {
+	return &nowAwareRegistry{delegate: delegate, now: at.stmt.UTC(), tx: at.tx.UTC(), foldsBuiltins: resolvesBuiltins(delegate)}
+}
+
+// bind is [newClockRegistry] for a wrapper that already has storage — the one
 // carried inline by each write mutator adapter (rmp #2339), so an autocommit
 // write freezes its "now" without a malloc for the two words that hold it.
 //
@@ -105,8 +127,8 @@ func newNowAwareRegistry(delegate expr.FunctionRegistry, t time.Time) expr.Funct
 // once per statement, before the plan is built. bind empties the call-site
 // table, so a wrapper re-bound for a later statement never serves the previous
 // statement's memo.
-func (r *nowAwareRegistry) bind(delegate expr.FunctionRegistry, t time.Time) expr.FunctionRegistry {
-	r.delegate, r.now = delegate, t.UTC()
+func (r *nowAwareRegistry) bind(delegate expr.FunctionRegistry, at instants) expr.FunctionRegistry {
+	r.delegate, r.now, r.tx = delegate, at.stmt.UTC(), at.tx.UTC()
 	r.foldsBuiltins = resolvesBuiltins(delegate)
 	// Guarded so a first bind — the common case, on a freshly allocated adapter —
 	// does not initialise the empty map: Clear would allocate its root node.
@@ -133,10 +155,12 @@ func (r *nowAwareRegistry) ResolveBuiltin(name string) (expr.BuiltinFn, bool) {
 	return funcs.DefaultRegistry.Resolve(name)
 }
 
-// Resolve implements [expr.FunctionRegistry]. For the five temporal-now
-// constructors the returned function handles the zero-argument and the
-// timezone-only map cases using r.now; all other call shapes (and all other function names) are delegated
-// to the underlying registry.
+// clockOf gives a function that reads the clock the instants of a statement (package funcs).
+var clockOf = planseam.BindClock[func(name string, statement, transaction time.Time) (expr.BuiltinFn, bool)]()
+
+// Resolve implements [expr.FunctionRegistry]. A function that depends on the current instant
+// answers with r.now, and its .transaction form with r.tx. Every other function is that of the
+// underlying registry, X.realtime included, which reads the clock at each call.
 func (r *nowAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 	fn, ok := r.delegate.Resolve(name)
 	if !ok {
@@ -145,85 +169,8 @@ func (r *nowAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 	if !r.foldsBuiltins && replacesBuiltin(name, fn) {
 		return fn, true // the host's date is not the current instant (rmp #3883)
 	}
-	switch name {
-	case "date":
-		now := r.now
-		return func(args []expr.Value) (expr.Value, error) {
-			switch len(args) {
-			case 0:
-				return expr.DateFromTime(now), nil
-			case 1:
-				if v, ok := funcs.CurrentInZone("date", now, args[0]); ok {
-					return v, nil
-				}
-			}
-			return fn(args)
-		}, true
-	case "localdatetime":
-		now := r.now
-		return func(args []expr.Value) (expr.Value, error) {
-			switch len(args) {
-			case 0:
-				return expr.LocalDateTimeValue{T: now}, nil
-			case 1:
-				if v, ok := funcs.CurrentInZone("localdatetime", now, args[0]); ok {
-					return v, nil
-				}
-			}
-			return fn(args)
-		}, true
-	case "datetime":
-		now := r.now
-		return func(args []expr.Value) (expr.Value, error) {
-			switch len(args) {
-			case 0:
-				return expr.DateTimeValue{T: now}, nil
-			case 1:
-				if v, ok := funcs.CurrentInZone("datetime", now, args[0]); ok {
-					return v, nil
-				}
-			}
-			return fn(args)
-		}, true
-	case "localtime":
-		now := r.now
-		return func(args []expr.Value) (expr.Value, error) {
-			switch len(args) {
-			case 0:
-				return expr.NewLocalTime(now.Hour(), now.Minute(), now.Second(), now.Nanosecond()), nil
-			case 1:
-				if v, ok := funcs.CurrentInZone("localtime", now, args[0]); ok {
-					return v, nil
-				}
-			}
-			return fn(args)
-		}, true
-	case "time":
-		now := r.now
-		return func(args []expr.Value) (expr.Value, error) {
-			switch len(args) {
-			case 0:
-				return expr.NewTime(now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), 0), nil
-			case 1:
-				if v, ok := funcs.CurrentInZone("time", now, args[0]); ok {
-					return v, nil
-				}
-			}
-			return fn(args)
-		}, true
-	case "timestamp":
-		// timestamp() returns milliseconds since the Unix epoch at the statement's
-		// frozen instant, so every call within a query — and across rows — yields
-		// the same value. Derive it from r.now (the per-query frozen instant),
-		// bypassing the process-global funcs.StatementNow exactly as the five
-		// temporal constructors above do. timestamp() takes no arguments.
-		now := r.now
-		return func(args []expr.Value) (expr.Value, error) {
-			if len(args) == 0 {
-				return expr.IntegerValue(now.UnixMilli()), nil
-			}
-			return fn(args)
-		}, true
+	if stopped, ok := clockOf(name, r.now, r.tx); ok {
+		return stopped, true
 	}
 	return fn, true
 }

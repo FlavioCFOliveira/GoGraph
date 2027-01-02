@@ -2,7 +2,6 @@ package cypher
 
 import (
 	"testing"
-	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
@@ -28,7 +27,7 @@ func TestWrittenEntities_Recorded(t *testing.T) {
 			t.Fatal(err)
 		}
 		var reader *freshReader
-		at, err := e.runPagedAttempts(t.Context(), pagedGraphOf(e.g), nil, time.Now(), "test",
+		at, err := e.runPagedAttempts(t.Context(), pagedGraphOf(e.g), nil, startOf(), "test",
 			func(a *pagedMutatorAdapter, reg expr.FunctionRegistry) (*Result, []Notification, error) {
 				reader = newFreshReader(a)
 				res, notes, err := e.execPagedStatement(t.Context(), a, entry.plan, reg, mergeAutoParams(nil, hoisted), nil, nil, nodeVarsOfDelete(entry.plan), entry.scalarUse.nodeUses(entry.plan), nil, entry, 0, 0)

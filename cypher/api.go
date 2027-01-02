@@ -2499,7 +2499,19 @@ func checkContext(ctx context.Context) error {
 // The wrapper exists because the snapshot itself cannot carry that distinction:
 // [lpg.Graph.BeginRead] legitimately returns nil when versioning is disarmed,
 // so a nil *lpg.Snapshot cannot be told apart from "no view supplied".
-type pinnedView struct{ snap *lpg.Snapshot }
+type pinnedView struct {
+	snap  *lpg.Snapshot
+	began time.Time // when the transaction that owns the snapshot began
+}
+
+// start returns when the transaction of the statement began, the zero time for a nil v, the
+// statement of no explicit transaction.
+func (v *pinnedView) start() time.Time {
+	if v == nil {
+		return time.Time{}
+	}
+	return v.began
+}
 
 // Run parses, analyses, plans, and executes query, returning a materialised
 // [Result]. The query is built and drained at ONE read instant — a snapshot
@@ -2671,7 +2683,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	// delegated unchanged. Using a per-query registry avoids touching the
 	// process-global statementNow in funcs, so concurrent Engine.Run calls
 	// never race on it.
-	now := time.Now() // the registry over it is made with the operators ([Engine.readPhysical])
+	now := startOf().in(at.start()) // the registry over it is made with the operators ([Engine.readPhysical])
 	// ── 1c. Open the read view (rmp #2289, MVCC P4b) ─────────────────────────
 	// One start timestamp for the whole query, registered with the reclamation
 	// horizon so no version this read can still reach is freed while it runs.
@@ -3358,7 +3370,7 @@ func (e *Engine) profileMaterialised(
 	at *pinnedView,
 ) (res *Result, tree exec.PlanNode, err error) {
 	var buildErr error
-	queryReg := newNowAwareRegistry(e.reg, time.Now())
+	queryReg := newClockRegistry(e.reg, startOf().in(at.start()))
 	// PROFILE executes, so it is accounted and admitted exactly as Run is
 	// (rmp #3378).
 	ctx, memSt, err := e.beginStmtMemory(ctx, entry)

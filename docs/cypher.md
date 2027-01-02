@@ -2751,6 +2751,18 @@ string, a component map or another temporal value, and return null for a null ar
 TCK is silent they follow Neo4j 5. An argument that names no value raises an `ArgumentError`; it is never
 moved to a neighbouring value nor turned into null.
 
+**The current instant.** Without an argument, or with a map that holds only a `timezone`, `date`, `time`, `localtime`,
+`localdatetime` and `datetime` give the current instant. A suffix names the clock.
+
+| Form | Instant |
+|---|---|
+| `datetime()`, `datetime.statement()` and `timestamp()` | when the statement started: the same in all its rows and values |
+| `datetime.transaction()` | when the transaction began: the same in all statements of an explicit transaction. Each batch of `CALL { … } IN TRANSACTIONS` is a transaction; a statement outside an explicit one is its own |
+| `datetime.realtime()` | the clock of the host at each call: two rows can differ |
+
+A statement that is repeated after a conflict keeps its instants. In Neo4j the first statement of an explicit
+transaction has the instant of the transaction; here it has its own.
+
 **Ranges.** They hold for strings and for maps.
 
 | Field | Range |
@@ -2792,7 +2804,7 @@ a shorter month: `date({date: date('2020-01-31'), month: 2})` is 2020-02-29.
   and an offset that the named zone does not have at that time (`+05:00[Europe/Lisbon]`).
 - A time that a clock change skips moves forward by the length of the gap, and a time that it repeats is the
   first of the two, unless an offset selects the second.
-- A time without a date takes the offset that a named zone has at the current instant.
+- A time without a date takes the offset that a named zone has at the instant of the statement, or of the transaction in `time.transaction()`.
 - The rules of a zone come from the file that the environment variable `ZONEINFO` names, else from the
   database of the host, else from a copy in the program, so a known zone resolves on every host. Dates before
   1970 can differ by host: some systems, Debian among them, keep the old times of zones that others have
